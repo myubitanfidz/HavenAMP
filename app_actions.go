@@ -216,6 +216,9 @@ func (a *App) StartProjectShareWithProvider(projectID string, provider string) (
     if !ok {
         return share.TunnelInfo{}, fmt.Errorf("proyek dengan ID %q tidak ditemukan", projectID)
     }
+    if vhost.IsReservedDomain(project.Domain) {
+        return share.TunnelInfo{}, fmt.Errorf("domain %q dicadangkan oleh HavenAMP dan tidak boleh dibagikan ke publik", project.Domain)
+    }
     if !nginx.Status().Running {
         return share.TunnelInfo{}, errors.New("Nginx sedang berhenti; nyalakan layanan terlebih dahulu sebelum membagikan proyek")
     }
@@ -799,15 +802,22 @@ func (a *App) requireRunningDBManager() (*db.MySQLManager, error) {
     return s.dbMgr, nil
 }
 
-// OpenFolderInExplorer membuka folder tertentu di Windows Explorer.
+// OpenFolderInExplorer membuka folder lokal tertentu di Windows Explorer (menolak path jaringan/UNC).
 func (a *App) OpenFolderInExplorer(targetPath string) error {
-    if strings.TrimSpace(targetPath) == "" {
+    trimmed := strings.TrimSpace(targetPath)
+    if trimmed == "" {
         return errors.New("path folder tidak boleh kosong")
     }
+    if isUNCPath(trimmed) {
+        return errors.New("path jaringan UNC tidak diizinkan")
+    }
 
-    absPath, err := filepath.Abs(targetPath)
+    absPath, err := filepath.Abs(trimmed)
     if err != nil {
         return err
+    }
+    if isUNCPath(absPath) {
+        return errors.New("path jaringan UNC tidak diizinkan")
     }
     info, err := os.Stat(absPath)
     if err != nil {
@@ -825,6 +835,10 @@ func (a *App) OpenFolderInExplorer(targetPath string) error {
         _ = cmd.Wait()
     }()
     return nil
+}
+
+func isUNCPath(p string) bool {
+    return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `//`)
 }
 
 // OpenRuntimeFolder membuka direktori runtime/ utama di Windows Explorer.
@@ -1142,9 +1156,13 @@ func (a *App) InspectCorePorts() ([]core.PortStatus, error) {
     return core.InspectPorts(ports)
 }
 
-// FreeConflictingPort menghentikan proses non-sistem yang sedang menduduki port target.
+// FreeConflictingPort menghentikan proses non-sistem di luar HavenAMP yang menduduki port target.
 func (a *App) FreeConflictingPort(port int) error {
-    return core.FreePort(port)
+    s, err := a.snapshot()
+    if err != nil {
+        return err
+    }
+    return core.FreePortExcluding(port, a.ownServicePIDs(s.nginx, s.php, s.mysql))
 }
 
 func adminerDirForPaths(paths drivers.RuntimePaths) string {

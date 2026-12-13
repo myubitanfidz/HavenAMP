@@ -323,6 +323,49 @@ func TestNginxGeneratorSyncHTTPHTTPSAndAdminer(t *testing.T) {
     }
 }
 
+func TestReservedDomainsRejected(t *testing.T) {
+    for _, d := range []string{"db.test", "DB.TEST", "db.test.", "localhost", "localhost.test", "app.localhost"} {
+        if !IsReservedDomain(d) {
+            t.Fatalf("IsReservedDomain(%q) seharusnya true", d)
+        }
+    }
+    for _, d := range []string{"app.test", "mydb.test", "db.example.test"} {
+        if IsReservedDomain(d) {
+            t.Fatalf("IsReservedDomain(%q) seharusnya false", d)
+        }
+    }
+
+    baseDir := t.TempDir()
+    reg, err := NewRegistry(filepath.Join(baseDir, "projects.json"))
+    if err != nil {
+        t.Fatalf("gagal membuat Registry: %v", err)
+    }
+    dbDir := filepath.Join(baseDir, "db")
+    if err := os.MkdirAll(dbDir, 0o755); err != nil {
+        t.Fatalf("gagal membuat folder uji: %v", err)
+    }
+    if _, err := reg.Add(dbDir, ""); err == nil {
+        t.Fatalf("Add folder bernama db seharusnya ditolak (bentrok db.test)")
+    }
+    if _, err := reg.Add(dbDir, "localhost"); err == nil {
+        t.Fatalf("Add dengan domain localhost seharusnya ditolak")
+    }
+    if _, err := reg.Add(dbDir, "db-app"); err != nil {
+        t.Fatalf("Add dengan domain non-reserved seharusnya lolos: %v", err)
+    }
+}
+
+func TestAdminerLauncherRejectsProxyHeaders(t *testing.T) {
+    for _, header := range []string{"HTTP_CF_CONNECTING_IP", "HTTP_CF_RAY", "HTTP_X_FORWARDED_FOR", "HTTP_X_REAL_IP", "HTTP_FORWARDED", "HTTP_CDN_LOOP"} {
+        if !strings.Contains(adminerLauncherPHP, "'"+header+"'") {
+            t.Fatalf("peluncur Adminer seharusnya menolak header %s", header)
+        }
+    }
+    if strings.Index(adminerLauncherPHP, "HTTP_CF_CONNECTING_IP") > strings.Index(adminerLauncherPHP, "require __DIR__") {
+        t.Fatalf("cek header proxy harus terjadi sebelum adminer.php dimuat")
+    }
+}
+
 func TestFormatWin32CommandLineQuoting(t *testing.T) {
     args := []string{
         "-action",
@@ -623,6 +666,7 @@ func TestRenderAdminerConfigServesStaticAssetsLocally(t *testing.T) {
         "server_name db.test;",
         "location / {\n        try_files $uri $uri/ /index.php?$query_string;",
         "location ~ \\.php$ {\n        try_files $uri =404;\n        fastcgi_pass havenamp_php_pool;",
+        "location = /adminer.php {\n        deny all;\n    }",
     } {
         if !strings.Contains(conf, expected) {
             t.Fatalf("konfigurasi Adminer tidak memuat %q:\n%s", expected, conf)

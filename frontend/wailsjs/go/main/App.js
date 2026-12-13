@@ -214,10 +214,6 @@ export function SetShareProvider(arg1) {
   return window['go']['main']['App']['SetShareProvider'](arg1);
 }
 
-export function SetTrayIcon(arg1) {
-  return window['go']['main']['App']['SetTrayIcon'](arg1);
-}
-
 export function ShowWindow() {
   return window['go']['main']['App']['ShowWindow']();
 }

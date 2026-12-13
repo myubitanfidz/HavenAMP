@@ -18,7 +18,7 @@ var trayIconICO []byte
 
 func main() {
     app := NewApp()
-    app.SetTrayIcon(trayIconICO)
+    app.setTrayIcon(trayIconICO)
 
     err := wails.Run(&options.App{
         Title:     "HavenAMP - Lingkungan Pengembangan Lokal",

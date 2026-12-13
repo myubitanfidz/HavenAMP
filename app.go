@@ -353,9 +353,9 @@ func (a *App) rebuildDriversLocked() {
     }
 }
 
-// SetTrayIcon menyematkan byte icon.ico ke App agar System Tray tetap memakai logo HavenAMP
+// setTrayIcon menyematkan byte icon.ico ke App agar System Tray tetap memakai logo HavenAMP
 // meski binary dijalankan secara portabel tanpa file icon.ico eksternal di sebelah executable.
-func (a *App) SetTrayIcon(data []byte) {
+func (a *App) setTrayIcon(data []byte) {
     a.stateMu.Lock()
     a.trayIconData = data
     a.stateMu.Unlock()

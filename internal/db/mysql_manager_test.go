@@ -74,6 +74,12 @@ func TestImportSQLValidatesInputBeforeRunningBinary(t *testing.T) {
     if err := mgr.ImportSQL(context.Background(), "mysql", txtFile); err == nil {
         t.Fatalf("ImportSQL seharusnya menolak database sistem mysql")
     }
+
+    for _, badOut := range []string{"", "   ", filepath.Join(t.TempDir(), "dump.txt"), filepath.Join(t.TempDir(), "payload.exe")} {
+        if err := mgr.ExportSQL(context.Background(), "laravel_app", badOut); err == nil {
+            t.Fatalf("ExportSQL seharusnya menolak path ekspor %q", badOut)
+        }
+    }
 }
 
 func TestCreateDatabaseIfNotExists(t *testing.T) {

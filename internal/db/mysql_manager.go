@@ -222,6 +222,9 @@ func (m *MySQLManager) ExportSQL(ctx context.Context, dbName string, outFilePath
     if cleanedOut == "" || cleanedOut == "." {
         return errors.New("path file tujuan ekspor SQL tidak boleh kosong")
     }
+    if !strings.EqualFold(filepath.Ext(cleanedOut), ".sql") {
+        return fmt.Errorf("format file ekspor %q tidak didukung, gunakan akhiran .sql", filepath.Base(cleanedOut))
+    }
 
     dumpBin := m.mysqldumpExe()
     if !fileExists(dumpBin) {

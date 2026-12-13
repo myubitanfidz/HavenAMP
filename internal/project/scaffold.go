@@ -114,6 +114,9 @@ func ValidateProjectName(name string) (string, error) {
 	if _, reserved := windowsReservedNames[normalized]; reserved {
 		return "", fmt.Errorf("nama proyek %q merupakan nama perangkat terlarang di Windows", normalized)
 	}
+	if domain, err := vhost.NormalizeDomain(normalized); err == nil && vhost.IsReservedDomain(domain) {
+		return "", fmt.Errorf("nama proyek %q dicadangkan oleh HavenAMP (domain %s)", normalized, domain)
+	}
 	return normalized, nil
 }
 

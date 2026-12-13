@@ -99,6 +99,9 @@ func TestValidatorsAndSafeTargetDir(t *testing.T) {
 		"nul",
 		"com1",
 		"lpt9",
+		"db",
+		"DB",
+		"localhost",
 	}
 	for _, name := range invalidNames {
 		if _, err := ValidateProjectName(name); err == nil {

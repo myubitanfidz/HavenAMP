@@ -83,6 +83,17 @@ func NormalizeDomain(raw string) (string, error) {
     return cleaned, nil
 }
 
+// IsReservedDomain melaporkan domain yang tidak boleh dipakai proyek: db.test milik
+// Adminer (login root tanpa password) dan localhost / *.localhost milik loopback.
+func IsReservedDomain(domain string) bool {
+    d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+    switch d {
+    case DefaultAdminerDomain, "localhost", "localhost" + defaultDomainSuffix:
+        return true
+    }
+    return strings.HasSuffix(d, ".localhost")
+}
+
 // HasManagedDomain memeriksa secara read-only apakah domain sudah terdaftar di file hosts Windows.
 func HasManagedDomain(hostsPath string, domain string) bool {
     target := strings.ToLower(strings.TrimSpace(domain))

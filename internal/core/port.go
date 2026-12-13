@@ -5,6 +5,7 @@ package core
 import (
     "fmt"
     "net"
+    "os"
     "strconv"
     "strings"
     "unsafe"
@@ -142,8 +143,15 @@ func InspectPorts(ports []int) ([]PortStatus, error) {
     return results, nil
 }
 
-// FreePort menghentikan proses yang sedang menduduki port tujuan, kecuali PID sistem kritis Windows.
+// FreePort menghentikan proses yang sedang menduduki port tujuan, kecuali PID sistem kritis Windows
+// atau proses HavenAMP sendiri.
 func FreePort(port int) error {
+    return FreePortExcluding(port, nil)
+}
+
+// FreePortExcluding menghentikan proses pemilik port kecuali PID sistem Windows, PID HavenAMP saat
+// ini, atau PID layanan aktif HavenAMP beserta proses anaknya (misalnya worker Nginx).
+func FreePortExcluding(port int, protectedPIDs map[int]bool) error {
     status, err := InspectPort(port)
     if err != nil {
         return err
@@ -151,11 +159,24 @@ func FreePort(port int) error {
     if !status.InUse {
         return nil
     }
-    if status.PID < minKillablePID {
-        return fmt.Errorf("port %d dipakai oleh proses sistem (%s, PID %d) dan tidak boleh dihentikan paksa", port, status.ProcessName, status.PID)
+    var expanded map[int]bool
+    if len(protectedPIDs) > 0 {
+        expanded = ExpandOwnPIDsWithChildren(protectedPIDs)
     }
+    return validateAndFreePortStatus(status, os.Getpid(), expanded, KillProcessTree)
+}
 
-    return KillProcessTree(status.PID)
+func validateAndFreePortStatus(status PortStatus, selfPID int, protectedPIDs map[int]bool, killFn func(int) error) error {
+    if !status.InUse {
+        return nil
+    }
+    if status.PID < minKillablePID {
+        return fmt.Errorf("port %d dipakai oleh proses sistem (%s, PID %d) dan tidak boleh dihentikan paksa", status.Port, status.ProcessName, status.PID)
+    }
+    if (selfPID > 0 && status.PID == selfPID) || protectedPIDs[status.PID] {
+        return fmt.Errorf("port %d sedang digunakan oleh proses HavenAMP sendiri (%s, PID %d); hentikan layanan lewat tombol Stop", status.Port, status.ProcessName, status.PID)
+    }
+    return killFn(status.PID)
 }
 
 func getExtendedTCPTable(family uintptr) ([]byte, error) {

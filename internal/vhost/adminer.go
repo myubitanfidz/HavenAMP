@@ -21,7 +21,7 @@ const (
 )
 
 // adminerLauncherPHP membungkus adminer.php agar login root lokal tanpa password
-// diizinkan khusus dari 127.0.0.1 / ::1, mendukung Adminer 4.x maupun 5.x/6.x (namespaced),
+// diizinkan khusus dari 127.0.0.1 / ::1 tanpa header proxy/tunnel, mendukung Adminer 4.x maupun 5.x/6.x (namespaced),
 // serta menyisipkan inisialisasi tema anti-FOUC dan kontrol tema Cerah/Gelap/Sistem pada respons HTML.
 const adminerLauncherPHP = `<?php
 // HAVENAMP_ADMINER_LAUNCHER
@@ -29,6 +29,13 @@ $remoteAddr = $_SERVER['REMOTE_ADDR'] ?? '';
 if ($remoteAddr !== '127.0.0.1' && $remoteAddr !== '::1') {
     http_response_code(403);
     exit('Akses Adminer lokal hanya diizinkan dari 127.0.0.1.');
+}
+// Tunnel/proxy (cloudflared, ngrok) terhubung dari 127.0.0.1, jadi tolak request yang membawa header proxy.
+foreach (['HTTP_CF_CONNECTING_IP', 'HTTP_CF_RAY', 'HTTP_X_FORWARDED_FOR', 'HTTP_X_REAL_IP', 'HTTP_FORWARDED', 'HTTP_CDN_LOOP'] as $proxyHeader) {
+    if (isset($_SERVER[$proxyHeader])) {
+        http_response_code(403);
+        exit('Akses Adminer melalui proxy atau tunnel tidak diizinkan.');
+    }
 }
 
 function adminer_object() {

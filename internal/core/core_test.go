@@ -356,3 +356,35 @@ func TestGetProcessWorkingSetMBAndNoHandleLeak(t *testing.T) {
         t.Fatalf("terdeteksi indikasi kebocoran handle Win32: before=%d after=%d", before, after)
     }
 }
+
+func TestFreePortBlocksSelfAndProtectedPIDs(t *testing.T) {
+    killed := 0
+    killFn := func(pid int) error {
+        killed++
+        return nil
+    }
+
+    if err := validateAndFreePortStatus(PortStatus{Port: 80, InUse: true, PID: 1234, ProcessName: "HavenAMP.exe"}, 1234, nil, killFn); err == nil {
+        t.Fatalf("validateAndFreePortStatus seharusnya memblokir PID HavenAMP sendiri")
+    }
+    if err := validateAndFreePortStatus(PortStatus{Port: 3306, InUse: true, PID: 5678, ProcessName: "mysqld.exe"}, 1234, map[int]bool{5678: true}, killFn); err == nil {
+        t.Fatalf("validateAndFreePortStatus seharusnya memblokir PID layanan aktif HavenAMP")
+    }
+    if killed != 0 {
+        t.Fatalf("killFn tidak boleh dipanggil untuk PID terlindungi, terhitung %d", killed)
+    }
+    if err := validateAndFreePortStatus(PortStatus{Port: 8080, InUse: true, PID: 9999, ProcessName: "conflict.exe"}, 1234, map[int]bool{5678: true}, killFn); err != nil || killed != 1 {
+        t.Fatalf("PID konflik eksternal seharusnya diizinkan: err=%v killed=%d", err, killed)
+    }
+
+    ln, err := net.Listen("tcp", "127.0.0.1:0")
+    if err != nil {
+        t.Fatalf("gagal membuka listener uji: %v", err)
+    }
+    defer func() { _ = ln.Close() }()
+
+    port := ln.Addr().(*net.TCPAddr).Port
+    if err := FreePort(port); err == nil {
+        t.Fatalf("FreePort seharusnya menolak menghentikan proses pemilik port milik os.Getpid()")
+    }
+}

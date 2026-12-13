@@ -102,6 +102,9 @@ func (r *Registry) Add(rootPath string, customDomain string) (Project, error) {
     if err != nil {
         return Project{}, err
     }
+    if IsReservedDomain(domain) {
+        return Project{}, fmt.Errorf("domain %q dicadangkan oleh HavenAMP dan tidak boleh dipakai proyek", domain)
+    }
 
     docRoot, framework := DetectProjectRoot(absRoot)
 

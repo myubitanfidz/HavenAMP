@@ -130,6 +130,11 @@ server {
     charset utf-8;
     client_max_body_size 512M;
 
+    # adminer.php hanya boleh dimuat lewat peluncur index.php (cek loopback + header proxy).
+    location = /adminer.php {
+        deny all;
+    }
+
     location / {
         try_files $uri $uri/ /index.php?$query_string;
     }

@@ -5,6 +5,7 @@ package main
 import (
     "archive/zip"
     "context"
+    "net"
     "os"
     "path/filepath"
     "strings"
@@ -354,6 +355,29 @@ func TestSecurityValidateExternalURLAndOpenFolderInExplorer(t *testing.T) {
     }
     if err := app.OpenFolderInExplorer(filepath.Join(t.TempDir(), "missing")); err == nil {
         t.Fatalf("OpenFolderInExplorer seharusnya menolak path yang tidak ada")
+    }
+    for _, unc := range []string{`\\127.0.0.1\c$`, `//127.0.0.1/c$`, `\\?\UNC\server\share`} {
+        if err := app.OpenFolderInExplorer(unc); err == nil {
+            t.Fatalf("OpenFolderInExplorer seharusnya menolak path UNC %q", unc)
+        }
+    }
+
+    ln, err := net.Listen("tcp", "127.0.0.1:0")
+    if err != nil {
+        t.Fatalf("gagal membuka listener uji: %v", err)
+    }
+    defer func() { _ = ln.Close() }()
+    if err := app.FreeConflictingPort(ln.Addr().(*net.TCPAddr).Port); err == nil {
+        t.Fatalf("FreeConflictingPort seharusnya menolak mematikan PID milik HavenAMP sendiri")
+    }
+
+    // Pastikan entri projects.json lawas/manipulasi dengan domain db.test ditolak saat share publik.
+    tamperedProjects := filepath.Join(app.paths.Root, "config", "projects.json")
+    _ = os.MkdirAll(filepath.Dir(tamperedProjects), 0o755)
+    _ = os.WriteFile(tamperedProjects, []byte(`{"projects":[{"id":"legacy-db","name":"db","domain":"db.test","rootPath":"C:\\tmp","documentRoot":"C:\\tmp","framework":"php"}]}`), 0o644)
+    reloadedApp := newAppWithRuntimeRoot(app.paths.Root)
+    if _, err := reloadedApp.StartProjectShareWithProvider("legacy-db", "cloudflare"); err == nil || !strings.Contains(err.Error(), "dicadangkan") {
+        t.Fatalf("StartProjectShareWithProvider seharusnya menolak domain db.test, dapat: %v", err)
     }
 }
 

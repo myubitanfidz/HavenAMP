@@ -119,8 +119,6 @@ export function SetMinimizeToTray(arg1:boolean):Promise<void>;
 
 export function SetShareProvider(arg1:string):Promise<share.Status>;
 
-export function SetTrayIcon(arg1:Array<number>):Promise<void>;
-
 export function ShowWindow():Promise<void>;
 
 export function StartAllServices():Promise<main.ActionResult>;

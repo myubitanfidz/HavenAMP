@@ -7,11 +7,13 @@ import (
     "fmt"
     "path/filepath"
     "strings"
-    "syscall"
     "unsafe"
 
+    "golang.org/x/sys/windows"
     "golang.org/x/sys/windows/registry"
 )
+
+var procSendMessageTimeout = user32DLL.NewProc("SendMessageTimeoutW")
 
 const (
     userEnvSubKey   = "Environment"
@@ -137,19 +139,17 @@ func RemoveManagedUserPaths(managedRoot string) (bool, error) {
 // BroadcastEnvironmentChange memberi tahu Windows Explorer dan proses baru bahwa
 // variabel lingkungan user telah diperbarui.
 func BroadcastEnvironmentChange() error {
-    envPtr, err := syscall.UTF16PtrFromString("Environment")
+    envPtr, err := windows.UTF16PtrFromString("Environment")
     if err != nil {
         return err
     }
 
-    user32 := syscall.NewLazyDLL("user32.dll")
-    sendMessageTimeout := user32.NewProc("SendMessageTimeoutW")
-    if err := sendMessageTimeout.Find(); err != nil {
+    if err := procSendMessageTimeout.Find(); err != nil {
         return fmt.Errorf("SendMessageTimeoutW tidak tersedia: %w", err)
     }
 
     var result uintptr
-    ret, _, callErr := sendMessageTimeout.Call(
+    ret, _, callErr := procSendMessageTimeout.Call(
         hwndBroadcast,
         wmSettingChange,
         0,
