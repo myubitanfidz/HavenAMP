@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"havenamp/internal/composer"
 	"havenamp/internal/sys"
@@ -26,6 +28,26 @@ func TestMain(m *testing.M) {
 }
 
 func runFakePHPHelper(mode string) {
+	if mode == "child-hold-stdout" {
+		fmt.Fprintln(os.Stdout, "CHILD_HOLDING_PIPE")
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	}
+	if mode == "spawn-hanging-child" {
+		self, err := os.Executable()
+		if err != nil {
+			os.Exit(2)
+		}
+		child := exec.Command(self, "child")
+		child.Env = append(os.Environ(), "HAVENAMP_FAKE_PHP_MODE=child-hold-stdout")
+		child.Stdout = os.Stdout
+		child.Stderr = os.Stderr
+		if err := child.Start(); err != nil {
+			os.Exit(2)
+		}
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	}
 	args := os.Args[1:]
 	if len(args) >= 4 && args[1] == "create-project" && args[2] == "laravel/laravel" {
 		targetDir := args[3]
@@ -540,5 +562,53 @@ func copySelfAsExe(t *testing.T, destPath string) {
 	}
 	if err := dst.Close(); err != nil {
 		t.Fatalf("close fake exe: %v", err)
+	}
+}
+
+func TestRunStreamingCommandCancelKillsChildHoldingStdoutPipe(t *testing.T) {
+	t.Setenv("HAVENAMP_FAKE_PHP_MODE", "spawn-hanging-child")
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	childReady := make(chan struct{})
+	var sawReady bool
+	deps := Dependencies{
+		OnProgress: func(ev CreateProgressEvent) {
+			if strings.Contains(ev.Line, "CHILD_HOLDING_PIPE") && !sawReady {
+				sawReady = true
+				close(childReady)
+			}
+		},
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runStreamingCommand(ctx, selfExe, []string{"hang"}, "", "composer-create", deps)
+	}()
+
+	select {
+	case <-childReady:
+	case <-time.After(5 * time.Second):
+		t.Fatal("child process tidak sempat menulis ke StdoutPipe")
+	}
+
+	startCancel := time.Now()
+	cancel()
+
+	select {
+	case runErr := <-done:
+		if runErr == nil {
+			t.Fatal("runStreamingCommand seharusnya mengembalikan error saat dibatalkan")
+		}
+		if elapsed := time.Since(startCancel); elapsed > 6*time.Second {
+			t.Fatalf("pembatalan terlalu lambat (%v), seharusnya selesai cepat lewat KillProcessTree", elapsed)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("runStreamingCommand menggantung saat subproses anak menahan StdoutPipe")
 	}
 }

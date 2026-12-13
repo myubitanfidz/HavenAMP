@@ -14,8 +14,10 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
+	"time"
 
 	"havenamp/internal/composer"
+	"havenamp/internal/core"
 	"havenamp/internal/sys"
 	"havenamp/internal/vhost"
 )
@@ -490,6 +492,13 @@ func runStreamingCommand(ctx context.Context, exePath string, args []string, wor
 		CreationFlags: createNoWindowFlag,
 	}
 	cmd.Env = buildCommandEnv(deps.PHPDir, deps.MySQLBinDir, deps.ComposerDir)
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return core.KillProcessTree(cmd.Process.Pid)
+	}
+	cmd.WaitDelay = 3 * time.Second
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
