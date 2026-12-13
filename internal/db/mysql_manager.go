@@ -292,6 +292,7 @@ func (m *MySQLManager) mysqldumpExe() string {
 func (m *MySQLManager) baseClientArgs() []string {
     args := []string{
         "--protocol=tcp",
+        "--ssl-mode=DISABLED",
         "-h", m.cfg.Host,
         "-P", strconv.Itoa(m.cfg.Port),
         "-u", m.cfg.User,

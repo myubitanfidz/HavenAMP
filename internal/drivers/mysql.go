@@ -196,7 +196,6 @@ func (d *MySQLDriver) Start() error {
         BinaryPath: d.cfg.Paths.MySQLBinary(),
         Args: []string{
             "--defaults-file=" + toForwardSlash(d.cfg.Paths.MySQLConfFile()),
-            "--console",
         },
         WorkDir: d.cfg.Paths.MySQLDir(),
         LogPath: filepath.Join(d.cfg.Paths.LogsDir, "mysql-stdout.log"),

@@ -136,4 +136,7 @@ func TestCreateDatabaseIfNotExists(t *testing.T) {
     if !strings.Contains(string(rawArgs), wantSQL) {
         t.Fatalf("argumen SQL tidak sesuai.\ndapat:\n%s\nharap memuat:\n%s", string(rawArgs), wantSQL)
     }
+    if !strings.Contains(string(rawArgs), "--ssl-mode=DISABLED") {
+        t.Fatalf("argumen CLI MySQL seharusnya menyertakan --ssl-mode=DISABLED, dapat:\n%s", string(rawArgs))
+    }
 }

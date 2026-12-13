@@ -849,33 +849,20 @@ func (a *App) OpenRuntimeFolder() error {
     return a.OpenFolderInExplorer(root)
 }
 
-// OpenTerminal meluncurkan Windows Terminal (atau PowerShell) dengan PHP & MySQL aktif
-// disuntikkan ke urutan terdepan PATH khusus sesi terminal tersebut.
+// OpenTerminal meluncurkan Windows Terminal (atau PowerShell) di direktori runtime dengan
+// PHP, MySQL, dan Composer aktif di PATH sesi terminal tersebut.
 func (a *App) OpenTerminal() error {
     a.stateMu.RLock()
     phpDir := a.paths.PHPCurrentDir()
     mysqlBinDir := filepath.Join(a.paths.MySQLDir(), "bin")
+    composerDir := filepath.Join(a.paths.BinDir, "composer")
     workDir := a.paths.Root
     a.stateMu.RUnlock()
 
-    sessionPath := strings.Join([]string{phpDir, mysqlBinDir, os.Getenv("PATH")}, ";")
-    env := append(os.Environ(), "PATH="+sessionPath)
-
-    var cmd *exec.Cmd
-    if wtPath, err := exec.LookPath("wt.exe"); err == nil {
-        cmd = exec.Command(wtPath, "-d", workDir)
-    } else {
-        cmd = exec.Command("cmd.exe", "/C", "start", "powershell.exe", "-NoExit")
-        cmd.Dir = workDir
+    if err := os.MkdirAll(workDir, 0o755); err != nil {
+        return fmt.Errorf("gagal menyiapkan direktori kerja terminal: %w", err)
     }
-    cmd.Env = env
-    if err := cmd.Start(); err != nil {
-        return err
-    }
-    go func() {
-        _ = cmd.Wait()
-    }()
-    return nil
+    return sys.OpenProjectTerminal(workDir, phpDir, mysqlBinDir, composerDir)
 }
 
 // GetDatabaseInfo mengembalikan ringkasan layanan MySQL dan ketersediaan Adminer.
