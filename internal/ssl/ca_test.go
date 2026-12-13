@@ -1,6 +1,14 @@
 package ssl
 
-import "testing"
+import (
+    "encoding/pem"
+    "os"
+    "path/filepath"
+    "testing"
+    "unsafe"
+
+    "golang.org/x/sys/windows"
+)
 
 func TestManagerIsRootCATrusted(t *testing.T) {
     mgr, err := NewManager(t.TempDir())
@@ -10,10 +18,10 @@ func TestManagerIsRootCATrusted(t *testing.T) {
 
     calls := 0
     trusted := true
-    mgr.checkTrust = func(commonName string) bool {
+    mgr.checkTrust = func(certPath string) bool {
         calls++
-        if commonName != RootCACommonName {
-            t.Fatalf("commonName salah: dapat %q, ingin %q", commonName, RootCACommonName)
+        if certPath != mgr.RootCertPath() {
+            t.Fatalf("certPath salah: dapat %q, ingin %q", certPath, mgr.RootCertPath())
         }
         return trusted
     }
@@ -43,5 +51,58 @@ func TestManagerIsRootCATrusted(t *testing.T) {
     }
     if calls != 2 {
         t.Fatalf("checkTrust seharusnya dipanggil ulang setelah invalidasi cache, calls=%d", calls)
+    }
+}
+
+func TestWin32CertOpenSystemStoreDERMatching(t *testing.T) {
+    tmpDir := t.TempDir()
+    mgr, err := NewManager(tmpDir)
+    if err != nil {
+        t.Fatalf("NewManager gagal: %v", err)
+    }
+    pair, err := mgr.EnsureRootCA()
+    if err != nil {
+        t.Fatalf("EnsureRootCA gagal: %v", err)
+    }
+
+    // Sertifikat lokal baru yang belum dipasang ke store ROOT harus false (tanpa false-positive CN).
+    if IsRootCATrusted(pair.CertPath) {
+        t.Fatalf("IsRootCATrusted seharusnya false untuk CA lokal baru yang belum ada di Windows ROOT store")
+    }
+    if IsRootCATrusted(filepath.Join(tmpDir, "missing.crt")) {
+        t.Fatalf("IsRootCATrusted seharusnya false untuk file yang tidak ada")
+    }
+
+    // Ambil satu sertifikat asli dari Windows ROOT store, simpan sebagai PEM sementara, dan pastikan cocok exact DER.
+    storeName, err := windows.UTF16PtrFromString("ROOT")
+    if err != nil {
+        t.Fatalf("UTF16PtrFromString: %v", err)
+    }
+    store, err := windows.CertOpenSystemStore(0, storeName)
+    if err != nil || store == 0 {
+        t.Fatalf("CertOpenSystemStore(ROOT) gagal: %v", err)
+    }
+    defer func() {
+        _ = windows.CertCloseStore(store, 0)
+    }()
+
+    certCtx, err := windows.CertEnumCertificatesInStore(store, nil)
+    if err != nil || certCtx == nil || certCtx.EncodedCert == nil || certCtx.Length == 0 {
+        t.Skip("Windows ROOT store kosong pada lingkungan uji ini")
+    }
+    rawDER := append([]byte(nil), unsafe.Slice(certCtx.EncodedCert, int(certCtx.Length))...)
+    _ = windows.CertFreeCertificateContext(certCtx)
+
+    pemBytes := pem.EncodeToMemory(&pem.Block{
+        Type:  "CERTIFICATE",
+        Bytes: rawDER,
+    })
+    trustedCertPath := filepath.Join(tmpDir, "system-root.crt")
+    if err := os.WriteFile(trustedCertPath, pemBytes, 0o644); err != nil {
+        t.Fatalf("WriteFile system-root.crt: %v", err)
+    }
+
+    if !IsRootCATrusted(trustedCertPath) {
+        t.Fatalf("IsRootCATrusted seharusnya true untuk sertifikat DER yang berasal dari Windows ROOT store")
     }
 }

@@ -3,7 +3,10 @@
 package ssl
 
 import (
+    "bytes"
     "context"
+    "crypto/x509"
+    "encoding/pem"
     "errors"
     "fmt"
     "os"
@@ -12,6 +15,9 @@ import (
     "strings"
     "syscall"
     "time"
+    "unsafe"
+
+    "golang.org/x/sys/windows"
 )
 
 const (
@@ -19,18 +25,80 @@ const (
     certutilTimeout           = 10 * time.Second
 )
 
-// IsRootCATrusted memeriksa apakah Root CA sudah terpasang di Windows Local Machine Root Store.
-// Operasi baca ini berjalan tanpa memerlukan hak Administrator.
-func IsRootCATrusted(commonName string) bool {
-    if strings.TrimSpace(commonName) == "" {
+// IsRootCATrusted memeriksa apakah sertifikat Root CA lokal pada certPath sudah terpasang
+// di Windows Root Store secara in-process lewat Win32 CertOpenSystemStore ("ROOT")
+// dengan pencocokan langsung byte DER sertifikat tanpa subprocess certutil.exe.
+func IsRootCATrusted(certPath string) bool {
+    targetDER, err := readCertDER(certPath)
+    if err != nil {
         return false
     }
 
-    ctx, cancel := context.WithTimeout(context.Background(), certutilTimeout)
-    defer cancel()
+    storeName, err := windows.UTF16PtrFromString("ROOT")
+    if err != nil {
+        return false
+    }
+    store, err := windows.CertOpenSystemStore(0, storeName)
+    if err != nil || store == 0 {
+        return false
+    }
+    defer func() {
+        _ = windows.CertCloseStore(store, 0)
+    }()
 
-    cmd := newHiddenCertutil(ctx, "-verifystore", "Root", commonName)
-    return cmd.Run() == nil
+    return isCertDERInStore(store, targetDER)
+}
+
+func readCertDER(certPath string) ([]byte, error) {
+    trimmed := strings.TrimSpace(certPath)
+    if trimmed == "" {
+        return nil, errors.New("path sertifikat kosong")
+    }
+    raw, err := os.ReadFile(filepath.Clean(trimmed))
+    if err != nil {
+        return nil, err
+    }
+
+    rest := raw
+    for len(rest) > 0 {
+        var block *pem.Block
+        block, rest = pem.Decode(rest)
+        if block == nil {
+            break
+        }
+        if block.Type == "CERTIFICATE" && len(block.Bytes) > 0 {
+            if _, err := x509.ParseCertificate(block.Bytes); err == nil {
+                return block.Bytes, nil
+            }
+        }
+    }
+
+    if cert, err := x509.ParseCertificate(raw); err == nil && len(cert.Raw) > 0 {
+        return cert.Raw, nil
+    }
+    return nil, errors.New("format sertifikat DER/PEM tidak valid")
+}
+
+func isCertDERInStore(store windows.Handle, targetDER []byte) bool {
+    if store == 0 || len(targetDER) == 0 {
+        return false
+    }
+
+    var prev *windows.CertContext
+    for {
+        certCtx, err := windows.CertEnumCertificatesInStore(store, prev)
+        if err != nil || certCtx == nil {
+            return false
+        }
+        if certCtx.EncodedCert != nil && int(certCtx.Length) == len(targetDER) {
+            der := unsafe.Slice(certCtx.EncodedCert, int(certCtx.Length))
+            if bytes.Equal(der, targetDER) {
+                _ = windows.CertFreeCertificateContext(certCtx)
+                return true
+            }
+        }
+        prev = certCtx
+    }
 }
 
 // TrustCertInWindowsStore memasang sertifikat .crt ke Windows Local Machine Trusted Root Store.

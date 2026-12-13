@@ -54,7 +54,7 @@ type Manager struct {
     trustCached    bool
     trustValue     bool
     trustExpiresAt time.Time
-    checkTrust     func(commonName string) bool
+    checkTrust     func(certPath string) bool
 }
 
 // NewManager membuat pengelola sertifikat SSL yang menyimpan file di sslDir.
@@ -111,7 +111,7 @@ func (m *Manager) Status() Status {
             if checkFn == nil {
                 checkFn = IsRootCATrusted
             }
-            trusted = checkFn(RootCACommonName)
+            trusted = checkFn(certPath)
             m.trustMu.Lock()
             m.trustCached = true
             m.trustValue = trusted
