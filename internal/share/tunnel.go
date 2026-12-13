@@ -261,9 +261,9 @@ func MaskAuthToken(raw string) string {
     }
     runes := []rune(trimmed)
     if len(runes) <= 8 {
-        return "â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢"
+        return "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022"
     }
-    return string(runes[:4]) + "â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢" + string(runes[len(runes)-4:])
+    return string(runes[:4]) + "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022" + string(runes[len(runes)-4:])
 }
 
 // ExtractTryCloudflareURL mengambil URL publik trycloudflare.com pertama dari baris log cloudflared.

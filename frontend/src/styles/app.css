@@ -680,9 +680,9 @@ body {
 
 /* Service rows */
 .service-row {
-  display: grid;
-  grid-template-columns: minmax(150px, 1.2fr) minmax(180px, 1.8fr) auto;
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 16px;
   padding: 14px 16px;
   border-bottom: 1px solid var(--border);
@@ -694,7 +694,7 @@ body {
 
 @media (max-width: 720px) {
   .service-row {
-    grid-template-columns: 1fr;
+    flex-wrap: wrap;
     gap: var(--space-2);
   }
 }
@@ -1510,12 +1510,14 @@ progress.progress-bar:indeterminate::-webkit-progress-value {
   transition-behavior: allow-discrete;
 }
 
-.toast-region:popover-open {
+.toast-region:popover-open,
+.toast-region[data-open="true"] {
   opacity: 1;
 }
 
 @starting-style {
-  .toast-region:popover-open {
+  .toast-region:popover-open,
+  .toast-region[data-open="true"] {
     opacity: 0;
   }
 }

@@ -435,11 +435,11 @@ func TestValidateAndMaskNgrokAuthToken(t *testing.T) {
     if m := MaskAuthToken(""); m != "" {
         t.Fatalf("MaskAuthToken kosong seharusnya kosong, dapat %q", m)
     }
-    if m := MaskAuthToken("12345678"); m != "â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢" {
+    if m := MaskAuthToken("12345678"); m != "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022" {
         t.Fatalf("MaskAuthToken <=8 karakter seharusnya disamarkan penuh, dapat %q", m)
     }
-    if m := MaskAuthToken("2abc123456789wxyz"); m != "2abcâ€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢wxyz" {
-        t.Fatalf("MaskAuthToken = %q, harap %q", m, "2abcâ€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢wxyz")
+    if m := MaskAuthToken("2abc123456789wxyz"); m != "2abc\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022wxyz" {
+        t.Fatalf("MaskAuthToken = %q, harap %q", m, "2abc\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022wxyz")
     }
 }
 
@@ -484,7 +484,7 @@ func TestConfigureNgrokAuthTokenWritesPortableConfigAndMasksStatus(t *testing.T)
     }
 
     st := mgr.Status()
-    if !st.NgrokAuthConfigured || st.NgrokAuthMasked != "2xyzâ€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢9999" {
+    if !st.NgrokAuthConfigured || st.NgrokAuthMasked != "2xyz\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u20229999" {
         t.Fatalf("Status auth ngrok tidak sesuai: %+v", st)
     }
     stJSON, err := json.Marshal(st)
@@ -499,7 +499,7 @@ func TestConfigureNgrokAuthTokenWritesPortableConfigAndMasksStatus(t *testing.T)
     restartedMgr := NewManager(binDir, logsDir)
     restartedMgr.SetEtcDir(etcDir)
     restartedSt := restartedMgr.Status()
-    if !restartedSt.NgrokAuthConfigured || restartedSt.NgrokAuthMasked != "2xyzâ€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢9999" {
+    if !restartedSt.NgrokAuthConfigured || restartedSt.NgrokAuthMasked != "2xyz\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u20229999" {
         t.Fatalf("Status setelah restart tidak memulihkan status auth ngrok: %+v", restartedSt)
     }
 }

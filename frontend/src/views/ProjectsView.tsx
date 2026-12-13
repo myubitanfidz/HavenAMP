@@ -76,7 +76,6 @@ export const ProjectsView = memo(function ProjectsView({
 }: ProjectsViewProps) {
   const [projects, setProjects] = useState<Project[]>([]);
   const [sslStatus, setSSLStatus] = useState<SSLStatus | null>(null);
-  const [rootCATrusted, setRootCATrusted] = useState(true);
   const [newModalOpen, setNewModalOpen] = useState(false);
   const [shareStatus, setShareStatus] = useState<ShareStatus | null>(null);
   const [downloadProgress, setDownloadProgress] = useState<ShareDownloadProgress | null>(null);
@@ -111,7 +110,6 @@ export const ProjectsView = memo(function ProjectsView({
       ]);
       setProjects(list);
       setSSLStatus(ssl);
-      setRootCATrusted(ssl.rootTrusted);
       applyShareStatus(share);
     } catch (err) {
       onNotify("err", formatError(err));
@@ -228,7 +226,6 @@ export const ProjectsView = memo(function ProjectsView({
     try {
       const next = await havenampApi.TrustLocalRootCA();
       setSSLStatus(next);
-      setRootCATrusted(next.rootTrusted);
       if (next.rootTrusted) {
         onNotify("ok", "Root CA lokal HavenAMP berhasil dipasang ke Windows Trusted Root Store.");
       } else {
@@ -470,7 +467,8 @@ export const ProjectsView = memo(function ProjectsView({
   };
 
   const isBusy = busyKey !== null;
-  const showSSLTrustBanner = projects.some((p) => p.sslEnabled) && !rootCATrusted;
+  const rootCATrusted = Boolean(sslStatus?.rootTrusted);
+  const showSSLTrustBanner = projects.some((p) => p.sslEnabled) && sslStatus !== null && !rootCATrusted;
 
   return (
     <div className="page">

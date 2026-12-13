@@ -234,7 +234,7 @@ export const LogsPortsView = memo(function LogsPortsView({ onNotify, windowVisib
                 const procName = (item.processName ?? "").trim().toLowerCase();
                 const isStack = STACK_PROCESSES.has(procName);
                 const isConflict = item.inUse && !isStack;
-                const canKill = item.inUse && (item.pid ?? 0) >= 5;
+                const canKill = isConflict && (item.pid ?? 0) >= 5;
 
                 return (
                   <tr key={item.port} className={isConflict ? "row-conflict" : undefined}>
