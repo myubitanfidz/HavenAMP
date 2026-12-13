@@ -268,8 +268,12 @@ func TestNginxGeneratorSyncHTTPHTTPSAndAdminer(t *testing.T) {
         },
     }
 
-    if err := gen.SyncAll(projects); err != nil {
+    changed, err := gen.SyncAll(projects)
+    if err != nil {
         t.Fatalf("SyncAll Nginx gagal: %v", err)
+    }
+    if !changed {
+        t.Fatalf("SyncAll pertama seharusnya melaporkan changed=true")
     }
 
     generatedPath := filepath.Join(sitesDir, "auto.app.test.conf")
@@ -678,5 +682,112 @@ func TestRenderAdminerConfigServesStaticAssetsLocally(t *testing.T) {
     }
     if strings.Contains(conf, `\.css$`) {
         t.Fatalf("aset statis .css tidak boleh diarahkan ke PHP-CGI:\n%s", conf)
+    }
+}
+
+func TestRegistryCountAndNginxSyncAllNoOpWrite(t *testing.T) {
+    baseDir := t.TempDir()
+    reg, err := NewRegistry(filepath.Join(baseDir, "projects.json"))
+    if err != nil {
+        t.Fatalf("NewRegistry gagal: %v", err)
+    }
+    if got := reg.Count(); got != 0 {
+        t.Fatalf("Count awal = %d, ingin 0", got)
+    }
+
+    p1Dir := filepath.Join(baseDir, "proj1")
+    p2Dir := filepath.Join(baseDir, "proj2")
+    for _, d := range []string{p1Dir, p2Dir} {
+        if err := os.MkdirAll(d, 0o755); err != nil {
+            t.Fatalf("mkdir %s: %v", d, err)
+        }
+        if err := os.WriteFile(filepath.Join(d, "index.php"), []byte("<?php"), 0o644); err != nil {
+            t.Fatalf("write index.php: %v", err)
+        }
+    }
+
+    added1, err := reg.Add(p1Dir, "alpha.test")
+    if err != nil {
+        t.Fatalf("reg.Add 1: %v", err)
+    }
+    if got := reg.Count(); got != 1 {
+        t.Fatalf("Count setelah Add 1 = %d, ingin 1", got)
+    }
+    if _, err := reg.Add(p2Dir, "beta.test"); err != nil {
+        t.Fatalf("reg.Add 2: %v", err)
+    }
+    if got := reg.Count(); got != 2 {
+        t.Fatalf("Count setelah Add 2 = %d, ingin 2", got)
+    }
+
+    if allocs := testing.AllocsPerRun(100, func() { _ = reg.Count() }); allocs != 0 {
+        t.Fatalf("Registry.Count() seharusnya 0 alokasi, dapat %.1f", allocs)
+    }
+
+    if _, err := reg.Remove(added1.ID); err != nil {
+        t.Fatalf("reg.Remove: %v", err)
+    }
+    if got := reg.Count(); got != 1 {
+        t.Fatalf("Count setelah Remove = %d, ingin 1", got)
+    }
+
+    sitesDir := filepath.Join(baseDir, "sites-enabled")
+    adminerDir := filepath.Join(baseDir, "adminer")
+    if err := os.MkdirAll(adminerDir, 0o755); err != nil {
+        t.Fatalf("mkdir adminer: %v", err)
+    }
+    if err := os.WriteFile(filepath.Join(adminerDir, "adminer.php"), []byte("<?php"), 0o644); err != nil {
+        t.Fatalf("write adminer.php: %v", err)
+    }
+
+    gen, err := NewNginxGenerator(NginxGeneratorConfig{
+        SitesEnabledDir: sitesDir,
+        NginxConfDir:    filepath.Join(baseDir, "nginx"),
+        SSLDir:          filepath.Join(baseDir, "ssl"),
+        AdminerDir:      adminerDir,
+    })
+    if err != nil {
+        t.Fatalf("NewNginxGenerator: %v", err)
+    }
+
+    projects := reg.List()
+    changed, err := gen.SyncAll(projects)
+    if err != nil || !changed {
+        t.Fatalf("SyncAll awal ingin (true, nil), dapat (%v, %v)", changed, err)
+    }
+
+    betaConfPath := filepath.Join(sitesDir, "auto.beta.test.conf")
+    dbConfPath := filepath.Join(sitesDir, "auto.db.test.conf")
+    pastTime := added1.CreatedAt.Add(-2 * 3600 * 1e9)
+    for _, p := range []string{betaConfPath, dbConfPath} {
+        if err := os.Chtimes(p, pastTime, pastTime); err != nil {
+            t.Fatalf("Chtimes %s: %v", p, err)
+        }
+    }
+    beforeBetaInfo, err := os.Stat(betaConfPath)
+    if err != nil {
+        t.Fatalf("Stat beta conf: %v", err)
+    }
+    beforeDBInfo, err := os.Stat(dbConfPath)
+    if err != nil {
+        t.Fatalf("Stat db conf: %v", err)
+    }
+
+    // Pemanggilan ulang dengan proyek identik wajib no-op (tanpa tulis ulang disk).
+    changed, err = gen.SyncAll(projects)
+    if err != nil || changed {
+        t.Fatalf("SyncAll ulang identik ingin (false, nil), dapat (%v, %v)", changed, err)
+    }
+
+    afterBetaInfo, _ := os.Stat(betaConfPath)
+    afterDBInfo, _ := os.Stat(dbConfPath)
+    if !afterBetaInfo.ModTime().Equal(beforeBetaInfo.ModTime()) || !afterDBInfo.ModTime().Equal(beforeDBInfo.ModTime()) {
+        t.Fatalf("SyncAll no-op tidak boleh memodifikasi file yang isinya tidak berubah")
+    }
+
+    // Penghapusan proyek usang harus melaporkan changed=true.
+    changed, err = gen.SyncAll(nil)
+    if err != nil || !changed {
+        t.Fatalf("SyncAll penghapusan stale ingin (true, nil), dapat (%v, %v)", changed, err)
     }
 }

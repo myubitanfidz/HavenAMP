@@ -20,7 +20,29 @@ import (
     "havenamp/internal/vhost"
 )
 
-const bytesPerMB = 1024.0 * 1024.0
+const (
+    bytesPerMB          = 1024.0 * 1024.0
+    runtimeSizeCacheTTL = 30 * time.Second
+)
+
+type runtimeSizeCacheEntry struct {
+    binSizeMB   float64
+    totalSizeMB float64
+    expiresAt   time.Time
+}
+
+var (
+    runtimeSizeMu    sync.Mutex
+    runtimeSizeCache = make(map[string]runtimeSizeCacheEntry)
+)
+
+// InvalidateRuntimeSizeCache menghapus cache TTL perhitungan ukuran disk runtime
+// agar pemindaian berikutnya menghitung ulang ukuran terbaru pasca-instalasi modul.
+func InvalidateRuntimeSizeCache() {
+    runtimeSizeMu.Lock()
+    clear(runtimeSizeCache)
+    runtimeSizeMu.Unlock()
+}
 
 // HealthCheckInput menyediakan seluruh dependensi runtime yang akan diaudit.
 type HealthCheckInput struct {
@@ -31,6 +53,7 @@ type HealthCheckInput struct {
     PHP            *drivers.PHPDriver
     MySQL          *drivers.MySQLDriver
     SSLMgr         *ssl.Manager
+    VersionCache   *drivers.BinaryVersionCache
     SkipBinaryExec bool
     SkipRegistry   bool
 }
@@ -65,15 +88,15 @@ func RunHealthCheck(in HealthCheckInput) HealthReport {
     wg.Add(8)
     go func() {
         defer wg.Done()
-        items[0] = checkDriverBinary("nginx_bin", "Binary Nginx", in.Nginx, in.SkipBinaryExec)
+        items[0] = checkDriverBinary("nginx_bin", "Binary Nginx", in.Nginx, paths.NginxBinary(), "-v", in.VersionCache, in.SkipBinaryExec)
     }()
     go func() {
         defer wg.Done()
-        items[1] = checkDriverBinary("php_bin", "Binary PHP FastCGI (NTS)", in.PHP, in.SkipBinaryExec)
+        items[1] = checkDriverBinary("php_bin", "Binary PHP FastCGI (NTS)", in.PHP, filepath.Join(paths.PHPCurrentDir(), "php-cgi.exe"), "-v", in.VersionCache, in.SkipBinaryExec)
     }()
     go func() {
         defer wg.Done()
-        items[2] = checkDriverBinary("mysql_bin", "Binary MySQL Server", in.MySQL, in.SkipBinaryExec)
+        items[2] = checkDriverBinary("mysql_bin", "Binary MySQL Server", in.MySQL, paths.MySQLBinary(), "--version", in.VersionCache, in.SkipBinaryExec)
     }()
     go func() {
         defer wg.Done()
@@ -156,7 +179,7 @@ func RunHealthCheck(in HealthCheckInput) HealthReport {
     }
 }
 
-func checkDriverBinary(key, title string, drv drivers.ServiceDriver, skipExec bool) HealthCheckItem {
+func checkDriverBinary(key, title string, drv drivers.ServiceDriver, binaryPath, versionFlag string, verCache *drivers.BinaryVersionCache, skipExec bool) HealthCheckItem {
     if drv == nil || !drv.IsInstalled() {
         return HealthCheckItem{
             Key:     key,
@@ -171,6 +194,16 @@ func checkDriverBinary(key, title string, drv drivers.ServiceDriver, skipExec bo
             Title:   title,
             Status:  "ok",
             Message: "File binary terdeteksi",
+        }
+    }
+    if verCache != nil && binaryPath != "" {
+        if ver := verCache.Resolve(binaryPath, versionFlag); ver != "" {
+            return HealthCheckItem{
+                Key:     key,
+                Title:   title,
+                Status:  "ok",
+                Message: fmt.Sprintf("Binary terpasang (v%s) dan terverifikasi siap dijalankan", ver),
+            }
         }
     }
     if err := drv.ValidateBinary(); err != nil {
@@ -428,6 +461,16 @@ func checkCorePorts(in HealthCheckInput) HealthCheckItem {
 }
 
 func calculateRuntimeSizesMB(rootDir string, binDir string, skipJunctionPath string) (float64, float64) {
+    cacheKey := strings.ToLower(filepath.Clean(rootDir))
+    now := time.Now()
+
+    runtimeSizeMu.Lock()
+    if entry, ok := runtimeSizeCache[cacheKey]; ok && now.Before(entry.expiresAt) {
+        runtimeSizeMu.Unlock()
+        return entry.binSizeMB, entry.totalSizeMB
+    }
+    runtimeSizeMu.Unlock()
+
     skipKey := strings.ToLower(filepath.Clean(skipJunctionPath))
     binKey := strings.ToLower(filepath.Clean(binDir))
     binPrefix := binKey + string(filepath.Separator)
@@ -460,7 +503,16 @@ func calculateRuntimeSizesMB(rootDir string, binDir string, skipJunctionPath str
         return nil
     })
 
-    return roundMB(binBytes), roundMB(totalBytes)
+    binMB, totalMB := roundMB(binBytes), roundMB(totalBytes)
+    runtimeSizeMu.Lock()
+    runtimeSizeCache[cacheKey] = runtimeSizeCacheEntry{
+        binSizeMB:   binMB,
+        totalSizeMB: totalMB,
+        expiresAt:   time.Now().Add(runtimeSizeCacheTTL),
+    }
+    runtimeSizeMu.Unlock()
+
+    return binMB, totalMB
 }
 
 func roundMB(totalBytes int64) float64 {

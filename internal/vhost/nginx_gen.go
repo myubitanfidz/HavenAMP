@@ -1,6 +1,7 @@
 package vhost
 
 import (
+    "bytes"
     "errors"
     "fmt"
     "os"
@@ -64,12 +65,14 @@ func AutoConfigFilename(domain string) string {
 }
 
 // SyncAll menyinkronkan seluruh proyek aktif serta vhost Adminer (db.test) bila tersedia,
-// lalu menghapus file auto.*.conf lama yang tidak lagi aktif.
-func (g *NginxGenerator) SyncAll(projects []Project) error {
+// melewati penulisan file yang isinya identik, menghapus auto.*.conf usang, dan mengembalikan
+// apakah ada file konfigurasi vhost yang benar-benar berubah.
+func (g *NginxGenerator) SyncAll(projects []Project) (bool, error) {
     if err := os.MkdirAll(g.cfg.SitesEnabledDir, 0o755); err != nil {
-        return fmt.Errorf("gagal membuat direktori sites-enabled %s: %w", g.cfg.SitesEnabledDir, err)
+        return false, fmt.Errorf("gagal membuat direktori sites-enabled %s: %w", g.cfg.SitesEnabledDir, err)
     }
 
+    changed := false
     expectedFiles := make(map[string]struct{}, len(projects)+1)
     for _, project := range projects {
         if !project.AutoManaged {
@@ -78,38 +81,54 @@ func (g *NginxGenerator) SyncAll(projects []Project) error {
 
         content, err := g.RenderProjectConfig(project)
         if err != nil {
-            return err
+            return changed, err
         }
 
         filename := AutoConfigFilename(project.Domain)
         expectedFiles[strings.ToLower(filename)] = struct{}{}
 
         targetPath := filepath.Join(g.cfg.SitesEnabledDir, filename)
-        if err := writeFileAtomic(targetPath, []byte(content)); err != nil {
-            return fmt.Errorf("gagal menulis vhost %s: %w", filename, err)
+        desired := []byte(content)
+        if existing, readErr := os.ReadFile(targetPath); readErr == nil && bytes.Equal(existing, desired) {
+            continue
         }
+        if err := writeFileAtomic(targetPath, desired); err != nil {
+            return changed, fmt.Errorf("gagal menulis vhost %s: %w", filename, err)
+        }
+        changed = true
     }
 
     // Sertakan vhost Adminer otomatis (db.test) jika adminer.php tersedia.
     if HasAdminerBinary(g.cfg.AdminerDir) {
         if _, err := EnsureAdminerLauncher(g.cfg.AdminerDir); err != nil {
-            return err
+            return changed, err
         }
         adminerConf, err := g.RenderAdminerConfig()
         if err != nil {
-            return err
+            return changed, err
         }
 
         adminerFilename := AutoConfigFilename(g.cfg.AdminerDomain)
         expectedFiles[strings.ToLower(adminerFilename)] = struct{}{}
 
         targetPath := filepath.Join(g.cfg.SitesEnabledDir, adminerFilename)
-        if err := writeFileAtomic(targetPath, []byte(adminerConf)); err != nil {
-            return fmt.Errorf("gagal menulis vhost Adminer %s: %w", adminerFilename, err)
+        desired := []byte(adminerConf)
+        if existing, readErr := os.ReadFile(targetPath); readErr != nil || !bytes.Equal(existing, desired) {
+            if err := writeFileAtomic(targetPath, desired); err != nil {
+                return changed, fmt.Errorf("gagal menulis vhost Adminer %s: %w", adminerFilename, err)
+            }
+            changed = true
         }
     }
 
-    return g.removeStaleAutoConfigs(expectedFiles)
+    removed, err := g.removeStaleAutoConfigs(expectedFiles)
+    if err != nil {
+        return changed, err
+    }
+    if removed {
+        changed = true
+    }
+    return changed, nil
 }
 
 // RenderAdminerConfig menyusun blok server Nginx khusus Adminer lokal (db.test).
@@ -281,12 +300,13 @@ server {
     ), nil
 }
 
-func (g *NginxGenerator) removeStaleAutoConfigs(expectedFiles map[string]struct{}) error {
+func (g *NginxGenerator) removeStaleAutoConfigs(expectedFiles map[string]struct{}) (bool, error) {
     entries, err := os.ReadDir(g.cfg.SitesEnabledDir)
     if err != nil {
-        return fmt.Errorf("gagal membaca folder sites-enabled: %w", err)
+        return false, fmt.Errorf("gagal membaca folder sites-enabled: %w", err)
     }
 
+    removed := false
     for _, entry := range entries {
         if entry.IsDir() {
             continue
@@ -302,11 +322,12 @@ func (g *NginxGenerator) removeStaleAutoConfigs(expectedFiles map[string]struct{
 
         stalePath := filepath.Join(g.cfg.SitesEnabledDir, name)
         if err := os.Remove(stalePath); err != nil {
-            return fmt.Errorf("gagal menghapus vhost lama %s: %w", name, err)
+            return removed, fmt.Errorf("gagal menghapus vhost lama %s: %w", name, err)
         }
+        removed = true
     }
 
-    return nil
+    return removed, nil
 }
 
 func writeFileAtomic(targetPath string, content []byte) error {

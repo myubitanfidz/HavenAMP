@@ -138,6 +138,7 @@ func (a *App) DownloadCloudflared() (share.Status, error) {
     if _, err := s.shareMgr.DownloadBinary(context.Background()); err != nil {
         return share.Status{}, err
     }
+    setup.InvalidateRuntimeSizeCache()
     return s.shareMgr.Status(), nil
 }
 
@@ -150,6 +151,7 @@ func (a *App) DownloadNgrok() (share.Status, error) {
     if _, err := s.shareMgr.DownloadNgrok(context.Background()); err != nil {
         return share.Status{}, err
     }
+    setup.InvalidateRuntimeSizeCache()
     return s.shareMgr.Status(), nil
 }
 
@@ -511,6 +513,8 @@ func (a *App) InstallBinaryZip(zipPath string, activateAfterInstall bool) (insta
         return installer.InstallResult{}, installErr
     }
 
+    setup.InvalidateRuntimeSizeCache()
+
     if a.versionCache != nil {
         switch info.Kind {
         case installer.KindNginx:
@@ -519,6 +523,8 @@ func (a *App) InstallBinaryZip(zipPath string, activateAfterInstall bool) (insta
         case installer.KindMySQL:
             a.versionCache.Invalidate(paths.MySQLBinary())
             a.warmBinaryVersionsAsync(paths, false, true)
+        case installer.KindPHP:
+            a.versionCache.Invalidate(filepath.Join(paths.PHPCurrentDir(), "php-cgi.exe"))
         }
     }
 
@@ -581,7 +587,7 @@ func (a *App) AddProject(rootPath string, customDomain string) (ProjectSyncResul
         return ProjectSyncResult{}, err
     }
 
-    result := syncVHostsAndHosts(s.registry, s.vhostGen, s.nginx, s.paths, s.runHosts)
+    result := a.syncVHostsAndHosts(s.registry, s.vhostGen, s.nginx, s.paths, s.runHosts)
     result.Project = &project
     return result, nil
 }
@@ -601,7 +607,7 @@ func (a *App) RelocateProject(id string, newRootPath string) (ProjectSyncResult,
         return ProjectSyncResult{}, err
     }
 
-    result := syncVHostsAndHosts(s.registry, s.vhostGen, s.nginx, s.paths, s.runHosts)
+    result := a.syncVHostsAndHosts(s.registry, s.vhostGen, s.nginx, s.paths, s.runHosts)
     result.Project = &project
     return result, nil
 }
@@ -626,7 +632,7 @@ func (a *App) RemoveProject(id string) (ProjectSyncResult, error) {
         return ProjectSyncResult{}, err
     }
 
-    result := syncVHostsAndHosts(s.registry, s.vhostGen, s.nginx, s.paths, s.runHosts)
+    result := a.syncVHostsAndHosts(s.registry, s.vhostGen, s.nginx, s.paths, s.runHosts)
     result.Project = &removed
     return result, nil
 }
@@ -641,7 +647,7 @@ func (a *App) SyncAllVHostsAndHosts() (ProjectSyncResult, error) {
         return ProjectSyncResult{}, err
     }
 
-    return syncVHostsAndHosts(s.registry, s.vhostGen, s.nginx, s.paths, s.runHosts), nil
+    return a.syncVHostsAndHosts(s.registry, s.vhostGen, s.nginx, s.paths, s.runHosts), nil
 }
 
 // OpenProjectInBrowser membuka domain proyek di browser default Windows dengan skema HTTP atau HTTPS.
@@ -697,7 +703,7 @@ func (a *App) OpenAdminer() (ActionResult, error) {
         return ActionResult{}, fmt.Errorf("file adminer.php tidak ditemukan di %s", adminerDir)
     }
 
-    syncRes := syncVHostsOnly(registry, vhostGen, nginx)
+    syncRes := syncVHosts(registry, vhostGen, nginx, true)
     warnings := make([]string, 0)
     if syncRes.Warning != "" {
         warnings = append(warnings, syncRes.Warning)
@@ -1053,6 +1059,10 @@ func (a *App) SwitchPHPVersion(versionName string) error {
     a.cfg.ActivePHPVersion = versionName
     a.stateMu.Unlock()
 
+    if a.versionCache != nil {
+        a.versionCache.Invalidate(filepath.Join(paths.PHPCurrentDir(), "php-cgi.exe"))
+    }
+
     if wasRunning {
         err := php.Start()
         a.refreshTrayTooltip()
@@ -1165,13 +1175,18 @@ func collectManagedDomains(registry *vhost.Registry, paths drivers.RuntimePaths)
 }
 
 func syncVHostsOnly(registry *vhost.Registry, vhostGen *vhost.NginxGenerator, nginx *drivers.NginxDriver) ProjectSyncResult {
+    return syncVHosts(registry, vhostGen, nginx, false)
+}
+
+func syncVHosts(registry *vhost.Registry, vhostGen *vhost.NginxGenerator, nginx *drivers.NginxDriver, reloadOnlyIfChanged bool) ProjectSyncResult {
     projects := registry.List()
     warnings := make([]string, 0)
     reloaded := false
 
-    if err := vhostGen.SyncAll(projects); err != nil {
+    changed, err := vhostGen.SyncAll(projects)
+    if err != nil {
         warnings = append(warnings, fmt.Sprintf("Generator vhost Nginx gagal: %v", err))
-    } else if nginx.Status().Running {
+    } else if (!reloadOnlyIfChanged || changed) && nginx.Status().Running {
         if err := nginx.Reload(); err != nil {
             warnings = append(warnings, fmt.Sprintf("Reload Nginx gagal: %v", err))
         } else {
@@ -1187,7 +1202,7 @@ func syncVHostsOnly(registry *vhost.Registry, vhostGen *vhost.NginxGenerator, ng
     }
 }
 
-func syncVHostsAndHosts(
+func (a *App) syncVHostsAndHosts(
     registry *vhost.Registry,
     vhostGen *vhost.NginxGenerator,
     nginx *drivers.NginxDriver,
@@ -1202,7 +1217,7 @@ func syncVHostsAndHosts(
         warnings = append(warnings, result.Warning)
     }
 
-    helperPath := findHostsHelperPath(paths.BinDir)
+    helperPath := a.cachedHostsHelperPath(paths.BinDir)
     if helperPath == "" {
         warnings = append(warnings, "havenamp-hosts.exe belum tersedia; vhost Nginx tersimpan namun file hosts belum diperbarui")
     } else {
@@ -1440,6 +1455,7 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
         if err := a.syncUpdatedPHP(staged, paths, &cfg, php); err != nil {
             _, _ = restartStopped()
             a.refreshTrayTooltip()
+        setup.InvalidateRuntimeSizeCache()
             return fail(err)
         }
 
@@ -1450,6 +1466,9 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
             return updater.ApplyResult{
                 Success:           false,
                 RequiresRestart:   false,
+            if hasComp(updater.ComponentPHP) {
+                versionCache.Invalidate(filepath.Join(paths.PHPCurrentDir(), "php-cgi.exe"))
+            }
                 Kind:              staged.Kind,
                 Component:         staged.Component,
                 AppliedFiles:      applied,
@@ -1508,6 +1527,7 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
     }
 
     if err := updater.LaunchUpdateHelper(scriptPath, manifestPath, pid); err != nil {
+        setup.InvalidateRuntimeSizeCache()
         return fail(err)
     }
     keepWorkDir = true
@@ -1874,7 +1894,7 @@ func (a *App) CreateProject(req project.CreateRequest) (project.CreateResult, er
             curPaths := a.paths
             curRunHosts := a.runHostsHelper
             a.stateMu.RUnlock()
-            syncRes := syncVHostsAndHosts(curReg, curVHostGen, curNginx, curPaths, curRunHosts)
+            syncRes := a.syncVHostsAndHosts(curReg, curVHostGen, curNginx, curPaths, curRunHosts)
             return syncRes.HostsSynced, syncRes.NginxReload, syncRes.Warning
         },
         OnProgress: func(ev project.CreateProgressEvent) {

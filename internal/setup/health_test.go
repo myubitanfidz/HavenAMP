@@ -82,3 +82,42 @@ func TestRunHealthCheckReportsInstalledRuntimeAndDiskSize(t *testing.T) {
         t.Fatalf("OverallStatus tidak seharusnya error saat semua stub terpasang: %+v", report.Items)
     }
 }
+
+func TestRuntimeSizeCacheTTLAndInvalidation(t *testing.T) {
+    InvalidateRuntimeSizeCache()
+    t.Cleanup(InvalidateRuntimeSizeCache)
+
+    rootDir := filepath.Join(t.TempDir(), "runtime")
+    binDir := filepath.Join(rootDir, "bin")
+    logsDir := filepath.Join(rootDir, "logs")
+    if err := os.MkdirAll(binDir, 0o755); err != nil {
+        t.Fatalf("mkdir bin: %v", err)
+    }
+    if err := os.MkdirAll(logsDir, 0o755); err != nil {
+        t.Fatalf("mkdir logs: %v", err)
+    }
+    if err := os.WriteFile(filepath.Join(binDir, "stub.bin"), make([]byte, 1024*1024), 0o644); err != nil {
+        t.Fatalf("write stub.bin: %v", err)
+    }
+
+    bin1, total1 := calculateRuntimeSizesMB(rootDir, binDir, "")
+    if bin1 != 1.0 || total1 != 1.0 {
+        t.Fatalf("ukuran awal salah: bin=%.2f total=%.2f", bin1, total1)
+    }
+
+    // Tambah file 2 MB baru: selama TTL aktif, hasil harus berasal dari cache tanpa WalkDir ulang.
+    if err := os.WriteFile(filepath.Join(logsDir, "extra.log"), make([]byte, 2*1024*1024), 0o644); err != nil {
+        t.Fatalf("write extra.log: %v", err)
+    }
+    binCached, totalCached := calculateRuntimeSizesMB(rootDir, binDir, "")
+    if binCached != 1.0 || totalCached != 1.0 {
+        t.Fatalf("seharusnya masih membaca cache TTL (1.0 MB), dapat bin=%.2f total=%.2f", binCached, totalCached)
+    }
+
+    // Setelah InvalidateRuntimeSizeCache, ukuran terbaru harus langsung terbaca.
+    InvalidateRuntimeSizeCache()
+    binFresh, totalFresh := calculateRuntimeSizesMB(rootDir, binDir, "")
+    if binFresh != 1.0 || totalFresh != 3.0 {
+        t.Fatalf("ukuran pasca-invalidasi salah: bin=%.2f total=%.2f (ingin 1.0 dan 3.0)", binFresh, totalFresh)
+    }
+}

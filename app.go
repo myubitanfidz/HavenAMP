@@ -534,7 +534,7 @@ func (a *App) GetDashboardState() (DashboardState, error) {
         AppVersion:      config.AppVersion,
         Config:          cfg,
         Services:        services,
-        ProjectCount:    len(registry.List()),
+        ProjectCount:    registry.Count(),
         MissingBinaries: missing,
         HelperAvailable: a.cachedHostsHelperPath(paths.BinDir) != "",
         Ready:           len(missing) == 0,
@@ -572,8 +572,10 @@ func (a *App) RunFirstTimeSetup() (setup.Report, error) {
     a.stateMu.Unlock()
 
     if vhostGen != nil && registry != nil {
-        _ = vhostGen.SyncAll(registry.List())
+        _, _ = vhostGen.SyncAll(registry.List())
     }
+    setup.InvalidateRuntimeSizeCache()
+
     return report, nil
 }
 
@@ -590,7 +592,7 @@ func (a *App) StartAllServices() (ActionResult, error) {
     ordered := []drivers.ServiceDriver{s.php, s.nginx, s.mysql}
 
     if vhostGen != nil && registry != nil {
-        _ = vhostGen.SyncAll(registry.List())
+        _, _ = vhostGen.SyncAll(registry.List())
     }
 
     startedFlags := make([]bool, len(ordered))
@@ -722,7 +724,7 @@ func (a *App) StartService(serviceID string) error {
     }
 
     if serviceID == "nginx" && vhostGen != nil && registry != nil {
-        _ = vhostGen.SyncAll(registry.List())
+        _, _ = vhostGen.SyncAll(registry.List())
     }
     err = drv.Start()
     if err != nil {
@@ -765,7 +767,7 @@ func (a *App) ReloadService(serviceID string) error {
         return err
     }
     if serviceID == "nginx" && vhostGen != nil && registry != nil {
-        _ = vhostGen.SyncAll(registry.List())
+        _, _ = vhostGen.SyncAll(registry.List())
     }
     return drv.Reload()
 }

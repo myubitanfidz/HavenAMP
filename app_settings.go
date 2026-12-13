@@ -134,7 +134,7 @@ func (a *App) applyConfigUpdateLocked(nextCfg config.AppConfig, forceStartChange
                 warnings = append(warnings, fmt.Sprintf("Tulis ulang nginx.conf: %v", err))
             }
         }
-        if err := vhostGen.SyncAll(registry.List()); err != nil {
+        if _, err := vhostGen.SyncAll(registry.List()); err != nil {
             warnings = append(warnings, fmt.Sprintf("Sinkronisasi vhost Nginx: %v", err))
         }
     }
@@ -230,13 +230,14 @@ func (a *App) RunHealthCheck() (setup.HealthReport, error) {
         return setup.HealthReport{}, err
     }
     in := setup.HealthCheckInput{
-        RuntimeRoot: s.paths.Root,
-        Config:      s.cfg,
-        Nginx:       s.nginx,
-        PHP:         s.php,
-        MySQL:       s.mysql,
-        SSLMgr:      s.sslMgr,
-        HelperPath:  a.cachedHostsHelperPath(s.paths.BinDir),
+        RuntimeRoot:  s.paths.Root,
+        Config:       s.cfg,
+        Nginx:        s.nginx,
+        PHP:          s.php,
+        MySQL:        s.mysql,
+        SSLMgr:       s.sslMgr,
+        VersionCache: s.versionCache,
+        HelperPath:   a.cachedHostsHelperPath(s.paths.BinDir),
     }
     return setup.RunHealthCheck(in), nil
 }

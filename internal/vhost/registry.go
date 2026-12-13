@@ -278,6 +278,14 @@ func (r *Registry) FindByDomain(domain string) (Project, bool) {
     return Project{}, false
 }
 
+// Count mengembalikan jumlah proyek yang terdaftar tanpa mengalokasikan salinan slice.
+func (r *Registry) Count() int {
+    r.mu.Lock()
+    defer r.mu.Unlock()
+
+    return len(r.projects)
+}
+
 // List mengembalikan salinan seluruh proyek yang terdaftar.
 func (r *Registry) List() []Project {
     r.mu.Lock()
