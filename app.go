@@ -139,9 +139,7 @@ func (a *App) startup(ctx context.Context) {
     shareMgr := a.shareMgr
     a.stateMu.Unlock()
 
-    if pm != nil {
-        _, _ = pm.CleanupOrphans()
-    }
+    paths := a.paths
     if shareMgr != nil {
         shareMgr.SetCallbacks(
             func(st share.Status) {
@@ -164,6 +162,23 @@ func (a *App) startup(ctx context.Context) {
 }
 
 func (a *App) beforeClose(ctx context.Context) bool {
+
+    go a.runPostStartupTasks(ctx, pm, paths)
+}
+
+func (a *App) runPostStartupTasks(ctx context.Context, pm *core.ProcessManager, paths drivers.RuntimePaths) {
+    if a.quitting.Load() || (ctx != nil && ctx.Err() != nil) {
+        return
+    }
+    a.opMu.Lock()
+    defer a.opMu.Unlock()
+    if a.quitting.Load() || (ctx != nil && ctx.Err() != nil) {
+        return
+    }
+    if pm != nil {
+        _, _ = pm.CleanupOrphans()
+    }
+    _, _ = vhost.EnsureAdminerAssets(adminerDirForPaths(paths))
     if a.quitting.Load() {
         return false
     }
@@ -281,13 +296,12 @@ func (a *App) initializeLocked() error {
     a.shareMgr.SetEtcDir(a.paths.EtcDir)
     _ = a.shareMgr.SetProvider(a.cfg.ShareProvider)
     if a.cfg.HasNgrokAuthToken() {
-        _ = a.shareMgr.ConfigureNgrokAuthToken(a.cfg.NgrokAuthToken())
+        _ = a.shareMgr.SeedNgrokAuthToken(a.cfg.NgrokAuthToken())
     }
 
     if err := a.rebuildVHostGeneratorLocked(); err != nil {
         return err
     }
-    _, _ = vhost.EnsureAdminerAssets(adminerDirForPaths(a.paths))
 
     a.rebuildDriversLocked()
     return nil
@@ -368,9 +382,22 @@ func (a *App) startSystemTray() {
     a.stateMu.RUnlock()
 
     tray, err := sys.StartTray(sys.TrayConfig{
-        Tooltip:      "HavenAMP - Lingkungan Pengembangan Lokal",
+    initErr := a.initErr
+    nginx := a.nginx
+    php := a.php
+    mysql := a.mysql
+        Tooltip:      tooltip,
         IconData:     iconData,
-        IconPath:     findTrayIconPath(rootDir),
+    iconPath := ""
+    if len(iconData) == 0 {
+        iconPath = findTrayIconPath(rootDir)
+    }
+    tooltip := "HavenAMP - Lingkungan Pengembangan Lokal"
+    if initErr == nil {
+        tooltip = formatTrayTooltip(nginx, php, mysql)
+    }
+
+        IconPath:     iconPath,
         OnShowWindow: a.ShowWindow,
         OnStartAll: func() {
             res, err := a.StartAllServices()
@@ -407,8 +434,6 @@ func (a *App) startSystemTray() {
     a.stateMu.Lock()
     a.tray = tray
     a.stateMu.Unlock()
-
-    a.refreshTrayTooltip()
 }
 
 func (a *App) emitStateNotice(tone string, message string) {
@@ -428,6 +453,19 @@ func (a *App) emitStateNotice(tone string, message string) {
 func (a *App) refreshTrayTooltip() {
     a.stateMu.RLock()
     tray := a.tray
+func formatTrayTooltip(nginx *drivers.NginxDriver, php *drivers.PHPDriver, mysql *drivers.MySQLDriver) string {
+    running := 0
+    for _, drv := range []drivers.ServiceDriver{nginx, php, mysql} {
+        if drv != nil && drv.Status().Running {
+            running++
+        }
+    }
+    if running > 0 {
+        return fmt.Sprintf("HavenAMP - %d dari 3 layanan aktif", running)
+    }
+    return "HavenAMP - Semua layanan berhenti"
+}
+
     initErr := a.initErr
     nginx := a.nginx
     php := a.php
@@ -437,18 +475,7 @@ func (a *App) refreshTrayTooltip() {
     if tray == nil || initErr != nil {
         return
     }
-    running := 0
-    for _, drv := range []drivers.ServiceDriver{nginx, php, mysql} {
-        if drv != nil && drv.Status().Running {
-            running++
-        }
-    }
-
-    tip := "HavenAMP - Semua layanan berhenti"
-    if running > 0 {
-        tip = fmt.Sprintf("HavenAMP - %d dari 3 layanan aktif", running)
-    }
-    _ = tray.UpdateTooltip(tip)
+    _ = tray.UpdateTooltip(formatTrayTooltip(nginx, php, mysql))
 }
 
 // GetDashboardState mengembalikan kondisi terbaru seluruh layanan dan kesiapan runtime.

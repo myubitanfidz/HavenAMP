@@ -502,6 +502,32 @@ func TestConfigureNgrokAuthTokenWritesPortableConfigAndMasksStatus(t *testing.T)
     if !restartedSt.NgrokAuthConfigured || restartedSt.NgrokAuthMasked != "2xyz\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u20229999" {
         t.Fatalf("Status setelah restart tidak memulihkan status auth ngrok: %+v", restartedSt)
     }
+
+    // Simulasi cold-start NewApp() dengan SeedNgrokAuthToken: tidak boleh menulis ulang ngrok.yml yang sudah ada.
+    cfgPath = restartedMgr.ManagedNgrokConfigPath()
+    pastTime := time.Now().Add(-1 * time.Hour)
+    if err := os.Chtimes(cfgPath, pastTime, pastTime); err != nil {
+        t.Fatalf("Chtimes ngrok.yml: %v", err)
+    }
+    beforeInfo, err := os.Stat(cfgPath)
+    if err != nil {
+        t.Fatalf("Stat ngrok.yml: %v", err)
+    }
+    coldMgr := NewManager(binDir, logsDir)
+    coldMgr.SetEtcDir(etcDir)
+    if err := coldMgr.SeedNgrokAuthToken(token2); err != nil {
+        t.Fatalf("SeedNgrokAuthToken gagal: %v", err)
+    }
+    afterInfo, err := os.Stat(cfgPath)
+    if err != nil {
+        t.Fatalf("Stat ngrok.yml sesudah seed: %v", err)
+    }
+    if !afterInfo.ModTime().Equal(beforeInfo.ModTime()) {
+        t.Fatalf("SeedNgrokAuthToken tidak boleh menulis ulang ngrok.yml jika file sudah ada")
+    }
+    if coldSt := coldMgr.Status(); !coldSt.NgrokAuthConfigured {
+        t.Fatalf("SeedNgrokAuthToken harus memuat status token ke memori: %+v", coldSt)
+    }
 }
 
 func buildTestZipPayload(t *testing.T, entryName string, content []byte) []byte {

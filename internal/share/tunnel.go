@@ -457,6 +457,25 @@ func (m *Manager) ManagedNgrokConfigPath() string {
     return filepath.Join(etcDir, "ngrok", "ngrok.yml")
 }
 
+// SeedNgrokAuthToken memuat authtoken ngrok ke memori saat cold-start tanpa menulis ulang
+// runtime/etc/ngrok/ngrok.yml apabila file konfigurasi tersebut sudah tersedia di disk.
+func (m *Manager) SeedNgrokAuthToken(rawToken string) error {
+    validToken, err := ValidateNgrokAuthToken(rawToken)
+    if err != nil {
+        return err
+    }
+    if !fileExists(m.ManagedNgrokConfigPath()) {
+        return m.ConfigureNgrokAuthToken(validToken)
+    }
+
+    masked := MaskAuthToken(validToken)
+    m.mu.Lock()
+    m.ngrokToken = validToken
+    m.ngrokTokenMasked = masked
+    m.mu.Unlock()
+    return nil
+}
+
 // ConfigureNgrokAuthToken memvalidasi authtoken dan menulis runtime/etc/ngrok/ngrok.yml secara atomik.
 func (m *Manager) ConfigureNgrokAuthToken(rawToken string) error {
     validToken, err := ValidateNgrokAuthToken(rawToken)
