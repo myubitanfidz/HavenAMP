@@ -80,7 +80,7 @@ func NewPHPDriver(pm *core.ProcessManager, cfg PHPConfig) *PHPDriver {
         cfg: cfg,
     }
     driver.buildWorkerSpec = driver.defaultWorkerSpec
-    driver.inspectPort = core.InspectPort
+    // inspectPort sengaja nil: supervisor memakai batch core.InspectPorts; unit test boleh meng-override.
     return driver
 }
 
@@ -150,10 +150,20 @@ func (d *PHPDriver) Start() error {
     }
 
     d.mu.Lock()
-    if d.running {
-        d.mu.Unlock()
-        return nil
+    running := d.running
+    d.mu.Unlock()
+    if running {
+        if len(d.Status().PIDs) > 0 {
+            return nil
+        }
+        // Supervisor masih tercatat aktif tapi seluruh worker mati (mis. menyerah setelah
+        // maxConsecutiveRestarts): hentikan supervisor lama lalu start bersih.
+        if err := d.Stop(); err != nil {
+            return fmt.Errorf("gagal mereset pool PHP yang macet: %w", err)
+        }
     }
+
+    d.mu.Lock()
     prevDone := d.doneCh
     d.mu.Unlock()
 

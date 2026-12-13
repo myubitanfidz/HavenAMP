@@ -14,6 +14,7 @@ import (
 
     "havenamp/internal/project"
     "havenamp/internal/sys"
+    "havenamp/internal/updater"
     "havenamp/internal/vhost"
 )
 
@@ -255,6 +256,45 @@ func TestAppInstallBinaryZipActivatesPHPVersion(t *testing.T) {
     }
     if modState.ActivePHPVersion != "php-8.4.7" {
         t.Fatalf("ActivePHPVersion seharusnya php-8.4.7, dapat %q", modState.ActivePHPVersion)
+    }
+
+    // Jika ActivePHPVersion masih kosong, activateAfterInstall=false tetap mengaktifkan otomatis,
+    // dan syncUpdatedPHP pada paket Full menyelaraskan junction + php.ini.
+    runtimeRoot2 := filepath.Join(baseDir, "runtime-auto")
+    app2 := newAppWithRuntimeRoot(runtimeRoot2)
+    res2, err := app2.InstallBinaryZip(zipPath, false)
+    if err != nil || !res2.Activated {
+        t.Fatalf("InstallBinaryZip(false) saat ActivePHPVersion kosong seharusnya otomatis aktif: %+v (%v)", res2, err)
+    }
+
+    runtimeRoot3 := filepath.Join(baseDir, "runtime-full")
+    app3 := newAppWithRuntimeRoot(runtimeRoot3)
+    phpFullDir := filepath.Join(runtimeRoot3, "bin", "php", "php-8.4.8")
+    if err := os.MkdirAll(phpFullDir, 0o755); err != nil {
+        t.Fatalf("gagal membuat folder PHP full uji: %v", err)
+    }
+    _ = os.WriteFile(filepath.Join(phpFullDir, "php-cgi.exe"), []byte("cgi"), 0o644)
+    _ = os.WriteFile(filepath.Join(phpFullDir, "php.ini-development"), []byte("[PHP]\r\nupload_max_filesize = 2M\r\n"), 0o644)
+
+    snap, err := app3.snapshot()
+    if err != nil {
+        t.Fatalf("snapshot app3 gagal: %v", err)
+    }
+    cfgCopy := snap.cfg
+    stagedFull := &updater.StagedPackage{
+        Kind:       updater.PackageKindFull,
+        HasCoreExe: true,
+        Components: []updater.ComponentKind{updater.ComponentPHP},
+        PHPVersion: "php-8.4.8",
+    }
+    if err := app3.syncUpdatedPHP(stagedFull, snap.paths, &cfgCopy, snap.php); err != nil {
+        t.Fatalf("syncUpdatedPHP pada paket Full gagal: %v", err)
+    }
+    if _, err := os.Stat(filepath.Join(snap.paths.PHPCurrentDir(), "php.ini")); err != nil {
+        t.Fatalf("syncUpdatedPHP seharusnya membuat junction current dan php.ini: %v", err)
+    }
+    if cfgCopy.ActivePHPVersion != "php-8.4.8" {
+        t.Fatalf("ActivePHPVersion setelah syncUpdatedPHP seharusnya php-8.4.8, dapat %q", cfgCopy.ActivePHPVersion)
     }
 }
 

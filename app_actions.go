@@ -472,6 +472,7 @@ func (a *App) InstallBinaryZip(zipPath string, activateAfterInstall bool) (insta
     cfg, paths, nginx, mysql, php := s.cfg, s.paths, s.nginx, s.mysql, s.php
 
     var restartDriver drivers.ServiceDriver
+    shouldActivatePHP := info.Kind == installer.KindPHP && (activateAfterInstall || cfg.ActivePHPVersion == "")
     switch info.Kind {
     case installer.KindNginx:
         if nginx.Status().Running {
@@ -489,7 +490,7 @@ func (a *App) InstallBinaryZip(zipPath string, activateAfterInstall bool) (insta
         }
     case installer.KindPHP:
         sameActive := strings.EqualFold(cfg.ActivePHPVersion, info.VersionName)
-        if (sameActive || activateAfterInstall) && php.Status().Running {
+        if (sameActive || shouldActivatePHP) && php.Status().Running {
             if err := php.Stop(); err != nil {
                 return installer.InstallResult{}, fmt.Errorf("gagal menghentikan worker PHP sebelum pembaruan: %w", err)
             }
@@ -522,8 +523,7 @@ func (a *App) InstallBinaryZip(zipPath string, activateAfterInstall bool) (insta
     }
 
     if info.Kind == installer.KindPHP {
-        shouldActivate := activateAfterInstall || cfg.ActivePHPVersion == ""
-        if shouldActivate {
+        if shouldActivatePHP {
             targetDir, err := sys.SwitchPHPVersion(paths.PHPDir(), res.VersionName)
             if err != nil {
                 return res, fmt.Errorf("paket PHP terpasang, tetapi gagal memindahkan junction aktif: %w", err)
@@ -1450,28 +1450,10 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
             }
         }
 
-        if (staged.Component == updater.ComponentPHP || hasComp(updater.ComponentPHP)) && staged.PHPVersion != "" {
-            if cfg.ActivePHPVersion == "" || strings.EqualFold(cfg.ActivePHPVersion, staged.PHPVersion) {
-                if _, err := sys.SwitchPHPVersion(paths.PHPDir(), staged.PHPVersion); err != nil {
-                    _, _ = restartStopped()
-                    a.refreshTrayTooltip()
-                    return fail(fmt.Errorf("komponen PHP diperbarui, tetapi gagal menyelaraskan junction aktif: %w", err))
-                }
-                if php != nil {
-                    if err := php.InitIfNeeded(); err != nil {
-                        _, _ = restartStopped()
-                        a.refreshTrayTooltip()
-                        return fail(fmt.Errorf("komponen PHP diperbarui, tetapi inisialisasi php.ini gagal: %w", err))
-                    }
-                }
-                if cfg.ActivePHPVersion == "" {
-                    cfg.ActivePHPVersion = staged.PHPVersion
-                    _ = config.Save(filepath.Join(paths.Root, "config", "app.json"), cfg)
-                    a.stateMu.Lock()
-                    a.cfg.ActivePHPVersion = staged.PHPVersion
-                    a.stateMu.Unlock()
-                }
-            }
+        if err := a.syncUpdatedPHP(staged, paths, &cfg, php); err != nil {
+            _, _ = restartStopped()
+            a.refreshTrayTooltip()
+            return fail(err)
         }
 
         restartedNames, restartErr := restartStopped()
@@ -1521,6 +1503,9 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
         if err != nil {
             return fail(err)
         }
+        if err := a.syncUpdatedPHP(staged, paths, &cfg, php); err != nil {
+            return fail(err)
+        }
     }
 
     exePath, err := os.Executable()
@@ -1555,6 +1540,51 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
         HelperScriptPath: scriptPath,
         Message:          "Pembaruan siap diterapkan. Aplikasi akan dimulai ulang...",
     }, nil
+}
+
+func (a *App) syncUpdatedPHP(staged *updater.StagedPackage, paths drivers.RuntimePaths, cfg *config.AppConfig, php *drivers.PHPDriver) error {
+    hasPHP := staged.Component == updater.ComponentPHP
+    for _, c := range staged.Components {
+        if c == updater.ComponentPHP {
+            hasPHP = true
+            break
+        }
+    }
+    if !hasPHP || staged.PHPVersion == "" {
+        return nil
+    }
+
+    desiredVer := staged.PHPVersion
+    if cfg.ActivePHPVersion != "" && !strings.EqualFold(cfg.ActivePHPVersion, staged.PHPVersion) {
+        if pathExists(filepath.Join(paths.PHPCurrentDir(), "php-cgi.exe")) {
+            return nil
+        }
+        if pathExists(filepath.Join(paths.PHPDir(), cfg.ActivePHPVersion, "php-cgi.exe")) {
+            desiredVer = cfg.ActivePHPVersion
+        }
+    }
+
+    targetDir, err := sys.SwitchPHPVersion(paths.PHPDir(), desiredVer)
+    if err != nil {
+        return fmt.Errorf("komponen PHP diperbarui, tetapi gagal menyelaraskan junction aktif: %w", err)
+    }
+    if php != nil {
+        if err := php.InitIfNeeded(); err != nil {
+            return fmt.Errorf("komponen PHP diperbarui, tetapi inisialisasi php.ini gagal: %w", err)
+        }
+        iniPath := filepath.Join(targetDir, "php.ini")
+        if pathExists(iniPath) {
+            _, _ = sys.EnableAvailableExtensions(iniPath, targetDir, setup.DefaultPHPExtensions)
+        }
+    }
+    if !strings.EqualFold(cfg.ActivePHPVersion, desiredVer) {
+        cfg.ActivePHPVersion = desiredVer
+        _ = config.Save(filepath.Join(paths.Root, "config", "app.json"), *cfg)
+        a.stateMu.Lock()
+        a.cfg.ActivePHPVersion = desiredVer
+        a.stateMu.Unlock()
+    }
+    return nil
 }
 
 func sanitizeUpdateAssetName(assetName string) string {

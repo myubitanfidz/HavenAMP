@@ -473,6 +473,53 @@ func TestPHPDriverStartStopReloadNoOrphanWorkers(t *testing.T) {
     }
 }
 
+func TestPHPDriverStartRecoversWhenAllWorkersDead(t *testing.T) {
+    runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+    paths := NewRuntimePaths(runtimeRoot)
+    if err := ensureDirs(paths.PHPCurrentDir()); err != nil {
+        t.Fatalf("gagal membuat folder php current uji: %v", err)
+    }
+    if err := os.WriteFile(filepath.Join(paths.PHPCurrentDir(), "php-cgi.exe"), []byte("stub"), 0o644); err != nil {
+        t.Fatalf("gagal membuat stub php-cgi.exe: %v", err)
+    }
+    if err := os.WriteFile(filepath.Join(paths.PHPCurrentDir(), "php.ini-development"), []byte("[PHP]\n"), 0o644); err != nil {
+        t.Fatalf("gagal membuat php.ini-development uji: %v", err)
+    }
+
+    pm, err := core.NewProcessManager(filepath.Join(paths.TmpDir, "pids.json"))
+    if err != nil {
+        t.Fatalf("gagal membuat ProcessManager: %v", err)
+    }
+    // CheckInterval panjang: supervisor tidak sempat heal, meniru kondisi supervisor yang sudah menyerah.
+    driver := NewPHPDriver(pm, PHPConfig{Paths: paths, BasePort: 19601, WorkerCount: 2, CheckInterval: time.Hour})
+    if driver.inspectPort != nil {
+        t.Fatalf("inspectPort default harus nil agar batch core.InspectPorts aktif di produksi")
+    }
+    driver.buildWorkerSpec = func(index int, port int) core.ProcessSpec {
+        return core.ProcessSpec{ID: workerProcessID(index), BinaryPath: "ping.exe", Args: []string{"-n", "25", "127.0.0.1"}}
+    }
+    t.Cleanup(func() { _ = driver.Stop() })
+
+    if err := driver.Start(); err != nil {
+        t.Fatalf("Start pertama gagal: %v", err)
+    }
+    for i := 0; i < 2; i++ {
+        if err := pm.Stop(workerProcessID(i), 5*time.Second); err != nil {
+            t.Fatalf("gagal mematikan worker %d: %v", i, err)
+        }
+    }
+    if driver.Status().Running {
+        t.Fatalf("seluruh worker seharusnya mati sebelum Start ulang")
+    }
+
+    if err := driver.Start(); err != nil {
+        t.Fatalf("Start ulang gagal: %v", err)
+    }
+    if st := driver.Status(); len(st.PIDs) != 2 {
+        t.Fatalf("Start ulang seharusnya menghidupkan 2 worker, dapat %+v", st)
+    }
+}
+
 func TestBinaryVersionCacheResolvesOncePerPathAndInvalidates(t *testing.T) {
     tmpDir := t.TempDir()
     nginxBin := filepath.Join(tmpDir, "nginx.exe")
