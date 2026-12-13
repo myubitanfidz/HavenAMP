@@ -1,8 +1,13 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatError, havenampApi } from "../lib/wailsBridge";
 import type { DatabaseOverview, ModulesState, ZipPackageInfo } from "../types/havenamp";
 
 interface ModulesViewProps {
+  runtimeRoot?: string;
+  httpPort?: number;
+  adminerAvailable?: boolean | null;
+  adminerLoading?: boolean;
+  onAdminerStatusChange?: (available: boolean) => void;
   droppedZipPath: string | null;
   onConsumeZipDrop: () => void;
   onRefreshDashboard: () => Promise<void>;
@@ -10,13 +15,19 @@ interface ModulesViewProps {
 }
 
 export function ModulesView({
+  runtimeRoot = "",
+  httpPort = 80,
+  adminerAvailable = null,
+  adminerLoading = false,
+  onAdminerStatusChange,
   droppedZipPath,
   onConsumeZipDrop,
   onRefreshDashboard,
   onNotify,
 }: ModulesViewProps) {
   const [state, setState] = useState<ModulesState | null>(null);
-  const [dbInfo, setDbInfo] = useState<DatabaseOverview | null>(null);
+  const [fallbackDbInfo, setFallbackDbInfo] = useState<DatabaseOverview | null>(null);
+  const fallbackFetchedRef = useRef(false);
   const [extQuery, setExtQuery] = useState("");
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -29,14 +40,8 @@ export function ModulesView({
 
   const loadModules = useCallback(async () => {
     try {
-      const [data, overview] = await Promise.all([
-        havenampApi.GetModulesState(),
-        havenampApi.GetDatabaseInfo().catch(() => null),
-      ]);
+      const data = await havenampApi.GetModulesState();
       setState(data);
-      if (overview) {
-        setDbInfo(overview);
-      }
     } catch (err) {
       onNotify("err", formatError(err));
     }
@@ -45,6 +50,48 @@ export function ModulesView({
   useEffect(() => {
     void loadModules();
   }, [loadModules]);
+
+  useEffect(() => {
+    if (
+      typeof adminerAvailable === "boolean" ||
+      adminerLoading ||
+      fallbackFetchedRef.current
+    ) {
+      return;
+    }
+    fallbackFetchedRef.current = true;
+    void havenampApi
+      .GetDatabaseInfo()
+      .then((overview) => {
+        setFallbackDbInfo(overview);
+        onAdminerStatusChange?.(overview.adminerAvailable);
+      })
+      .catch(() => {});
+  }, [adminerAvailable, adminerLoading, onAdminerStatusChange]);
+
+  const dbInfo = useMemo(() => {
+    if (typeof adminerAvailable === "boolean") {
+      const cleanRoot = runtimeRoot.trim().replace(/[\\/]+$/, "");
+      const adminerPath = cleanRoot
+        ? `${cleanRoot}\\bin\\adminer\\adminer.php`
+        : fallbackDbInfo?.adminerPath || "runtime\\bin\\adminer\\adminer.php";
+      const adminerUrl =
+        httpPort && httpPort !== 80 ? `http://db.test:${httpPort}` : "http://db.test";
+      return {
+        adminerAvailable,
+        adminerPath,
+        adminerUrl,
+      };
+    }
+    if (fallbackDbInfo) {
+      return {
+        adminerAvailable: fallbackDbInfo.adminerAvailable,
+        adminerPath: fallbackDbInfo.adminerPath,
+        adminerUrl: fallbackDbInfo.adminerUrl,
+      };
+    }
+    return null;
+  }, [adminerAvailable, fallbackDbInfo, httpPort, runtimeRoot]);
 
   const inspectZipPath = useCallback(
     async (zipPath: string) => {
@@ -95,6 +142,7 @@ export function ModulesView({
     if (!pendingZip) {
       return;
     }
+    const installingAdminer = pendingZip.kind === "adminer";
     setBusyKey("install-zip");
     setInstallNotice(null);
     try {
@@ -103,6 +151,9 @@ export function ModulesView({
         pendingZip.kind === "php" ? activatePHPOnInstall : false
       );
       setPendingZip(null);
+      if (installingAdminer) {
+        onAdminerStatusChange?.(true);
+      }
       await loadModules();
       await onRefreshDashboard();
 

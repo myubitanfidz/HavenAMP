@@ -6,6 +6,7 @@ interface DatabaseViewProps {
   droppedSQLPath: string | null;
   onConsumeSQLDrop: () => void;
   onRefreshDashboard: () => Promise<void>;
+  onAdminerStatusChange?: (available: boolean) => void;
   onNotify: (tone: "ok" | "warn" | "err", message: string) => void;
 }
 
@@ -13,6 +14,7 @@ export const DatabaseView = memo(function DatabaseView({
   droppedSQLPath,
   onConsumeSQLDrop,
   onRefreshDashboard,
+  onAdminerStatusChange,
   onNotify,
 }: DatabaseViewProps) {
   const [info, setInfo] = useState<DatabaseOverview | null>(null);
@@ -25,11 +27,21 @@ export const DatabaseView = memo(function DatabaseView({
 
   const loadData = useCallback(async () => {
     try {
-      const overview = await havenampApi.GetDatabaseInfo();
+      const [overview, listResult] = await Promise.all([
+        havenampApi.GetDatabaseInfo(),
+        havenampApi.ListDatabases().then(
+          (items) => ({ ok: true as const, items }),
+          (err) => ({ ok: false as const, err })
+        ),
+      ]);
       setInfo(overview);
+      onAdminerStatusChange?.(overview.adminerAvailable);
 
       if (overview.mysql.running) {
-        const list = await havenampApi.ListDatabases();
+        if (!listResult.ok) {
+          throw listResult.err;
+        }
+        const list = listResult.items;
         setDatabases(list);
         setImportTargetDB((current) => {
           if (current && list.some((d) => d.name === current)) {
@@ -43,7 +55,7 @@ export const DatabaseView = memo(function DatabaseView({
     } catch (err) {
       onNotify("err", formatError(err));
     }
-  }, [onNotify]);
+  }, [onAdminerStatusChange, onNotify]);
 
   useEffect(() => {
     void loadData();

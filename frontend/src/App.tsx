@@ -1,14 +1,29 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { Sidebar } from "./components/Sidebar";
 import { ToastHost, type ToastHostHandle, type ToastTone } from "./components/ToastHost";
 import { UpdateModal } from "./components/UpdateModal";
 import { formatError, havenampApi, subscribeWailsEvent } from "./lib/wailsBridge";
-import type { DashboardState, NavPage } from "./types/havenamp";
-import { DatabaseView } from "./views/DatabaseView";
+import type {
+  DashboardState,
+  NavPage,
+  Project,
+  SSLStatus,
+  ShareStatus,
+} from "./types/havenamp";
 import { HomeView } from "./views/HomeView";
-import { LogsPortsView } from "./views/LogsPortsView";
-import { ProjectsView } from "./views/ProjectsView";
-import { SettingsView } from "./views/SettingsView";
+
+const ProjectsView = lazy(() =>
+  import("./views/ProjectsView").then((m) => ({ default: m.ProjectsView }))
+);
+const DatabaseView = lazy(() =>
+  import("./views/DatabaseView").then((m) => ({ default: m.DatabaseView }))
+);
+const LogsPortsView = lazy(() =>
+  import("./views/LogsPortsView").then((m) => ({ default: m.LogsPortsView }))
+);
+const SettingsView = lazy(() =>
+  import("./views/SettingsView").then((m) => ({ default: m.SettingsView }))
+);
 
 interface TrayNoticeEvent {
   tone?: ToastTone;
@@ -22,7 +37,13 @@ interface WindowVisibilityEvent {
 export default function App() {
   const [page, setPage] = useState<NavPage>("home");
   const [dashboard, setDashboard] = useState<DashboardState | null>(null);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [sslStatus, setSslStatus] = useState<SSLStatus | null>(null);
+  const [shareStatus, setShareStatus] = useState<ShareStatus | null>(null);
+  const [sharedLoaded, setSharedLoaded] = useState(false);
+  const [adminerAvailable, setAdminerAvailable] = useState<boolean | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateModalMounted, setUpdateModalMounted] = useState(false);
   const [droppedPaths, setDroppedPaths] = useState<string[]>([]);
   const [droppedSQLPath, setDroppedSQLPath] = useState<string | null>(null);
   const [droppedZipPath, setDroppedZipPath] = useState<string | null>(null);
@@ -35,6 +56,10 @@ export default function App() {
   const coldStartRecordedRef = useRef(false);
   const dashboardInFlightRef = useRef(false);
   const lastDashboardJsonRef = useRef("");
+  const lastShareJsonRef = useRef("");
+  const sharedInFlightRef = useRef<Promise<void> | null>(null);
+  const sharedLoadedRef = useRef(false);
+  const wasInactiveRef = useRef(false);
 
   const isWindowActive = windowVisible && !docHidden;
 
@@ -42,19 +67,96 @@ export default function App() {
     toastRef.current?.show(tone, message);
   }, []);
 
+  const applyShareStatus = useCallback((next: ShareStatus | null | undefined) => {
+    if (!next) {
+      return;
+    }
+    const serialized = JSON.stringify(next);
+    if (serialized === lastShareJsonRef.current) {
+      return;
+    }
+    lastShareJsonRef.current = serialized;
+    setShareStatus(next);
+  }, []);
+
+  const refreshSharedState = useCallback(async () => {
+    if (sharedInFlightRef.current) {
+      return sharedInFlightRef.current;
+    }
+    const task = (async () => {
+      const [projectsRes, sslRes, shareRes] = await Promise.allSettled([
+        havenampApi.ListProjects(),
+        havenampApi.GetSSLStatus(),
+        havenampApi.GetShareStatus(),
+      ]);
+      if (projectsRes.status === "fulfilled") {
+        setProjects(Array.isArray(projectsRes.value) ? projectsRes.value : []);
+      }
+      if (sslRes.status === "fulfilled") {
+        setSslStatus(sslRes.value);
+      }
+      if (shareRes.status === "fulfilled") {
+        applyShareStatus(shareRes.value);
+      }
+      sharedLoadedRef.current = true;
+      setSharedLoaded(true);
+    })().finally(() => {
+      sharedInFlightRef.current = null;
+    });
+    sharedInFlightRef.current = task;
+    return task;
+  }, [applyShareStatus]);
+
   useEffect(() => {
     const onVisChange = () => setDocHidden(document.hidden);
     document.addEventListener("visibilitychange", onVisChange);
-    const unsub = subscribeWailsEvent<WindowVisibilityEvent>("havenamp:window-visibility", (payload) => {
-      if (typeof payload?.visible === "boolean") {
-        setWindowVisible(payload.visible);
+    const unsubVis = subscribeWailsEvent<WindowVisibilityEvent>(
+      "havenamp:window-visibility",
+      (payload) => {
+        if (typeof payload?.visible === "boolean") {
+          setWindowVisible(payload.visible);
+        }
       }
+    );
+    const unsubShare = subscribeWailsEvent<ShareStatus>("share:updated", (payload) => {
+      applyShareStatus(payload);
     });
     return () => {
       document.removeEventListener("visibilitychange", onVisChange);
-      unsub();
+      unsubVis();
+      unsubShare();
     };
-  }, []);
+  }, [applyShareStatus]);
+
+  // Tunda pemuatan state sekunder sesudah dashboard frame pertama tampil agar cold-start hanya 1 IPC.
+  useEffect(() => {
+    if (!dashboard || sharedLoadedRef.current) {
+      return;
+    }
+    if (page === "projects") {
+      void refreshSharedState();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void refreshSharedState();
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [dashboard, page, refreshSharedState]);
+
+  useEffect(() => {
+    if (!isWindowActive) {
+      wasInactiveRef.current = true;
+      return;
+    }
+    if (!wasInactiveRef.current || !sharedLoadedRef.current) {
+      return;
+    }
+    wasInactiveRef.current = false;
+    void havenampApi
+      .GetShareStatus()
+      .then((next) => applyShareStatus(next))
+      .catch(() => {});
+  }, [applyShareStatus, isWindowActive]);
 
   const refreshDashboard = useCallback(
     async (skipIfBusy = false) => {
@@ -162,7 +264,10 @@ export default function App() {
     havenampApi.QuitApp().catch((err) => notify("err", formatError(err)));
   }, [notify]);
 
-  const handleOpenUpdater = useCallback(() => setUpdateModalOpen(true), []);
+  const handleOpenUpdater = useCallback(() => {
+    setUpdateModalMounted(true);
+    setUpdateModalOpen(true);
+  }, []);
   const handleCloseUpdater = useCallback(() => setUpdateModalOpen(false), []);
   const handleNavigateProjects = useCallback(() => setPage("projects"), []);
 
@@ -183,54 +288,83 @@ export default function App() {
 
       <main className="main-area">
         <div className="content-scroll">
-          {page === "home" && (
+          {page === "home" ? (
             <HomeView
               dashboard={dashboard}
+              projects={projects}
+              sslStatus={sslStatus}
+              shareStatus={shareStatus}
               onRefresh={refreshDashboard}
+              onRefreshShared={refreshSharedState}
               onNotify={notify}
               onNavigate={setPage}
             />
-          )}
-          {page === "projects" && (
-            <ProjectsView
-              droppedPaths={droppedPaths}
-              onConsumeDrop={consumeDrop}
-              onRefreshDashboard={refreshDashboard}
-              onNotify={notify}
-              windowVisible={isWindowActive}
-            />
-          )}
-          {page === "database" && (
-            <DatabaseView
-              droppedSQLPath={droppedSQLPath}
-              onConsumeSQLDrop={consumeSQLDrop}
-              onRefreshDashboard={refreshDashboard}
-              onNotify={notify}
-            />
-          )}
-          {page === "logs" && <LogsPortsView onNotify={notify} windowVisible={isWindowActive} />}
-          {page === "settings" && (
-            <SettingsView
-              runtimeRoot={dashboard?.runtimeRoot ?? ""}
-              appVersion={currentAppVersion}
-              droppedZipPath={droppedZipPath}
-              onConsumeZipDrop={consumeZipDrop}
-              onRefreshDashboard={refreshDashboard}
-              onOpenUpdater={handleOpenUpdater}
-              onNavigateProjects={handleNavigateProjects}
-              onNotify={notify}
-            />
+          ) : (
+            <Suspense
+              fallback={
+                <div className="page">
+                  <div className="empty-state">Loading view...</div>
+                </div>
+              }
+            >
+              {page === "projects" && (
+                <ProjectsView
+                  projects={projects}
+                  sslStatus={sslStatus}
+                  shareStatus={shareStatus}
+                  sharedLoaded={sharedLoaded}
+                  onProjectsChange={setProjects}
+                  onSslStatusChange={setSslStatus}
+                  onShareStatusChange={applyShareStatus}
+                  onRefreshShared={refreshSharedState}
+                  droppedPaths={droppedPaths}
+                  onConsumeDrop={consumeDrop}
+                  onRefreshDashboard={refreshDashboard}
+                  onNotify={notify}
+                />
+              )}
+              {page === "database" && (
+                <DatabaseView
+                  droppedSQLPath={droppedSQLPath}
+                  onConsumeSQLDrop={consumeSQLDrop}
+                  onRefreshDashboard={refreshDashboard}
+                  onAdminerStatusChange={setAdminerAvailable}
+                  onNotify={notify}
+                />
+              )}
+              {page === "logs" && (
+                <LogsPortsView onNotify={notify} windowVisible={isWindowActive} />
+              )}
+              {page === "settings" && (
+                <SettingsView
+                  runtimeRoot={dashboard?.runtimeRoot ?? ""}
+                  appVersion={currentAppVersion}
+                  httpPort={dashboard?.config.ports.http ?? 80}
+                  adminerAvailable={adminerAvailable}
+                  onAdminerStatusChange={setAdminerAvailable}
+                  onSslStatusChange={setSslStatus}
+                  droppedZipPath={droppedZipPath}
+                  onConsumeZipDrop={consumeZipDrop}
+                  onRefreshDashboard={refreshDashboard}
+                  onOpenUpdater={handleOpenUpdater}
+                  onNavigateProjects={handleNavigateProjects}
+                  onNotify={notify}
+                />
+              )}
+            </Suspense>
           )}
         </div>
       </main>
 
-      <UpdateModal
-        open={updateModalOpen}
-        currentVersion={currentAppVersion}
-        onClose={handleCloseUpdater}
-        onUpdated={refreshDashboard}
-        onNotify={notify}
-      />
+      {(updateModalOpen || updateModalMounted) && (
+        <UpdateModal
+          open={updateModalOpen}
+          currentVersion={currentAppVersion}
+          onClose={handleCloseUpdater}
+          onUpdated={refreshDashboard}
+          onNotify={notify}
+        />
+      )}
 
       <ToastHost ref={toastRef} />
     </div>

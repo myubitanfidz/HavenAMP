@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useState } from "react";
 import { PortConflictBanner } from "../components/PortConflictBanner";
 import { formatError, havenampApi, subscribeWailsEvent } from "../lib/wailsBridge";
 import type {
@@ -14,7 +14,11 @@ import type {
 
 interface HomeViewProps {
   dashboard: DashboardState | null;
+  projects: Project[];
+  sslStatus: SSLStatus | null;
+  shareStatus: ShareStatus | null;
   onRefresh: () => Promise<void>;
+  onRefreshShared: () => Promise<void>;
   onNotify: (tone: "ok" | "warn" | "err", message: string) => void;
   onNavigate?: (page: NavPage) => void;
 }
@@ -33,22 +37,19 @@ function getPidSummary(pids: number[]): string {
   return pids.length > 0 ? `PID ${pids.join(", ")}` : "PID —";
 }
 
-export const HomeView = memo(function HomeView({ dashboard, onRefresh, onNotify, onNavigate }: HomeViewProps) {
+export const HomeView = memo(function HomeView({
+  dashboard,
+  projects,
+  sslStatus,
+  shareStatus,
+  onRefresh,
+  onRefreshShared,
+  onNotify,
+  onNavigate,
+}: HomeViewProps) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [setupReport, setSetupReport] = useState<SetupReport | null>(null);
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [sslStatus, setSslStatus] = useState<SSLStatus | null>(null);
-  const [shareStatus, setShareStatus] = useState<ShareStatus | null>(null);
   const [conflicts, setConflicts] = useState<PortConflictInfo[]>([]);
-  const lastShareJsonRef = useRef("");
-
-  const applyShareStatus = useCallback((next: ShareStatus | null | undefined) => {
-    if (!next) return;
-    const serialized = JSON.stringify(next);
-    if (serialized === lastShareJsonRef.current) return;
-    lastShareJsonRef.current = serialized;
-    setShareStatus(next);
-  }, []);
 
   const loadConflicts = useCallback(async () => {
     try {
@@ -59,48 +60,28 @@ export const HomeView = memo(function HomeView({ dashboard, onRefresh, onNotify,
     }
   }, []);
 
-  const loadTelemetry = useCallback(async (isActive?: () => boolean) => {
-    const [projectsRes, sslRes, shareRes, conflictsRes] = await Promise.allSettled([
-      havenampApi.ListProjects(),
-      havenampApi.GetSSLStatus(),
-      havenampApi.GetShareStatus(),
-      havenampApi.GetPortConflicts(),
-    ]);
-    if (isActive && !isActive()) return;
-    if (projectsRes.status === "fulfilled") {
-      setProjects(projectsRes.value);
-    }
-    if (sslRes.status === "fulfilled") {
-      setSslStatus(sslRes.value);
-    }
-    if (shareRes.status === "fulfilled") {
-      applyShareStatus(shareRes.value);
-    }
-    if (conflictsRes.status === "fulfilled") {
-      setConflicts(Array.isArray(conflictsRes.value) ? conflictsRes.value : []);
-    }
-  }, [applyShareStatus]);
-
+  const hasDashboard = dashboard !== null;
   useEffect(() => {
-    let active = true;
-    void loadTelemetry(() => active);
-
-    const unsubShare = subscribeWailsEvent<ShareStatus>("share:updated", (payload) => {
-      applyShareStatus(payload);
-    });
     const unsubConflict = subscribeWailsEvent<PortConflictInfo[] | PortConflictInfo>(
       "havenamp:port-conflict",
       (payload) => {
         setConflicts(Array.isArray(payload) ? payload : payload ? [payload] : []);
       }
     );
+    if (!hasDashboard) {
+      return () => {
+        unsubConflict();
+      };
+    }
+    const timer = window.setTimeout(() => {
+      void loadConflicts();
+    }, 200);
 
     return () => {
-      active = false;
-      unsubShare();
+      window.clearTimeout(timer);
       unsubConflict();
     };
-  }, [applyShareStatus, loadTelemetry]);
+  }, [hasDashboard, loadConflicts]);
 
   const runAction = async (key: string, fn: () => Promise<void>, checkConflicts = true) => {
     setBusyKey(key);
@@ -146,7 +127,7 @@ export const HomeView = memo(function HomeView({ dashboard, onRefresh, onNotify,
     runAction("setup", async () => {
       const report = await havenampApi.RunFirstTimeSetup();
       setSetupReport(report);
-      await loadTelemetry();
+      await onRefreshShared();
       if (report.ready) {
         onNotify("ok", "First-run setup complete. Core services are ready.");
       } else {
@@ -393,7 +374,7 @@ export const HomeView = memo(function HomeView({ dashboard, onRefresh, onNotify,
           <div className="panel-header">
             <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
               <h3 className="panel-title">Active Projects</h3>
-              <span className="mono muted">{projects.length}</span>
+              <span className="mono muted">{dashboard?.projectCount ?? projects.length}</span>
             </div>
             <button
               type="button"

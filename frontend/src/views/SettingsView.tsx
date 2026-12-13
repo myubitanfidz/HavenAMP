@@ -1,4 +1,14 @@
-import { type FormEvent, memo, useCallback, useEffect, useId, useRef, useState } from "react";
+import {
+  type FormEvent,
+  Suspense,
+  lazy,
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from "react";
 import { HavenAMPLogo } from "../components/HavenAMPLogo";
 import { PortConflictBanner } from "../components/PortConflictBanner";
 import { formatError, havenampApi, subscribeWailsEvent } from "../lib/wailsBridge";
@@ -7,14 +17,22 @@ import type {
   HealthReport,
   PHPQuickConfig,
   PortConflictInfo,
+  SSLStatus,
   SettingsPayload,
   SettingsResult,
 } from "../types/havenamp";
-import { ModulesView } from "./ModulesView";
+
+const ModulesView = lazy(() =>
+  import("./ModulesView").then((m) => ({ default: m.ModulesView }))
+);
 
 interface SettingsViewProps {
   runtimeRoot: string;
   appVersion: string;
+  httpPort?: number;
+  adminerAvailable?: boolean | null;
+  onAdminerStatusChange?: (available: boolean) => void;
+  onSslStatusChange?: (status: SSLStatus) => void;
   droppedZipPath: string | null;
   onConsumeZipDrop: () => void;
   onRefreshDashboard: () => Promise<void>;
@@ -131,6 +149,10 @@ const DOWNLOAD_SOURCES: DownloadSourceItem[] = [
 export const SettingsView = memo(function SettingsView({
   runtimeRoot,
   appVersion,
+  httpPort = 80,
+  adminerAvailable = null,
+  onAdminerStatusChange,
+  onSslStatusChange,
   droppedZipPath,
   onConsumeZipDrop,
   onRefreshDashboard,
@@ -145,6 +167,7 @@ export const SettingsView = memo(function SettingsView({
   const [phpQuickForm, setPhpQuickForm] = useState<PHPQuickConfig>(DEFAULT_PHP_QUICK);
   const [conflicts, setConflicts] = useState<PortConflictInfo[]>([]);
   const [health, setHealth] = useState<HealthReport | null>(null);
+  const [healthSettled, setHealthSettled] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const uploadMaxId = useId();
   const memoryLimitId = useId();
@@ -188,12 +211,17 @@ export const SettingsView = memo(function SettingsView({
     try {
       const report = await havenampApi.RunHealthCheck();
       setHealth(report);
+      const adminerItem = report.items.find((item) => item.key === "adminer");
+      if (adminerItem) {
+        onAdminerStatusChange?.(adminerItem.status === "ok");
+      }
     } catch (err) {
       onNotify("err", formatError(err));
     } finally {
+      setHealthSettled(true);
       setBusyKey(null);
     }
-  }, [onNotify]);
+  }, [onAdminerStatusChange, onNotify]);
 
   useEffect(() => {
     void loadSettings();
@@ -311,6 +339,7 @@ export const SettingsView = memo(function SettingsView({
     setBusyKey("trust-ca");
     try {
       const next = await havenampApi.TrustLocalRootCA();
+      onSslStatusChange?.(next);
       await Promise.all([runHealthCheck(), onRefreshDashboard()]);
       if (next.rootTrusted) {
         onNotify("ok", "Root CA lokal HavenAMP berhasil dipasang ke Windows Trusted Root Store.");
@@ -325,6 +354,10 @@ export const SettingsView = memo(function SettingsView({
   };
 
   const isBusy = busyKey !== null;
+  const healthAdminerItem = health?.items.find((item) => item.key === "adminer");
+  const resolvedAdminerAvailable = healthAdminerItem
+    ? healthAdminerItem.status === "ok"
+    : adminerAvailable;
 
   return (
     <div className="page">
@@ -381,12 +414,19 @@ export const SettingsView = memo(function SettingsView({
       </div>
 
       {tab === "modules" ? (
-        <ModulesView
-          droppedZipPath={droppedZipPath}
-          onConsumeZipDrop={onConsumeZipDrop}
-          onRefreshDashboard={handleModulesRefresh}
-          onNotify={onNotify}
-        />
+        <Suspense fallback={<div className="empty-state">Loading modules...</div>}>
+          <ModulesView
+            runtimeRoot={runtimeRoot}
+            httpPort={form.httpPort || httpPort}
+            adminerAvailable={resolvedAdminerAvailable}
+            adminerLoading={resolvedAdminerAvailable === null && !healthSettled}
+            onAdminerStatusChange={onAdminerStatusChange}
+            droppedZipPath={droppedZipPath}
+            onConsumeZipDrop={onConsumeZipDrop}
+            onRefreshDashboard={handleModulesRefresh}
+            onNotify={onNotify}
+          />
+        </Suspense>
       ) : (
         <div className="section-group">
           <PortConflictBanner

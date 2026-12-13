@@ -60,24 +60,36 @@ function validateNgrokToken(raw: string): string | null {
 }
 
 interface ProjectsViewProps {
+  projects: Project[];
+  sslStatus: SSLStatus | null;
+  shareStatus: ShareStatus | null;
+  sharedLoaded: boolean;
+  onProjectsChange: (projects: Project[]) => void;
+  onSslStatusChange: (status: SSLStatus | null) => void;
+  onShareStatusChange: (status: ShareStatus) => void;
+  onRefreshShared: () => Promise<void>;
   droppedPaths: string[];
   onConsumeDrop: () => void;
   onRefreshDashboard: () => Promise<void>;
   onNotify: (tone: "ok" | "warn" | "err", message: string) => void;
-  windowVisible?: boolean;
 }
 
 export const ProjectsView = memo(function ProjectsView({
+  projects,
+  sslStatus,
+  shareStatus,
+  sharedLoaded,
+  onProjectsChange,
+  onSslStatusChange,
+  onShareStatusChange,
+  onRefreshShared,
   droppedPaths,
   onConsumeDrop,
   onRefreshDashboard,
   onNotify,
-  windowVisible = true,
 }: ProjectsViewProps) {
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [sslStatus, setSSLStatus] = useState<SSLStatus | null>(null);
   const [newModalOpen, setNewModalOpen] = useState(false);
-  const [shareStatus, setShareStatus] = useState<ShareStatus | null>(null);
+  const [newModalMounted, setNewModalMounted] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<ShareDownloadProgress | null>(null);
   const [customDomain, setCustomDomain] = useState("");
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -89,52 +101,26 @@ export const ProjectsView = memo(function ProjectsView({
   const [ngrokTokenError, setNgrokTokenError] = useState<string | null>(null);
   const ngrokTokenInputRef = useRef<HTMLInputElement | null>(null);
   const ngrokTokenId = useId();
-  const shareInFlightRef = useRef(false);
-  const wasHiddenRef = useRef(false);
-  const lastShareJsonRef = useRef("");
-
-  const applyShareStatus = useCallback((next: ShareStatus) => {
-    const serialized = JSON.stringify(next);
-    if (serialized !== lastShareJsonRef.current) {
-      lastShareJsonRef.current = serialized;
-      setShareStatus(next);
-    }
-  }, []);
-
-  const loadData = useCallback(async () => {
-    try {
-      const [list, ssl, share] = await Promise.all([
-        havenampApi.ListProjects(),
-        havenampApi.GetSSLStatus(),
-        havenampApi.GetShareStatus(),
-      ]);
-      setProjects(list);
-      setSSLStatus(ssl);
-      applyShareStatus(share);
-    } catch (err) {
-      onNotify("err", formatError(err));
-    }
-  }, [applyShareStatus, onNotify]);
 
   useEffect(() => {
-    void loadData();
-  }, [loadData]);
+    if (!sharedLoaded) {
+      void onRefreshShared();
+    }
+  }, [onRefreshShared, sharedLoaded]);
 
   useEffect(() => {
-    const unsubStatus = subscribeWailsEvent<ShareStatus>("share:updated", (next) => {
-      if (!next) {
-        return;
-      }
-      applyShareStatus(next);
-      if (
-        (next.provider === "ngrok" && next.ngrokInstalled) ||
-        (next.provider !== "ngrok" && next.cloudflareInstalled) ||
-        next.installed
-      ) {
-        setDownloadProgress(null);
-      }
-    });
-    const unsubProgress = subscribeWailsEvent<ShareDownloadProgress>(
+    if (
+      shareStatus &&
+      ((shareStatus.provider === "ngrok" && shareStatus.ngrokInstalled) ||
+        (shareStatus.provider !== "ngrok" && shareStatus.cloudflareInstalled) ||
+        shareStatus.installed)
+    ) {
+      setDownloadProgress(null);
+    }
+  }, [shareStatus]);
+
+  useEffect(() => {
+    return subscribeWailsEvent<ShareDownloadProgress>(
       "share:download-progress",
       (progress) => {
         if (!progress) {
@@ -143,31 +129,7 @@ export const ProjectsView = memo(function ProjectsView({
         setDownloadProgress(progress);
       }
     );
-    return () => {
-      unsubStatus();
-      unsubProgress();
-    };
-  }, [applyShareStatus]);
-
-  useEffect(() => {
-    if (!windowVisible) {
-      wasHiddenRef.current = true;
-      return;
-    }
-
-    if (!wasHiddenRef.current || shareInFlightRef.current || document.hidden) {
-      return;
-    }
-    wasHiddenRef.current = false;
-    shareInFlightRef.current = true;
-    void havenampApi
-      .GetShareStatus()
-      .then((next) => applyShareStatus(next))
-      .catch(() => {})
-      .finally(() => {
-        shareInFlightRef.current = false;
-      });
-  }, [applyShareStatus, windowVisible]);
+  }, []);
 
   const tunnelByProject = useMemo(() => {
     const map = new Map<string, TunnelInfo>();
@@ -182,7 +144,7 @@ export const ProjectsView = memo(function ProjectsView({
       setBusyKey("add-project");
       try {
         const res = await havenampApi.AddProject(folderPath, domainOverride);
-        setProjects(res.projects);
+        onProjectsChange(res.projects);
         setCustomDomain("");
         await onRefreshDashboard();
 
@@ -197,7 +159,7 @@ export const ProjectsView = memo(function ProjectsView({
         setBusyKey(null);
       }
     },
-    [onNotify, onRefreshDashboard]
+    [onNotify, onProjectsChange, onRefreshDashboard]
   );
 
   useEffect(() => {
@@ -225,7 +187,7 @@ export const ProjectsView = memo(function ProjectsView({
     setBusyKey("trust-ca");
     try {
       const next = await havenampApi.TrustLocalRootCA();
-      setSSLStatus(next);
+      onSslStatusChange(next);
       if (next.rootTrusted) {
         onNotify("ok", "Root CA lokal HavenAMP berhasil dipasang ke Windows Trusted Root Store.");
       } else {
@@ -265,7 +227,7 @@ export const ProjectsView = memo(function ProjectsView({
     handleCancelEditNgrokToken();
     try {
       const next = await havenampApi.SetShareProvider(nextProvider);
-      applyShareStatus(next);
+      onShareStatusChange(next);
     } catch (err) {
       onNotify("err", formatError(err));
     } finally {
@@ -278,7 +240,7 @@ export const ProjectsView = memo(function ProjectsView({
     setDownloadProgress(null);
     try {
       const next = await havenampApi.DownloadCloudflared();
-      applyShareStatus(next);
+      onShareStatusChange(next);
       onNotify("ok", "cloudflared.exe berhasil diunduh dan siap dipakai untuk Share Publik.");
     } catch (err) {
       onNotify("err", formatError(err));
@@ -293,7 +255,7 @@ export const ProjectsView = memo(function ProjectsView({
     setDownloadProgress(null);
     try {
       const next = await havenampApi.DownloadNgrok();
-      applyShareStatus(next);
+      onShareStatusChange(next);
       onNotify("ok", "ngrok.exe berhasil dipasang di runtime/bin/ngrok.");
     } catch (err) {
       onNotify("err", formatError(err));
@@ -314,7 +276,7 @@ export const ProjectsView = memo(function ProjectsView({
     setBusyKey("save-ngrok-token");
     try {
       const next = await havenampApi.SaveNgrokAuthToken(ngrokTokenInput.trim());
-      applyShareStatus(next);
+      onShareStatusChange(next);
       setNgrokTokenInput("");
       setNgrokTokenDirty(false);
       setNgrokTokenError(null);
@@ -345,13 +307,9 @@ export const ProjectsView = memo(function ProjectsView({
     try {
       if (activeTunnel) {
         await havenampApi.StopProjectShare(project.id);
-        const next = await havenampApi.GetShareStatus();
-        applyShareStatus(next);
         onNotify("ok", `Share publik untuk ${project.domain} dihentikan.`);
       } else {
         const tunnel = await havenampApi.StartProjectShareWithProvider(project.id, selectedProvider);
-        const next = await havenampApi.GetShareStatus();
-        applyShareStatus(next);
         onNotify("ok", `Proyek ${project.domain} aktif di ${tunnel.publicUrl}`);
       }
     } catch (err) {
@@ -365,8 +323,6 @@ export const ProjectsView = memo(function ProjectsView({
     setBusyKey("stop-all-shares");
     try {
       await havenampApi.StopAllShares();
-      const next = await havenampApi.GetShareStatus();
-      applyShareStatus(next);
       onNotify("ok", "Seluruh tunnel publik aktif telah dihentikan.");
     } catch (err) {
       onNotify("err", formatError(err));
@@ -389,9 +345,9 @@ export const ProjectsView = memo(function ProjectsView({
     try {
       const nextEnabled = !project.sslEnabled;
       const res = await havenampApi.ToggleProjectSSL(project.id, nextEnabled);
-      setProjects(res.projects);
+      onProjectsChange(res.projects);
       const updatedSSL = await havenampApi.GetSSLStatus();
-      setSSLStatus(updatedSSL);
+      onSslStatusChange(updatedSSL);
 
       if (res.warning) {
         onNotify("warn", res.warning);
@@ -418,7 +374,7 @@ export const ProjectsView = memo(function ProjectsView({
         return;
       }
       const res = await havenampApi.RelocateProject(project.id, newFolder);
-      setProjects(res.projects);
+      onProjectsChange(res.projects);
       onNotify(
         res.warning ? "warn" : "ok",
         res.warning || `Lokasi folder ${project.domain} diperbarui.`
@@ -434,9 +390,7 @@ export const ProjectsView = memo(function ProjectsView({
     setBusyKey(`remove-${project.id}`);
     try {
       const res = await havenampApi.RemoveProject(project.id);
-      setProjects(res.projects);
-      const nextShare = await havenampApi.GetShareStatus();
-      applyShareStatus(nextShare);
+      onProjectsChange(res.projects);
       await onRefreshDashboard();
       onNotify(
         res.warning ? "warn" : "ok",
@@ -453,7 +407,7 @@ export const ProjectsView = memo(function ProjectsView({
     setBusyKey("sync-hosts");
     try {
       const res = await havenampApi.SyncAllVHostsAndHosts();
-      setProjects(res.projects);
+      onProjectsChange(res.projects);
       if (res.warning) {
         onNotify("warn", res.warning);
       } else {
@@ -485,7 +439,10 @@ export const ProjectsView = memo(function ProjectsView({
             type="button"
             className="btn btn-primary"
             disabled={isBusy}
-            onClick={() => setNewModalOpen(true)}
+            onClick={() => {
+              setNewModalMounted(true);
+              setNewModalOpen(true);
+            }}
           >
             + Proyek Baru
           </button>
@@ -1158,19 +1115,21 @@ export const ProjectsView = memo(function ProjectsView({
         )}
       </div>
 
-      <NewProjectModal
-        open={newModalOpen}
-        onClose={() => setNewModalOpen(false)}
-        onCreated={async (res: CreateProjectResult) => {
-          if (res.projects?.length) {
-            setProjects(res.projects);
-          } else {
-            await loadData();
-          }
-          await onRefreshDashboard();
-        }}
-        onNotify={onNotify}
-      />
+      {(newModalOpen || newModalMounted) && (
+        <NewProjectModal
+          open={newModalOpen}
+          onClose={() => setNewModalOpen(false)}
+          onCreated={async (res: CreateProjectResult) => {
+            if (res.projects?.length) {
+              onProjectsChange(res.projects);
+            } else {
+              await onRefreshShared();
+            }
+            await onRefreshDashboard();
+          }}
+          onNotify={onNotify}
+        />
+      )}
     </div>
   );
 });
