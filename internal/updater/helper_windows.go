@@ -57,85 +57,88 @@ function Invoke-WithRetry {
     }
 }
 
-$manifest = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-
-$deadline = (Get-Date).AddSeconds(30)
-while ((Get-Date) -lt $deadline) {
-    $proc = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
-    if (-not $proc) {
-        break
-    }
-    Start-Sleep -Milliseconds 250
-}
-
-if (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue) {
-    throw "Target process $TargetPid did not exit within timeout"
-}
-
-Start-Sleep -Milliseconds 500
-
-$allowedSet = @("HavenAMP.exe", "havenamp-hosts.exe")
-$backups = @()
-$created = @()
-
+$manifest = $null
 try {
-    foreach ($relName in $manifest.allowedFiles) {
-        if ($allowedSet -notcontains $relName) {
-            throw "Disallowed target file in manifest: $relName"
+    $manifest = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $deadline) {
+        $proc = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
+        if (-not $proc) {
+            break
         }
+        Start-Sleep -Milliseconds 250
+    }
 
-        $src = Join-Path -Path $manifest.coreStageDir -ChildPath $relName
-        if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
-            continue
-        }
+    if (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue) {
+        throw "Target process $TargetPid did not exit within timeout"
+    }
 
-        $dst = Join-Path -Path $manifest.appDir -ChildPath $relName
-        $bak = "$dst.bak"
+    Start-Sleep -Milliseconds 500
 
-        if (Test-Path -LiteralPath $dst -PathType Leaf) {
-            Invoke-WithRetry -Action {
-                if (Test-Path -LiteralPath $bak -PathType Leaf) {
-                    Remove-Item -LiteralPath $bak -Force
-                }
-                Move-Item -LiteralPath $dst -Destination $bak -Force
+    $allowedSet = @("HavenAMP.exe", "havenamp-hosts.exe")
+    $backups = @()
+    $created = @()
+
+    try {
+        foreach ($relName in $manifest.allowedFiles) {
+            if ($allowedSet -notcontains $relName) {
+                throw "Disallowed target file in manifest: $relName"
             }
-            $backups += [PSCustomObject]@{ Dst = $dst; Bak = $bak }
-        } else {
-            $created += $dst
-        }
 
-        Invoke-WithRetry -Action {
-            Copy-Item -LiteralPath $src -Destination $dst -Force
-        }
-    }
+            $src = Join-Path -Path $manifest.coreStageDir -ChildPath $relName
+            if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+                continue
+            }
 
-    foreach ($b in $backups) {
-        Remove-Item -LiteralPath $b.Bak -Force -ErrorAction SilentlyContinue
-    }
-} catch {
-    foreach ($c in $created) {
-        Remove-Item -LiteralPath $c -Force -ErrorAction SilentlyContinue
-    }
-    foreach ($b in $backups) {
-        if (Test-Path -LiteralPath $b.Bak -PathType Leaf) {
-            try {
+            $dst = Join-Path -Path $manifest.appDir -ChildPath $relName
+            $bak = "$dst.bak"
+
+            if (Test-Path -LiteralPath $dst -PathType Leaf) {
                 Invoke-WithRetry -Action {
-                    if (Test-Path -LiteralPath $b.Dst -PathType Leaf) {
-                        Remove-Item -LiteralPath $b.Dst -Force
+                    if (Test-Path -LiteralPath $bak -PathType Leaf) {
+                        Remove-Item -LiteralPath $bak -Force
                     }
-                    Move-Item -LiteralPath $b.Bak -Destination $b.Dst -Force
+                    Move-Item -LiteralPath $dst -Destination $bak -Force
                 }
-            } catch {
+                $backups += [PSCustomObject]@{ Dst = $dst; Bak = $bak }
+            } else {
+                $created += $dst
+            }
+
+            Invoke-WithRetry -Action {
+                Copy-Item -LiteralPath $src -Destination $dst -Force
             }
         }
+
+        foreach ($b in $backups) {
+            Remove-Item -LiteralPath $b.Bak -Force -ErrorAction SilentlyContinue
+        }
+    } catch {
+        foreach ($c in $created) {
+            Remove-Item -LiteralPath $c -Force -ErrorAction SilentlyContinue
+        }
+        foreach ($b in $backups) {
+            if (Test-Path -LiteralPath $b.Bak -PathType Leaf) {
+                try {
+                    Invoke-WithRetry -Action {
+                        if (Test-Path -LiteralPath $b.Dst -PathType Leaf) {
+                            Remove-Item -LiteralPath $b.Dst -Force
+                        }
+                        Move-Item -LiteralPath $b.Bak -Destination $b.Dst -Force
+                    }
+                } catch {
+                }
+            }
+        }
+        throw
     }
-    throw
-}
 
-Start-Process -FilePath $manifest.exePath -WorkingDirectory $manifest.appDir
-
-if (-not [string]::IsNullOrWhiteSpace($manifest.tempWorkDir)) {
-    Remove-Item -LiteralPath $manifest.tempWorkDir -Recurse -Force -ErrorAction SilentlyContinue
+    Start-Process -FilePath $manifest.exePath -WorkingDirectory $manifest.appDir
+} finally {
+    if ($null -ne $manifest -and -not [string]::IsNullOrWhiteSpace($manifest.tempWorkDir)) {
+        Remove-Item -LiteralPath $manifest.tempWorkDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 `
 

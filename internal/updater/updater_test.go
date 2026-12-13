@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -719,4 +721,72 @@ func TestDownloadAsset_SHA256Verification(t *testing.T) {
 			t.Fatal("expected error for checksums manifest exceeding 64 KiB")
 		}
 	})
+}
+
+func TestUpdateHelperScriptCleansTempWorkDirInFinallyOnException(t *testing.T) {
+	baseDir := t.TempDir()
+	workDir := filepath.Join(baseDir, "update-work")
+	appDir := filepath.Join(baseDir, "app")
+	stageDir := filepath.Join(workDir, "core-stage")
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		t.Fatalf("mkdir appDir: %v", err)
+	}
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		t.Fatalf("mkdir stageDir: %v", err)
+	}
+
+	// Gunakan PID tinggi yang sudah mati agar loop wait segera lanjut, lalu picu exception pada allowedFiles.
+	const deadPID = 999991
+	scriptPath, manifestPath, err := WriteUpdateHelper(workDir, appDir, filepath.Join(appDir, "HavenAMP.exe"), stageDir, deadPID)
+	if err != nil {
+		t.Fatalf("WriteUpdateHelper: %v", err)
+	}
+
+	scriptRaw, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatalf("ReadFile script: %v", err)
+	}
+	if !strings.Contains(string(scriptRaw), "} finally {") {
+		t.Fatalf("update-helper.ps1 harus memiliki blok finally untuk pembersihan tempWorkDir")
+	}
+
+	// Suntikkan file tidak diizinkan pada manifest agar blok try melempar exception sebelum Start-Process.
+	badManifest := updateHelperManifest{
+		AppDir:       appDir,
+		ExePath:      filepath.Join(appDir, "HavenAMP.exe"),
+		CoreStageDir: stageDir,
+		TempWorkDir:  workDir,
+		TargetPID:    deadPID,
+		AllowedFiles: []string{"evil.exe"},
+	}
+	manifestBytes, err := json.Marshal(badManifest)
+	if err != nil {
+		t.Fatalf("Marshal badManifest: %v", err)
+	}
+	if err := os.WriteFile(manifestPath, manifestBytes, 0o644); err != nil {
+		t.Fatalf("WriteFile badManifest: %v", err)
+	}
+
+	// Salin skrip ke luar workDir agar PowerShell dapat mengeksekusinya dan menghapus workDir sepenuhnya.
+	externalScript := filepath.Join(baseDir, "runner.ps1")
+	if err := os.WriteFile(externalScript, scriptRaw, 0o644); err != nil {
+		t.Fatalf("WriteFile externalScript: %v", err)
+	}
+
+	cmd := exec.Command(
+		"powershell.exe",
+		"-NoProfile",
+		"-NonInteractive",
+		"-ExecutionPolicy", "Bypass",
+		"-File", externalScript,
+		"-TargetPid", strconv.Itoa(deadPID),
+		"-ManifestPath", manifestPath,
+	)
+	if err := cmd.Run(); err == nil {
+		t.Fatalf("update-helper.ps1 seharusnya gagal saat allowedFiles mengandung file terlarang")
+	}
+
+	if _, statErr := os.Stat(workDir); !os.IsNotExist(statErr) {
+		t.Fatalf("tempWorkDir seharusnya tetap dibersihkan oleh blok finally meski terjadi exception, statErr=%v", statErr)
+	}
 }

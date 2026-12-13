@@ -21,6 +21,16 @@ var (
     validMemoryLimitPattern = regexp.MustCompile(`^(-1|[1-9][0-9]{0,4}[KMG]?)$`)
 )
 
+// DefaultPHPQuickConfig mengembalikan nilai preset bawaan HavenAMP di memori tanpa menulis ke disk.
+func DefaultPHPQuickConfig() PHPQuickConfig {
+    return PHPQuickConfig{
+        UploadMaxFilesize: "64M",
+        PostMaxSize:       "64M",
+        MemoryLimit:       "256M",
+        DisplayErrors:     false,
+    }
+}
+
 // ReadPHPQuickConfig membaca nilai aktif upload_max_filesize, post_max_size,
 // memory_limit, dan display_errors dari php.ini dengan fallback default aman.
 func ReadPHPQuickConfig(iniPath string) (PHPQuickConfig, error) {
@@ -33,12 +43,7 @@ func ReadPHPQuickConfig(iniPath string) (PHPQuickConfig, error) {
         return PHPQuickConfig{}, fmt.Errorf("gagal membaca php.ini %s: %w", iniPath, err)
     }
 
-    cfg := PHPQuickConfig{
-        UploadMaxFilesize: "64M",
-        PostMaxSize:       "64M",
-        MemoryLimit:       "256M",
-        DisplayErrors:     false,
-    }
+    cfg := DefaultPHPQuickConfig()
 
     lines, _ := splitLinesPreserveEnding(string(raw))
     for _, line := range lines {

@@ -4,8 +4,14 @@ package main
 
 import (
     "archive/zip"
+    "bytes"
     "context"
+    "crypto/sha256"
+    "encoding/hex"
+    "encoding/json"
     "net"
+    "net/http"
+    "net/http/httptest"
     "os"
     "path/filepath"
     "strings"
@@ -364,6 +370,12 @@ func TestAppUIReadsNonBlockingWhileOpMuHeld(t *testing.T) {
     if _, err := app.GetShareStatus(); err != nil {
         t.Fatalf("GetShareStatus gagal: %v", err)
     }
+    if quick, err := app.GetPHPQuickConfig(); err != nil || quick.UploadMaxFilesize != "64M" {
+        t.Fatalf("GetPHPQuickConfig gagal atau terblokir saat opMu ditahan: %+v (%v)", quick, err)
+    }
+    if _, statErr := os.Stat(filepath.Join(runtimeRoot, "bin", "php", "current", "php.ini")); !os.IsNotExist(statErr) {
+        t.Fatalf("GetPHPQuickConfig adalah operasi baca dan tidak boleh menulis php.ini ke disk")
+    }
     app.ShowWindow()
     if app.beforeClose(context.Background()) {
         t.Fatalf("beforeClose tanpa tray seharusnya mengembalikan false")
@@ -521,5 +533,127 @@ func TestAppV130ProjectDevToolsPHPQuickAndSafeCreate(t *testing.T) {
     // Pastikan app.json tetap valid setelah seluruh operasi parsial
     if _, err := app.GetSettings(); err != nil {
         t.Fatalf("GetSettings gagal setelah rangkaian CreateProject: %v", err)
+    }
+}
+
+func TestApplyUpdateAssetLockSplitCanonicalURLAndCachedHelper(t *testing.T) {
+    baseDir := t.TempDir()
+    runtimeRoot := filepath.Join(baseDir, "runtime")
+    app := newAppWithRuntimeRoot(runtimeRoot)
+
+    // Siapkan paket ZIP komponen Adminer valid untuk diunduh dan di-stage.
+    var zipBuf bytes.Buffer
+    zw := zip.NewWriter(&zipBuf)
+    w, err := zw.Create("runtime/bin/adminer/adminer.php")
+    if err != nil {
+        t.Fatalf("zw.Create: %v", err)
+    }
+    if _, err := w.Write([]byte("<?php // updated adminer")); err != nil {
+        t.Fatalf("zw.Write: %v", err)
+    }
+    if err := zw.Close(); err != nil {
+        t.Fatalf("zw.Close: %v", err)
+    }
+    zipPayload := zipBuf.Bytes()
+    sum := sha256.Sum256(zipPayload)
+    zipHash := hex.EncodeToString(sum[:])
+    const assetName = "HavenAMP-adminer-5.2.0.zip"
+    manifestBody := zipHash + "  " + assetName + "\n"
+
+    inDownload := make(chan struct{})
+    releaseDownload := make(chan struct{})
+
+    var srv *httptest.Server
+    srv = httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+        switch r.URL.Path {
+        case "/latest":
+            rw.Header().Set("Content-Type", "application/json")
+            _ = json.NewEncoder(rw).Encode(map[string]any{
+                "tag_name": "v1.4.2",
+                "assets": []map[string]any{
+                    {
+                        "name":                 assetName,
+                        "browser_download_url": srv.URL + "/canonical/" + assetName,
+                        "size":                 len(zipPayload),
+                    },
+                    {
+                        "name":                 "checksums.sha256",
+                        "browser_download_url": srv.URL + "/checksums.sha256",
+                        "size":                 len(manifestBody),
+                    },
+                },
+            })
+        case "/checksums.sha256":
+            _, _ = rw.Write([]byte(manifestBody))
+        case "/canonical/" + assetName:
+            select {
+            case <-inDownload:
+            default:
+                close(inDownload)
+            }
+            <-releaseDownload
+            _, _ = rw.Write(zipPayload)
+        default:
+            http.NotFound(rw, r)
+        }
+    }))
+    defer srv.Close()
+
+    app.updateClientFn = func() *updater.Client {
+        c := updater.NewClient("1.4.1")
+        c.ReleaseAPIURL = srv.URL + "/latest"
+        c.AllowHTTP = true
+        c.AllowedHosts = []string{"127.0.0.1"}
+        return c
+    }
+
+    // 1. URL non-kanonis (meski host 127.0.0.1 diizinkan) wajib ditolak sebelum mengunduh.
+    if _, err := app.ApplyUpdateAsset(assetName, srv.URL+"/spoofed/"+assetName); err == nil || !strings.Contains(err.Error(), "URL unduhan tidak cocok") {
+        t.Fatalf("ApplyUpdateAsset seharusnya menolak URL non-kanonis, dapat: %v", err)
+    }
+
+    // 2. Selama fase jaringan/unduhan berlangsung, a.opMu TIDAK ditahan namun updateMu menolak unduhan ganda.
+    resCh := make(chan error, 1)
+    go func() {
+        _, applyErr := app.ApplyUpdateAsset(assetName, srv.URL+"/canonical/"+assetName)
+        resCh <- applyErr
+    }()
+
+    select {
+    case <-inDownload:
+    case <-time.After(5 * time.Second):
+        t.Fatal("unduhan kanonis tidak dimulai dalam batas waktu")
+    }
+
+    if !app.opMu.TryLock() {
+        close(releaseDownload)
+        t.Fatal("a.opMu seharusnya TIDAK ditahan selama fase unduhan jaringan ApplyUpdateAsset")
+    }
+    app.opMu.Unlock()
+
+    if _, dupErr := app.ApplyUpdateAsset(assetName, srv.URL+"/canonical/"+assetName); dupErr == nil {
+        close(releaseDownload)
+        t.Fatal("panggilan ApplyUpdateAsset paralel seharusnya langsung ditolak oleh updateMu.TryLock")
+    }
+
+    close(releaseDownload)
+    if applyErr := <-resCh; applyErr != nil {
+        t.Fatalf("ApplyUpdateAsset kanonis gagal: %v", applyErr)
+    }
+
+    // 3. Pastikan syncVHostsAndHosts menggunakan a.cachedHostsHelperPath secara konsisten.
+    const cachedFakeHelper = `C:\cached\havenamp-hosts.exe`
+    app.hostsHelperPath = cachedFakeHelper
+    var gotHelperPath string
+    app.runHostsHelper = func(_ context.Context, helperExePath string, _ string, _ []string) error {
+        gotHelperPath = helperExePath
+        return nil
+    }
+    syncRes, err := app.SyncAllVHostsAndHosts()
+    if err != nil {
+        t.Fatalf("SyncAllVHostsAndHosts gagal: %v", err)
+    }
+    if !syncRes.HostsSynced || gotHelperPath != cachedFakeHelper {
+        t.Fatalf("syncVHostsAndHosts tidak memakai cachedHostsHelperPath: got=%q synced=%v", gotHelperPath, syncRes.HostsSynced)
     }
 }

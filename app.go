@@ -24,6 +24,7 @@ import (
     "havenamp/internal/share"
     "havenamp/internal/ssl"
     "havenamp/internal/sys"
+    "havenamp/internal/updater"
     "havenamp/internal/vhost"
 )
 
@@ -53,6 +54,7 @@ type App struct {
     ctx             context.Context
     stateMu         sync.RWMutex // melindungi baca/tulis singkat state in-memory (cfg, ctx, tray, pointer driver/manager, initErr)
     opMu            sync.Mutex   // menserialisasi operasi mutasi berat (lifecycle layanan, konfigurasi, ZIP, PHP switch, vhost/hosts)
+    updateMu        sync.Mutex   // mencegah dua proses unduh/staging pembaruan berjalan bersamaan tanpa memblokir opMu
     runtimeRoot     string
     trayIconData    []byte
     paths           drivers.RuntimePaths
@@ -73,6 +75,7 @@ type App struct {
     versionWarmMu   sync.Mutex
     hostsHelperPath string
     runHostsHelper  func(ctx context.Context, helperExePath string, tmpDir string, domains []string) error
+    updateClientFn  func() *updater.Client
     createMu        sync.Mutex
     createCancel    context.CancelFunc
 }
@@ -136,10 +139,10 @@ func (a *App) startup(ctx context.Context) {
     a.stateMu.Lock()
     a.ctx = ctx
     pm := a.pm
+    paths := a.paths
     shareMgr := a.shareMgr
     a.stateMu.Unlock()
 
-    paths := a.paths
     if shareMgr != nil {
         shareMgr.SetCallbacks(
             func(st share.Status) {
@@ -159,9 +162,6 @@ func (a *App) startup(ctx context.Context) {
         }
         wailsRuntime.EventsEmit(ctx, "havenamp:file-drop", droppedPaths)
     })
-}
-
-func (a *App) beforeClose(ctx context.Context) bool {
 
     go a.runPostStartupTasks(ctx, pm, paths)
 }
@@ -179,6 +179,9 @@ func (a *App) runPostStartupTasks(ctx context.Context, pm *core.ProcessManager, 
         _, _ = pm.CleanupOrphans()
     }
     _, _ = vhost.EnsureAdminerAssets(adminerDirForPaths(paths))
+}
+
+func (a *App) beforeClose(ctx context.Context) bool {
     if a.quitting.Load() {
         return false
     }
@@ -379,15 +382,12 @@ func (a *App) startSystemTray() {
     a.stateMu.RLock()
     rootDir := a.paths.Root
     iconData := a.trayIconData
-    a.stateMu.RUnlock()
-
-    tray, err := sys.StartTray(sys.TrayConfig{
     initErr := a.initErr
     nginx := a.nginx
     php := a.php
     mysql := a.mysql
-        Tooltip:      tooltip,
-        IconData:     iconData,
+    a.stateMu.RUnlock()
+
     iconPath := ""
     if len(iconData) == 0 {
         iconPath = findTrayIconPath(rootDir)
@@ -397,6 +397,9 @@ func (a *App) startSystemTray() {
         tooltip = formatTrayTooltip(nginx, php, mysql)
     }
 
+    tray, err := sys.StartTray(sys.TrayConfig{
+        Tooltip:      tooltip,
+        IconData:     iconData,
         IconPath:     iconPath,
         OnShowWindow: a.ShowWindow,
         OnStartAll: func() {
@@ -450,9 +453,6 @@ func (a *App) emitStateNotice(tone string, message string) {
     })
 }
 
-func (a *App) refreshTrayTooltip() {
-    a.stateMu.RLock()
-    tray := a.tray
 func formatTrayTooltip(nginx *drivers.NginxDriver, php *drivers.PHPDriver, mysql *drivers.MySQLDriver) string {
     running := 0
     for _, drv := range []drivers.ServiceDriver{nginx, php, mysql} {
@@ -466,6 +466,9 @@ func formatTrayTooltip(nginx *drivers.NginxDriver, php *drivers.PHPDriver, mysql
     return "HavenAMP - Semua layanan berhenti"
 }
 
+func (a *App) refreshTrayTooltip() {
+    a.stateMu.RLock()
+    tray := a.tray
     initErr := a.initErr
     nginx := a.nginx
     php := a.php
@@ -571,11 +574,11 @@ func (a *App) RunFirstTimeSetup() (setup.Report, error) {
     vhostGen := a.vhostGen
     a.stateMu.Unlock()
 
+    setup.InvalidateRuntimeSizeCache()
+
     if vhostGen != nil && registry != nil {
         _, _ = vhostGen.SyncAll(registry.List())
     }
-    setup.InvalidateRuntimeSizeCache()
-
     return report, nil
 }
 

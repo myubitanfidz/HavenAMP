@@ -1308,18 +1308,25 @@ func (a *App) CheckForUpdates() (updater.UpdateCheckResult, error) {
 // ApplyUpdateAsset mengunduh paket rilis dari URL tepercaya lalu menerapkan pembaruan
 // komponen runtime secara in-place atau mendelegasikan penggantian biner inti ke helper.
 func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.ApplyResult, error) {
-    if err := updater.ValidateDownloadURL(downloadURL, updater.DefaultAllowedHosts(), false); err != nil {
+    client := a.newUpdaterClient()
+    allowedHosts := client.AllowedHosts
+    if len(allowedHosts) == 0 {
+        allowedHosts = updater.DefaultAllowedHosts()
+    }
+    if err := updater.ValidateDownloadURL(downloadURL, allowedHosts, client.AllowHTTP); err != nil {
         return updater.ApplyResult{}, err
     }
 
-    a.opMu.Lock()
-    defer a.opMu.Unlock()
+    if !a.updateMu.TryLock() {
+        return updater.ApplyResult{}, errors.New("proses pembaruan lain masih berjalan")
+    }
+    defer a.updateMu.Unlock()
 
     s, err := a.snapshot()
     if err != nil {
         return updater.ApplyResult{}, err
     }
-    ctx, paths, cfg, nginx, php, mysql, shareMgr, pm, versionCache := s.ctx, s.paths, s.cfg, s.nginx, s.php, s.mysql, s.shareMgr, s.pm, s.versionCache
+    ctx, tmpDir := s.ctx, s.paths.TmpDir
 
     emitProgress := func(ev updater.ProgressEvent) {
         if ctx != nil {
@@ -1334,7 +1341,7 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
         })
     }
 
-    workDir := filepath.Join(paths.TmpDir, "update", fmt.Sprintf("run-%d", time.Now().UnixNano()))
+    workDir := filepath.Join(tmpDir, "update", fmt.Sprintf("run-%d", time.Now().UnixNano()))
     keepWorkDir := false
     defer func() {
         if !keepWorkDir {
@@ -1346,9 +1353,6 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
         return updater.ApplyResult{}, err
     }
 
-    safeName := sanitizeUpdateAssetName(assetName)
-    zipPath := filepath.Join(workDir, safeName)
-
     dlBaseCtx := ctx
     if dlBaseCtx == nil {
         dlBaseCtx = context.Background()
@@ -1356,11 +1360,14 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
     dlCtx, dlCancel := context.WithTimeout(dlBaseCtx, 15*time.Minute)
     defer dlCancel()
 
-    client := updater.NewClient(config.AppVersion)
     emitStage("validating", "Memverifikasi manifest checksums.sha256...", 2)
     latest, err := client.CheckLatest(dlCtx)
     if err != nil {
         return fail(fmt.Errorf("gagal memeriksa rilis terbaru untuk verifikasi SHA256: %w", err))
+    }
+    canonicalAsset, err := resolveCanonicalReleaseAsset(latest.Assets, assetName, downloadURL)
+    if err != nil {
+        return fail(err)
     }
     if strings.TrimSpace(latest.ChecksumsURL) == "" {
         return fail(errors.New("rilis tidak menyertakan manifest checksums.sha256"))
@@ -1369,12 +1376,14 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
     if err != nil {
         return fail(fmt.Errorf("gagal mengunduh manifest checksums.sha256: %w", err))
     }
-    expectedSHA256, err := updater.LookupChecksum(checksums, assetName)
+    expectedSHA256, err := updater.LookupChecksum(checksums, canonicalAsset.Name)
     if err != nil {
         return fail(err)
     }
 
-    if err := client.DownloadAsset(dlCtx, downloadURL, zipPath, expectedSHA256, emitProgress); err != nil {
+    safeName := sanitizeUpdateAssetName(canonicalAsset.Name)
+    zipPath := filepath.Join(workDir, safeName)
+    if err := client.DownloadAsset(dlCtx, canonicalAsset.DownloadURL, zipPath, expectedSHA256, emitProgress); err != nil {
         return fail(err)
     }
 
@@ -1382,6 +1391,15 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
     if err != nil {
         return fail(err)
     }
+
+    a.opMu.Lock()
+    defer a.opMu.Unlock()
+
+    s, err = a.snapshot()
+    if err != nil {
+        return fail(err)
+    }
+    paths, cfg, nginx, php, mysql, shareMgr, pm, versionCache := s.paths, s.cfg, s.nginx, s.php, s.mysql, s.shareMgr, s.pm, s.versionCache
 
     hasComp := func(target updater.ComponentKind) bool {
         for _, c := range staged.Components {
@@ -1437,6 +1455,7 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
             a.refreshTrayTooltip()
             return fail(err)
         }
+        setup.InvalidateRuntimeSizeCache()
 
         if versionCache != nil {
             invNginx := hasComp(updater.ComponentNginx)
@@ -1447,6 +1466,9 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
             if invMySQL {
                 versionCache.Invalidate(paths.MySQLBinary())
             }
+            if hasComp(updater.ComponentPHP) {
+                versionCache.Invalidate(filepath.Join(paths.PHPCurrentDir(), "php-cgi.exe"))
+            }
             if invNginx || invMySQL {
                 a.warmBinaryVersionsAsync(paths, invNginx, invMySQL)
             }
@@ -1455,7 +1477,6 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
         if err := a.syncUpdatedPHP(staged, paths, &cfg, php); err != nil {
             _, _ = restartStopped()
             a.refreshTrayTooltip()
-        setup.InvalidateRuntimeSizeCache()
             return fail(err)
         }
 
@@ -1466,9 +1487,6 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
             return updater.ApplyResult{
                 Success:           false,
                 RequiresRestart:   false,
-            if hasComp(updater.ComponentPHP) {
-                versionCache.Invalidate(filepath.Join(paths.PHPCurrentDir(), "php-cgi.exe"))
-            }
                 Kind:              staged.Kind,
                 Component:         staged.Component,
                 AppliedFiles:      applied,
@@ -1509,6 +1527,7 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
         if err != nil {
             return fail(err)
         }
+        setup.InvalidateRuntimeSizeCache()
         if err := a.syncUpdatedPHP(staged, paths, &cfg, php); err != nil {
             return fail(err)
         }
@@ -1527,7 +1546,6 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
     }
 
     if err := updater.LaunchUpdateHelper(scriptPath, manifestPath, pid); err != nil {
-        setup.InvalidateRuntimeSizeCache()
         return fail(err)
     }
     keepWorkDir = true
@@ -1594,6 +1612,33 @@ func (a *App) syncUpdatedPHP(staged *updater.StagedPackage, paths drivers.Runtim
     return nil
 }
 
+func (a *App) newUpdaterClient() *updater.Client {
+    a.stateMu.RLock()
+    fn := a.updateClientFn
+    a.stateMu.RUnlock()
+    if fn != nil {
+        return fn()
+    }
+    return updater.NewClient(config.AppVersion)
+}
+
+func resolveCanonicalReleaseAsset(assets []updater.ReleaseAsset, assetName string, downloadURL string) (updater.ReleaseAsset, error) {
+    trimmedName := strings.TrimSpace(assetName)
+    if trimmedName == "" {
+        return updater.ReleaseAsset{}, errors.New("nama aset pembaruan tidak boleh kosong")
+    }
+    trimmedURL := strings.TrimSpace(downloadURL)
+    for _, asset := range assets {
+        if strings.EqualFold(strings.TrimSpace(asset.Name), trimmedName) {
+            if trimmedURL != "" && trimmedURL != asset.DownloadURL {
+                return updater.ReleaseAsset{}, errors.New("URL unduhan tidak cocok dengan URL aset resmi pada rilis terbaru")
+            }
+            return asset, nil
+        }
+    }
+    return updater.ReleaseAsset{}, fmt.Errorf("aset %q tidak ditemukan pada rilis terbaru", trimmedName)
+}
+
 func sanitizeUpdateAssetName(assetName string) string {
     base := filepath.Base(strings.TrimSpace(assetName))
     if base == "" || base == "." || base == ".." || base == string(filepath.Separator) || !strings.HasSuffix(strings.ToLower(base), ".zip") {
@@ -1658,20 +1703,20 @@ func (a *App) OpenProjectInVSCode(projectPath string) error {
 
 // GetPHPQuickConfig membaca preset cepat php.ini (upload_max_filesize, post_max_size, memory_limit, display_errors).
 func (a *App) GetPHPQuickConfig() (sys.PHPQuickConfig, error) {
-    a.opMu.Lock()
-    defer a.opMu.Unlock()
-
     s, err := a.snapshot()
     if err != nil {
         return sys.PHPQuickConfig{}, err
     }
-    php, paths := s.php, s.paths
 
-    if err := php.InitIfNeeded(); err != nil {
+    iniPath := filepath.Join(s.paths.PHPCurrentDir(), "php.ini")
+    cfg, err := sys.ReadPHPQuickConfig(iniPath)
+    if err != nil {
+        if errors.Is(err, os.ErrNotExist) {
+            return sys.DefaultPHPQuickConfig(), nil
+        }
         return sys.PHPQuickConfig{}, err
     }
-    iniPath := filepath.Join(paths.PHPCurrentDir(), "php.ini")
-    return sys.ReadPHPQuickConfig(iniPath)
+    return cfg, nil
 }
 
 // UpdatePHPQuickConfig memperbarui preset cepat php.ini lalu mereload PHP-CGI bila sedang aktif.
