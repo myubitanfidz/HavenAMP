@@ -74,9 +74,10 @@ Source: "..\build\bin\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\bin\{#HelperExeName}"; DestDir: "{app}"; Flags: ignoreversion
 
 #ifdef FullBuild
-Source: "..\build\bin\runtime\bin\*"; DestDir: "{app}\runtime\bin"; Excludes: "*.ini,*.conf"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\build\bin\runtime\bin\*.ini"; DestDir: "{app}\runtime\bin"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs
-Source: "..\build\bin\runtime\bin\*.conf"; DestDir: "{app}\runtime\bin"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs
+; php\current adalah junction runtime; jangan disalin jadi folder fisik.
+Source: "..\build\bin\runtime\bin\*"; DestDir: "{app}\runtime\bin"; Excludes: "*.ini,*.conf,\php\current,\php\current\*"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\build\bin\runtime\bin\*.ini"; DestDir: "{app}\runtime\bin"; Excludes: "\php\current,\php\current\*"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs
+Source: "..\build\bin\runtime\bin\*.conf"; DestDir: "{app}\runtime\bin"; Excludes: "\php\current,\php\current\*"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs
 #endif
 
 [Icons]
@@ -88,29 +89,71 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: deskto
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-Type: filesandordirs; Name: "{app}\logs"
-Type: filesandordirs; Name: "{app}\tmp"
+Type: filesandordirs; Name: "{app}\runtime\logs"
+Type: filesandordirs; Name: "{app}\runtime\tmp"
 Type: files; Name: "{app}\*.log"
 Type: files; Name: "{app}\*.pid"
 
 [Code]
-function InitializeSetup(): Boolean;
+function PSQuote(const S: String): String;
+begin
+  Result := S;
+  StringChangeEx(Result, '''', '''''', True);
+  Result := '''' + Result + '''';
+end;
+
+function RunPowerShell(const Script: String): Integer;
 var
   ResultCode: Integer;
 begin
-  Exec('taskkill.exe', '/IM HavenAMP.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Result := True;
+  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Script + '"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    ResultCode := -1;
+  Result := ResultCode;
+end;
+
+{ Filter PowerShell: hanya proses yang executable-nya berada di bawah folder instalasi. }
+function OwnedProcessFilter(const Names, AppDir: String): String;
+begin
+  Result := 'Get-Process -Name ' + Names + ' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith(' +
+    PSQuote(AddBackslash(AppDir)) + ', [StringComparison]::OrdinalIgnoreCase) }';
+end;
+
+{ Shutdown halus MySQL lokal via mysqladmin agar InnoDB tidak perlu crash recovery. }
+procedure ShutdownLocalMySQL(const AppDir: String);
+var
+  AdminExe: String;
+  Port, ResultCode: Integer;
+begin
+  AdminExe := AddBackslash(AppDir) + 'runtime\bin\mysql\bin\mysqladmin.exe';
+  if not FileExists(AdminExe) then
+    Exit;
+  if RunPowerShell('if (' + OwnedProcessFilter('mysqld', AppDir) + ') { exit 0 } else { exit 1 }') <> 0 then
+    Exit;
+  Port := StrToIntDef(GetIniString('mysqld', 'port', '3306', AddBackslash(AppDir) + 'runtime\etc\mysql\my.ini'), 0);
+  if (Port < 1) or (Port > 65535) then
+    Exit;
+  Exec(AdminExe, '--protocol=tcp --ssl-mode=DISABLED --connect-timeout=3 -h 127.0.0.1 -P ' + IntToStr(Port) + ' -u root shutdown',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  RunPowerShell(OwnedProcessFilter('mysqld', AppDir) + ' | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue');
+end;
+
+procedure StopOwnedProcesses(const AppDir: String);
+begin
+  ShutdownLocalMySQL(AppDir);
+  RunPowerShell(OwnedProcessFilter('HavenAMP,nginx,php-cgi,mysqld,cloudflared,ngrok', AppDir) +
+    ' | Stop-Process -Force -ErrorAction SilentlyContinue');
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopOwnedProcesses(ExpandConstant('{app}'));
+  Result := '';
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-var
-  ResultCode: Integer;
 begin
   if CurUninstallStep = usUninstall then
-  begin
-    Exec('taskkill.exe', '/F /IM HavenAMP.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('taskkill.exe', '/F /IM nginx.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('taskkill.exe', '/F /IM php-cgi.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('taskkill.exe', '/F /IM mysqld.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  end;
+    StopOwnedProcesses(ExpandConstant('{app}'));
 end;
