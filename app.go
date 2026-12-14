@@ -179,6 +179,7 @@ func (a *App) runPostStartupTasks(ctx context.Context, pm *core.ProcessManager, 
         _, _ = pm.CleanupOrphans()
     }
     _, _ = vhost.EnsureAdminerAssets(adminerDirForPaths(paths))
+    _ = sys.HardenSensitiveRuntimePaths(paths.Root)
 }
 
 func (a *App) beforeClose(ctx context.Context) bool {

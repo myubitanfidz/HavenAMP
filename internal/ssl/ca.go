@@ -15,6 +15,8 @@ import (
     "strings"
     "sync"
     "time"
+
+    "havenamp/internal/sys"
 )
 
 const (
@@ -155,6 +157,9 @@ func (m *Manager) ensureRootCALocked() (CertPair, error) {
 
     if err := os.MkdirAll(m.sslDir, 0o755); err != nil {
         return CertPair{}, fmt.Errorf("gagal membuat direktori SSL %s: %w", m.sslDir, err)
+    }
+    if err := sys.RestrictPathACL(m.sslDir); err != nil {
+        return CertPair{}, fmt.Errorf("gagal mengunci ACL direktori SSL %s: %w", m.sslDir, err)
     }
 
     privKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -354,6 +359,12 @@ func writeFileAtomic(targetPath string, content []byte, perm os.FileMode) error 
         return err
     }
     _ = os.Chmod(tmpPath, perm)
+    if perm&0o077 == 0 {
+        if err := sys.RestrictPathACL(tmpPath); err != nil {
+            _ = os.Remove(tmpPath)
+            return fmt.Errorf("gagal mengunci ACL file sensitif %s: %w", targetPath, err)
+        }
+    }
     if err := os.Rename(tmpPath, targetPath); err != nil {
         _ = os.Remove(tmpPath)
         return err

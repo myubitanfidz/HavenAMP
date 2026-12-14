@@ -24,6 +24,7 @@ import (
     "golang.org/x/sys/windows"
 
     "havenamp/internal/core"
+    "havenamp/internal/sys"
 )
 
 const (
@@ -488,6 +489,9 @@ func (m *Manager) ConfigureNgrokAuthToken(rawToken string) error {
     if err := os.MkdirAll(cfgDir, 0o700); err != nil {
         return fmt.Errorf("gagal membuat direktori konfigurasi ngrok: %w", err)
     }
+    if err := sys.RestrictPathACL(cfgDir); err != nil {
+        return fmt.Errorf("gagal mengunci ACL direktori konfigurasi ngrok: %w", err)
+    }
 
     content := fmt.Sprintf("version: \"3\"\nagent:\n  authtoken: %q\n  web_addr: false\n", validToken)
 
@@ -513,6 +517,9 @@ func (m *Manager) ConfigureNgrokAuthToken(rawToken string) error {
     }
     if err := tmpFile.Close(); err != nil {
         return fmt.Errorf("gagal menutup konfigurasi ngrok: %w", err)
+    }
+    if err := sys.RestrictPathACL(tmpPath); err != nil {
+        return fmt.Errorf("gagal mengunci ACL konfigurasi ngrok: %w", err)
     }
     if err := os.Rename(tmpPath, cfgPath); err != nil {
         return fmt.Errorf("gagal menyimpan konfigurasi ngrok ke %s: %w", cfgPath, err)

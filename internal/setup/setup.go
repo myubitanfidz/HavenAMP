@@ -352,5 +352,8 @@ func ensureRuntimeLayout(paths drivers.RuntimePaths) error {
             return fmt.Errorf("gagal membuat direktori %s: %w", dir, err)
         }
     }
+    if err := sys.HardenSensitiveRuntimePaths(paths.Root); err != nil {
+        return fmt.Errorf("gagal mengunci ACL direktori sensitif runtime: %w", err)
+    }
     return nil
 }

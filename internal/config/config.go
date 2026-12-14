@@ -7,6 +7,8 @@ import (
     "os"
     "path/filepath"
     "strings"
+
+    "havenamp/internal/sys"
 )
 
 // AppVersion menyimpan versi aplikasi HavenAMP (dapat di-override via -ldflags saat build).
@@ -184,8 +186,12 @@ func Save(filePath string, cfg AppConfig) error {
     }
     normalizeDefaults(&cfg)
 
-    if err := os.MkdirAll(filepath.Dir(filePath), 0o755); err != nil {
+    cfgDir := filepath.Dir(filePath)
+    if err := os.MkdirAll(cfgDir, 0o755); err != nil {
         return fmt.Errorf("gagal membuat direktori konfigurasi: %w", err)
+    }
+    if err := sys.RestrictPathACL(cfgDir); err != nil {
+        return fmt.Errorf("gagal mengunci ACL direktori konfigurasi: %w", err)
     }
 
     disk := diskAppConfig{
@@ -201,6 +207,10 @@ func Save(filePath string, cfg AppConfig) error {
     tmpPath := filePath + ".tmp"
     if err := os.WriteFile(tmpPath, payload, 0o600); err != nil {
         return fmt.Errorf("gagal menulis file sementara konfigurasi: %w", err)
+    }
+    if err := sys.RestrictPathACL(tmpPath); err != nil {
+        _ = os.Remove(tmpPath)
+        return fmt.Errorf("gagal mengunci ACL file konfigurasi: %w", err)
     }
     if err := os.Rename(tmpPath, filePath); err != nil {
         _ = os.Remove(tmpPath)
