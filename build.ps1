@@ -3,7 +3,8 @@ param(
     [switch]$InitPortableLayout,
     [switch]$PackageRelease,
     [switch]$IncludeBinaries,
-    [string]$Version = "1.4.1"
+    [switch]$BuildInstaller,
+    [string]$Version = "1.5.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -210,4 +211,64 @@ Cara Menjalankan:
             Remove-Item -Path $stageDir -Recurse -Force
         }
     }
+}
+
+if ($BuildInstaller) {
+    $issFile = Join-Path (Get-Location).Path "installer\havenamp.iss"
+    if (-not (Test-Path $issFile -PathType Leaf)) {
+        throw "Skrip Inno Setup tidak ditemukan: $issFile"
+    }
+
+    $isccCmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+    $iscc = if ($isccCmd) {
+        $isccCmd.Source
+    } else {
+        @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+            "${env:LOCALAPPDATA}\Programs\Inno Setup 6\ISCC.exe",
+            "${env:LOCALAPPDATA}\Inno Setup 6\ISCC.exe"
+        ) | Where-Object { $_ -and (Test-Path $_ -PathType Leaf) } | Select-Object -First 1
+    }
+    if (-not $iscc) {
+        throw "ISCC.exe (Inno Setup 6) tidak ditemukan di PATH maupun direktori standar Inno Setup 6."
+    }
+
+    $distDir = Join-Path (Get-Location).Path "dist"
+    New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+
+    Write-Host "`nMengompilasi installer Inno Setup Core ($verTag)..." -ForegroundColor Cyan
+    & $iscc "/DAppVersion=$cleanVersion" $issFile
+    if ($LASTEXITCODE -ne 0) {
+        throw "Kompilasi installer Core gagal (ISCC exit code $LASTEXITCODE)."
+    }
+
+    Write-Host "`nMengompilasi installer Inno Setup Full ($verTag)..." -ForegroundColor Cyan
+    & $iscc "/DAppVersion=$cleanVersion" '/DFullBuild' $issFile
+    if ($LASTEXITCODE -ne 0) {
+        throw "Kompilasi installer Full gagal (ISCC exit code $LASTEXITCODE)."
+    }
+
+    $checksumPath = Join-Path $distDir "checksums.sha256"
+    $releaseAssets = Get-ChildItem -Path $distDir -File |
+        Where-Object { $_.Name -like ("HavenAMP-{0}-*.zip" -f $verTag) -or $_.Name -like ("HavenAMP-{0}-*.exe" -f $verTag) } |
+        Sort-Object Name
+    if (-not $releaseAssets) {
+        throw "Tidak ada aset rilis HavenAMP-$verTag-*.zip atau .exe di $distDir untuk checksums.sha256."
+    }
+
+    $checksumLines = foreach ($asset in $releaseAssets) {
+        $hash = (Get-FileHash -Path $asset.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        "{0}  {1}" -f $hash, $asset.Name
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $checksumContent = ($checksumLines -join "`n") + "`n"
+    [System.IO.File]::WriteAllText($checksumPath, $checksumContent, $utf8NoBom)
+
+    Write-Host ("`nInstaller HavenAMP $verTag selesai dibuat & manifest SHA256 diperbarui: {0} ({1} aset)" -f $checksumPath, $releaseAssets.Count) -ForegroundColor Green
+    foreach ($asset in $releaseAssets) {
+        $sizeMB = [Math]::Round($asset.Length / 1MB, 2)
+        Write-Host ("  - {0} ({1} MB)" -f $asset.FullName, $sizeMB)
+    }
+    Write-Host ("  - {0}" -f $checksumPath)
 }
