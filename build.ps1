@@ -4,7 +4,7 @@ param(
     [switch]$PackageRelease,
     [switch]$IncludeBinaries,
     [switch]$BuildInstaller,
-    [string]$Version = "1.5.0"
+    [string]$Version = "1.6.1"
 )
 
 $ErrorActionPreference = "Stop"
@@ -21,9 +21,11 @@ foreach ($tool in @("go", "wails", "npm")) {
     }
 }
 
-$running = Get-Process -Name "HavenAMP" -ErrorAction SilentlyContinue
+$expectedMainExe = Join-Path (Get-Location).Path "build\bin\HavenAMP.exe"
+$running = Get-Process -Name "HavenAMP" -ErrorAction SilentlyContinue |
+    Where-Object { -not $_.Path -or $_.Path.Equals($expectedMainExe, [StringComparison]::OrdinalIgnoreCase) }
 if ($running) {
-    throw "HavenAMP.exe masih aktif di latar belakang. Tutup dulu lewat Keluar Aplikasi atau System Tray agar file executable dapat diperbarui."
+    throw "HavenAMP.exe di build\bin masih aktif di latar belakang. Tutup dulu lewat Keluar Aplikasi atau System Tray agar file executable dapat diperbarui."
 }
 
 if (-not $SkipTests) {
@@ -36,27 +38,147 @@ if (-not $SkipTests) {
     Write-Host "[1/4] Melewati pengujian (-SkipTests aktif)." -ForegroundColor Yellow
 }
 
-Write-Host "[2/4] Membangun aplikasi utama HavenAMP.exe (tanpa menghapus build\bin\runtime)..." -ForegroundColor Cyan
-wails build -trimpath -ldflags "-s -w -X havenamp/internal/config.AppVersion=$cleanVersion"
-if ($LASTEXITCODE -ne 0) {
-    throw "wails build gagal."
+$numericVersion = (($cleanVersion -split '-', 2)[0]) + ".0"
+if ($numericVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+    throw "Format versi tidak valid untuk metadata PE Windows: '$Version' (harus X.Y.Z)."
 }
 
-$outputDir = Join-Path (Get-Location).Path "build\bin"
-if (-not (Test-Path $outputDir)) {
-    New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
-}
+$rootDir = (Get-Location).Path
+$wailsJsonPath = Join-Path $rootDir "wails.json"
+$wailsJsonBackup = $null
+$wailsJsonModified = $false
+$hostsPkgDir = Join-Path $rootDir "cmd\havenamp-hosts"
+$hostsSysoPath = Join-Path $hostsPkgDir "rsrc_windows_amd64.syso"
+$winresTempDir = $null
 
-Write-Host "[3/4] Membangun helper UAC havenamp-hosts.exe (tanpa jendela konsol)..." -ForegroundColor Cyan
-$hostsExe = Join-Path $outputDir "havenamp-hosts.exe"
-go build -trimpath -ldflags "-s -w -H=windowsgui" -o $hostsExe ./cmd/havenamp-hosts
-if ($LASTEXITCODE -ne 0) {
-    throw "Kompilasi cmd/havenamp-hosts gagal."
-}
+try {
+    $wailsRaw = Get-Content -LiteralPath $wailsJsonPath -Raw -Encoding UTF8
+    $wailsObj = $wailsRaw | ConvertFrom-Json
+    if ($wailsObj.info.productVersion -ne $cleanVersion) {
+        $wailsJsonBackup = $wailsRaw
+        $wailsObj.info.productVersion = $cleanVersion
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($wailsJsonPath, ($wailsObj | ConvertTo-Json -Depth 10) + "`n", $utf8NoBom)
+        $wailsJsonModified = $true
+    }
 
-$mainExe = Join-Path $outputDir "HavenAMP.exe"
-if (-not (Test-Path $mainExe)) {
-    throw "Output utama build\bin\HavenAMP.exe tidak ditemukan setelah wails build."
+    $companyName = if ($wailsObj.info.companyName) { [string]$wailsObj.info.companyName } else { "HavenAMP" }
+    $productName = if ($wailsObj.info.productName) { [string]$wailsObj.info.productName } else { "HavenAMP" }
+    $copyright = if ($wailsObj.info.copyright) { [string]$wailsObj.info.copyright } else { "Copyright (c) 2026 HavenAMP" }
+
+    Write-Host "[2/4] Membangun aplikasi utama HavenAMP.exe (tanpa menghapus build\bin\runtime)..." -ForegroundColor Cyan
+    wails build -trimpath -ldflags "-s -w -X havenamp/internal/config.AppVersion=$cleanVersion"
+    if ($LASTEXITCODE -ne 0) {
+        throw "wails build gagal."
+    }
+
+    $outputDir = Join-Path $rootDir "build\bin"
+    if (-not (Test-Path $outputDir)) {
+        New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
+    }
+
+    Write-Host "[3/4] Membangun helper UAC havenamp-hosts.exe (tanpa jendela konsol)..." -ForegroundColor Cyan
+    $winresTempDir = Join-Path ([IO.Path]::GetTempPath()) ("havenamp-winres-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $winresTempDir -Force | Out-Null
+
+    $existingWinresJson = Join-Path $hostsPkgDir "winres\winres.json"
+    $winresInputJson = $existingWinresJson
+    if (-not (Test-Path -LiteralPath $existingWinresJson -PathType Leaf)) {
+        $existingManifest = Get-ChildItem -Path $hostsPkgDir -Filter "*.manifest" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        $manifestEntry = if ($existingManifest) {
+            $manifestCopy = Join-Path $winresTempDir $existingManifest.Name
+            Copy-Item -LiteralPath $existingManifest.FullName -Destination $manifestCopy -Force
+            $existingManifest.Name
+        } else {
+            @{
+                "identity" = @{ "name" = "HavenAMP.HostsHelper"; "version" = $numericVersion }
+                "description" = "HavenAMP UAC Hosts and Root CA Helper"
+                "minimum-os" = "win7"
+                "execution-level" = "requireAdministrator"
+                "dpi-awareness" = "system"
+            }
+        }
+
+        $winresConfig = [ordered]@{
+            "RT_MANIFEST" = @{
+                "#1" = @{
+                    "0409" = $manifestEntry
+                }
+            }
+            "RT_VERSION" = @{
+                "#1" = @{
+                    "0409" = [ordered]@{
+                        "fixed" = [ordered]@{
+                            "file_version" = $numericVersion
+                            "product_version" = $numericVersion
+                        }
+                        "info" = [ordered]@{
+                            "0409" = [ordered]@{
+                                "CompanyName" = $companyName
+                                "FileDescription" = "HavenAMP UAC Hosts and Root CA Helper"
+                                "FileVersion" = $cleanVersion
+                                "InternalName" = "havenamp-hosts.exe"
+                                "LegalCopyright" = $copyright
+                                "OriginalFilename" = "havenamp-hosts.exe"
+                                "ProductName" = $productName
+                                "ProductVersion" = $cleanVersion
+                                "Comments" = "HavenAMP UAC Hosts and Root CA Helper"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        $iconPath = Join-Path $rootDir "build\windows\icon.ico"
+        if (Test-Path -LiteralPath $iconPath -PathType Leaf) {
+            Copy-Item -LiteralPath $iconPath -Destination (Join-Path $winresTempDir "icon.ico") -Force
+            $winresConfig["RT_GROUP_ICON"] = @{
+                "APP" = @{
+                    "0409" = "icon.ico"
+                }
+            }
+        }
+
+        $winresInputJson = Join-Path $winresTempDir "winres.json"
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($winresInputJson, ($winresConfig | ConvertTo-Json -Depth 10) + "`n", $utf8NoBom)
+    }
+
+    if (Test-Path -LiteralPath $hostsSysoPath) {
+        Remove-Item -LiteralPath $hostsSysoPath -Force
+    }
+    $sysoPrefix = Join-Path $hostsPkgDir "rsrc"
+    $winresCmd = Get-Command "go-winres" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
+    if ($winresCmd) {
+        & $winresCmd make --in $winresInputJson --arch amd64 --out $sysoPrefix --product-version $numericVersion --file-version $numericVersion
+    } else {
+        go run github.com/tc-hib/go-winres@v0.3.3 make --in $winresInputJson --arch amd64 --out $sysoPrefix --product-version $numericVersion --file-version $numericVersion
+    }
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $hostsSysoPath -PathType Leaf)) {
+        throw "Gagal menghasilkan resource Windows $hostsSysoPath dengan go-winres."
+    }
+
+    $hostsExe = Join-Path $outputDir "havenamp-hosts.exe"
+    go build -trimpath -ldflags "-s -w -H=windowsgui" -o $hostsExe ./cmd/havenamp-hosts
+    if ($LASTEXITCODE -ne 0) {
+        throw "Kompilasi cmd/havenamp-hosts gagal."
+    }
+
+    $mainExe = Join-Path $outputDir "HavenAMP.exe"
+    if (-not (Test-Path $mainExe)) {
+        throw "Output utama build\bin\HavenAMP.exe tidak ditemukan setelah wails build."
+    }
+} finally {
+    if (Test-Path -LiteralPath $hostsSysoPath) {
+        Remove-Item -LiteralPath $hostsSysoPath -Force -ErrorAction SilentlyContinue
+    }
+    if ($winresTempDir -and (Test-Path -LiteralPath $winresTempDir)) {
+        Remove-Item -LiteralPath $winresTempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($wailsJsonModified -and $null -ne $wailsJsonBackup) {
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($wailsJsonPath, $wailsJsonBackup, $utf8NoBom)
+    }
 }
 
 $portableSubDirs = @(
@@ -155,6 +277,7 @@ if ($PackageRelease) {
             if ($LASTEXITCODE -ge 8) {
                 throw "robocopy gagal menyalin runtime\bin untuk paket rilis (kode $LASTEXITCODE)."
             }
+            $global:LASTEXITCODE = 0
         }
 
         $adminerCandidates = @(

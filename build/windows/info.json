@@ -1,17 +1,19 @@
 {
-	"fixed": {
-		"file_version": "{{.Info.ProductVersion}}"
-	},
-	"info": {
-		"0000": {
-			"ProductVersion": "{{.Info.ProductVersion}}",
-			"CompanyName": "{{.Info.CompanyName}}",
-			"FileDescription": "HavenAMP",
-			"InternalName": "HavenAMP",
-			"OriginalFilename": "HavenAMP.exe",
-			"LegalCopyright": "{{.Info.Copyright}}",
-			"ProductName": "HavenAMP",
-			"Comments": "{{.Info.Comments}}"
-		}
-	}
+  "fixed": {
+    "file_version": "{{.Info.ProductVersion}}.0",
+    "product_version": "{{.Info.ProductVersion}}.0"
+  },
+  "info": {
+    "0409": {
+      "CompanyName": "{{.Info.CompanyName}}",
+      "FileDescription": "{{.Info.Comments}}",
+      "FileVersion": "{{.Info.ProductVersion}}",
+      "InternalName": "HavenAMP.exe",
+      "LegalCopyright": "{{.Info.Copyright}}",
+      "OriginalFilename": "HavenAMP.exe",
+      "ProductName": "{{.Info.ProductName}}",
+      "ProductVersion": "{{.Info.ProductVersion}}",
+      "Comments": "{{.Info.Comments}}"
+    }
+  }
 }

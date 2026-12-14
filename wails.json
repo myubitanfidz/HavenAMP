@@ -13,8 +13,8 @@
   "info": {
     "companyName": "HavenAMP",
     "productName": "HavenAMP",
-    "productVersion": "1.5.0",
-    "copyright": "Copyright Â© 2026 HavenAMP",
-    "comments": "HavenAMP â€” Portable Local Web Server for Windows"
+    "productVersion": "1.6.1",
+    "copyright": "Copyright (c) 2026 HavenAMP",
+    "comments": "HavenAMP - Portable Local Web Server for Windows"
   }
 }
