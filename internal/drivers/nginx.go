@@ -399,31 +399,7 @@ func (d *NginxDriver) checkPortBeforeStart(serviceID, serviceName string, port i
     if err != nil {
         return fmt.Errorf("gagal memeriksa port %s %d: %w", serviceName, port, err)
     }
-    if !portStatus.InUse {
-        return nil
-    }
-    if reclaimed, recErr := core.ReclaimOrphanPort(portStatus, runtimeBinDirs); recErr == nil && reclaimed {
-        _ = waitForPortState(port, false, 3*time.Second, nil)
-        portStatus, err = core.InspectPort(port)
-        if err != nil {
-            return fmt.Errorf("gagal memeriksa ulang port %s %d: %w", serviceName, port, err)
-        }
-    }
-    if !portStatus.InUse {
-        return nil
-    }
-    suggested := core.SuggestSafePortForService(serviceID, portStatus.Port, nil, nil)
-    return &core.PortConflictError{
-        Info: core.PortConflictInfo{
-            ServiceID:     serviceID,
-            ServiceName:   serviceName,
-            Port:          portStatus.Port,
-            PID:           portStatus.PID,
-            ProcessName:   portStatus.ProcessName,
-            SuggestedPort: suggested,
-            Message:       core.FormatPortConflictMessage(serviceName, portStatus.Port, portStatus.PID, portStatus.ProcessName, suggested),
-        },
-    }
+    return ensurePortAvailableOrConflict(serviceID, serviceName, portStatus, nil, runtimeBinDirs)
 }
 
 func (d *NginxDriver) hasHTTPSVHost() bool {

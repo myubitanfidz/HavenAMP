@@ -177,34 +177,13 @@ func (d *PHPDriver) Start() error {
         return fmt.Errorf("gagal memeriksa port PHP pool: %w", err)
     }
     runtimeBinDirs := core.DefaultRuntimeBinDirs(d.cfg.Paths.BinDir)
+    reserved := make(map[int]bool, len(ports))
+    for _, p := range ports {
+        reserved[p] = true
+    }
     for _, st := range portStatuses {
-        if st.InUse {
-            if reclaimed, recErr := core.ReclaimOrphanPort(st, runtimeBinDirs); recErr == nil && reclaimed {
-                _ = waitForPortState(st.Port, false, 3*time.Second, nil)
-                recheck, reErr := core.InspectPort(st.Port)
-                if reErr != nil {
-                    return fmt.Errorf("gagal memeriksa ulang port PHP worker %d: %w", st.Port, reErr)
-                }
-                st = recheck
-            }
-            if st.InUse {
-                reserved := make(map[int]bool, len(ports))
-                for _, p := range ports {
-                    reserved[p] = true
-                }
-                suggested := core.SuggestSafePortForService(phpDriverID, st.Port, reserved, nil)
-                return &core.PortConflictError{
-                    Info: core.PortConflictInfo{
-                        ServiceID:     phpDriverID,
-                        ServiceName:   "PHP-CGI",
-                        Port:          st.Port,
-                        PID:           st.PID,
-                        ProcessName:   st.ProcessName,
-                        SuggestedPort: suggested,
-                        Message:       core.FormatPortConflictMessage("PHP-CGI", st.Port, st.PID, st.ProcessName, suggested),
-                    },
-                }
-            }
+        if err := ensurePortAvailableOrConflict(phpDriverID, "PHP-CGI", st, reserved, runtimeBinDirs); err != nil {
+            return err
         }
     }
 

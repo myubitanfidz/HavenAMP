@@ -169,28 +169,14 @@ func (d *MySQLDriver) Start() error {
     if err != nil {
         return fmt.Errorf("gagal memeriksa port MySQL %d: %w", d.cfg.Port, err)
     }
-    if portStatus.InUse {
-        if reclaimed, recErr := core.ReclaimOrphanPort(portStatus, core.DefaultRuntimeBinDirs(d.cfg.Paths.BinDir)); recErr == nil && reclaimed {
-            _ = waitForPortState(d.cfg.Port, false, 3*time.Second, nil)
-            portStatus, err = core.InspectPort(d.cfg.Port)
-            if err != nil {
-                return fmt.Errorf("gagal memeriksa ulang port MySQL %d: %w", d.cfg.Port, err)
-            }
-        }
-        if portStatus.InUse {
-            suggested := core.SuggestSafePortForService(mysqlProcessID, portStatus.Port, nil, nil)
-            return &core.PortConflictError{
-                Info: core.PortConflictInfo{
-                    ServiceID:     mysqlProcessID,
-                    ServiceName:   "MySQL",
-                    Port:          portStatus.Port,
-                    PID:           portStatus.PID,
-                    ProcessName:   portStatus.ProcessName,
-                    SuggestedPort: suggested,
-                    Message:       core.FormatPortConflictMessage("MySQL", portStatus.Port, portStatus.PID, portStatus.ProcessName, suggested),
-                },
-            }
-        }
+    if err := ensurePortAvailableOrConflict(
+        mysqlProcessID,
+        "MySQL",
+        portStatus,
+        nil,
+        core.DefaultRuntimeBinDirs(d.cfg.Paths.BinDir),
+    ); err != nil {
+        return err
     }
 
     _, err = d.pm.Start(core.ProcessSpec{

@@ -12,6 +12,8 @@ import (
     "strings"
     "syscall"
     "time"
+
+    "havenamp/internal/core"
 )
 
 const (
@@ -173,4 +175,39 @@ func copyFileIfMissing(srcPath, dstPath string) (bool, error) {
 
 func toForwardSlash(path string) string {
     return filepath.ToSlash(filepath.Clean(path))
+}
+
+func ensurePortAvailableOrConflict(
+    serviceID string,
+    serviceName string,
+    st core.PortStatus,
+    reserved map[int]bool,
+    runtimeBinDirs []string,
+) error {
+    if !st.InUse {
+        return nil
+    }
+    if reclaimed, recErr := core.ReclaimOrphanPort(st, runtimeBinDirs); recErr == nil && reclaimed {
+        _ = waitForPortState(st.Port, false, 3*time.Second, nil)
+        recheck, reErr := core.InspectPort(st.Port)
+        if reErr != nil {
+            return fmt.Errorf("gagal memeriksa ulang port %s %d: %w", serviceName, st.Port, reErr)
+        }
+        st = recheck
+    }
+    if !st.InUse {
+        return nil
+    }
+    suggested := core.SuggestSafePortForService(serviceID, st.Port, reserved, nil)
+    return &core.PortConflictError{
+        Info: core.PortConflictInfo{
+            ServiceID:     serviceID,
+            ServiceName:   serviceName,
+            Port:          st.Port,
+            PID:           st.PID,
+            ProcessName:   st.ProcessName,
+            SuggestedPort: suggested,
+            Message:       core.FormatPortConflictMessage(serviceName, st.Port, st.PID, st.ProcessName, suggested),
+        },
+    }
 }
