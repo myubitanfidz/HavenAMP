@@ -44,7 +44,33 @@ jobs:
           go vet ./...
           go test -count=1 ./...
 
-      - name: Build & Package Core Release
+      - name: Ensure Inno Setup 6 (ISCC.exe)
+        shell: pwsh
+        run: |
+          function Find-Iscc {
+            $cmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
+            if ($cmd) { return $cmd }
+            @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+              "${env:LOCALAPPDATA}\Programs\Inno Setup 6\ISCC.exe",
+              "${env:LOCALAPPDATA}\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { $_ -and (Test-Path $_ -PathType Leaf) } | Select-Object -First 1
+          }
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            choco install innosetup -y
+            if ($LASTEXITCODE -ne 0) {
+              throw "Gagal memasang Inno Setup 6 melalui Chocolatey (exit code $LASTEXITCODE)."
+            }
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) {
+            throw "ISCC.exe tidak ditemukan setelah pemeriksaan/instalasi Inno Setup 6."
+          }
+          Split-Path $iscc -Parent | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build, Package & Compile Installers
         shell: pwsh
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -56,7 +82,7 @@ jobs:
             throw "Tag rilis tidak valid (harus semver vX.Y.Z[-pre]): $tag"
           }
           $version = $tag.TrimStart("v")
-          .\build.ps1 -SkipTests -Version $version -PackageRelease
+          .\build.ps1 -Version "$version" -PackageRelease -BuildInstaller -SkipTests
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Publish GitHub Release
@@ -65,15 +91,25 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:RELEASE_TAG
-          $coreZip = ".\dist\HavenAMP-$tag-core-windows-amd64.zip"
-          $checksums = ".\dist\checksums.sha256"
+          $assets = @(
+            Get-ChildItem -Path ".\dist" -File |
+              Where-Object { $_.Name -like "HavenAMP-*.zip" -or $_.Name -like "HavenAMP-*.exe" -or $_.Name -eq "checksums.sha256" } |
+              Sort-Object Name |
+              ForEach-Object { $_.FullName }
+          )
+          if ($assets.Count -eq 0) {
+            throw "Tidak ada aset rilis (.zip, .exe, atau checksums.sha256) yang ditemukan di .\dist."
+          }
 
           gh release view $tag --repo ${{ github.repository }} 2>$null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $coreZip $checksums --repo ${{ github.repository }} --clobber
+            gh release upload $tag @assets --repo ${{ github.repository }} --clobber
           } else {
-            gh release create $tag $coreZip $checksums `
+            gh release create $tag @assets `
               --repo ${{ github.repository }} `
               --title "HavenAMP $tag" `
               --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "Publikasi GitHub Release gagal (exit code $LASTEXITCODE)."
           }
