@@ -178,14 +178,16 @@ func (d *MySQLDriver) Start() error {
             }
         }
         if portStatus.InUse {
+            suggested := core.SuggestSafePortForService(mysqlProcessID, portStatus.Port, nil, nil)
             return &core.PortConflictError{
                 Info: core.PortConflictInfo{
-                    ServiceID:   mysqlProcessID,
-                    ServiceName: "MySQL",
-                    Port:        portStatus.Port,
-                    PID:         portStatus.PID,
-                    ProcessName: portStatus.ProcessName,
-                    Message:     fmt.Sprintf("port MySQL %d sedang dipakai oleh %s (PID %d)", portStatus.Port, portStatus.ProcessName, portStatus.PID),
+                    ServiceID:     mysqlProcessID,
+                    ServiceName:   "MySQL",
+                    Port:          portStatus.Port,
+                    PID:           portStatus.PID,
+                    ProcessName:   portStatus.ProcessName,
+                    SuggestedPort: suggested,
+                    Message:       core.FormatPortConflictMessage("MySQL", portStatus.Port, portStatus.PID, portStatus.ProcessName, suggested),
                 },
             }
         }

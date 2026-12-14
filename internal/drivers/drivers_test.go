@@ -4,6 +4,9 @@ package drivers
 
 import (
     "context"
+    "errors"
+    "fmt"
+    "net"
     "os"
     "path/filepath"
     "strings"
@@ -579,5 +582,51 @@ func TestBinaryVersionCacheResolvesOncePerPathAndInvalidates(t *testing.T) {
     cache.Reset()
     if _, ok := cache.Lookup(mysqlBin); ok {
         t.Fatalf("Lookup seharusnya kosong sesudah Reset()")
+    }
+}
+
+func TestNginxCheckPortBeforeStartAndHTTPSVHostDetection(t *testing.T) {
+    paths := NewRuntimePaths(filepath.Join(t.TempDir(), "runtime"))
+    pm, err := core.NewProcessManager(filepath.Join(paths.TmpDir, "pids.json"))
+    if err != nil {
+        t.Fatalf("NewProcessManager: %v", err)
+    }
+
+    // Buka listener lokal untuk menyimulasikan konflik port HTTPS.
+    ln, err := net.Listen("tcp4", "127.0.0.1:0")
+    if err != nil {
+        t.Fatalf("net.Listen: %v", err)
+    }
+    defer func() { _ = ln.Close() }()
+    busyPort := ln.Addr().(*net.TCPAddr).Port
+
+    drv := NewNginxDriver(pm, NginxConfig{
+        Paths:     paths,
+        HTTPPort:  18080,
+        HTTPSPort: busyPort,
+    })
+
+    if drv.hasHTTPSVHost() {
+        t.Fatal("hasHTTPSVHost seharusnya false saat sites-enabled belum ada")
+    }
+
+    if err := os.MkdirAll(paths.NginxSitesEnabledDir(), 0o755); err != nil {
+        t.Fatalf("MkdirAll sites-enabled: %v", err)
+    }
+    vhostConf := fmt.Sprintf("server {\n    listen 127.0.0.1:%d ssl;\n    ssl_certificate \"cert.crt\";\n}\n", busyPort)
+    if err := os.WriteFile(filepath.Join(paths.NginxSitesEnabledDir(), "auto.demo.test.conf"), []byte(vhostConf), 0o644); err != nil {
+        t.Fatalf("WriteFile vhostConf: %v", err)
+    }
+    if !drv.hasHTTPSVHost() {
+        t.Fatal("hasHTTPSVHost seharusnya true saat vhost SSL aktif")
+    }
+
+    err = drv.checkPortBeforeStart("nginx-https", "Nginx HTTPS", busyPort, core.DefaultRuntimeBinDirs(paths.BinDir))
+    var pce *core.PortConflictError
+    if !errors.As(err, &pce) {
+        t.Fatalf("seharusnya mengembalikan *core.PortConflictError, dapat: %v", err)
+    }
+    if pce.Info.Port != busyPort || pce.Info.PID != os.Getpid() || pce.Info.SuggestedPort <= 0 {
+        t.Fatalf("detail PortConflictError tidak lengkap: %+v", pce.Info)
     }
 }

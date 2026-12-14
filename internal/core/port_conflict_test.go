@@ -348,3 +348,59 @@ func TestResolveSafePortsReclaimsOrphans(t *testing.T) {
         t.Fatalf("orphan PID seharusnya telah direclaim: %v", killed)
     }
 }
+
+func TestReclaimOrphanPortNeverKillsSystemOrExternalAndSuggestsAlternative(t *testing.T) {
+    binDirs := DefaultRuntimeBinDirs(`C:\HavenAMP\runtime\bin`)
+    killed := 0
+    mockKill := func(int) error {
+        killed++
+        return nil
+    }
+
+    // 1. Proses sistem kritis (PID 0/4/svchost/System32) dan proses eksternal dilarang auto-kill.
+    blocked := []struct {
+        st  PortStatus
+        exe string
+    }{
+        {PortStatus{Port: 80, InUse: true, PID: 0, ProcessName: "Reservasi sistem atau Hyper-V/WSL"}, ""},
+        {PortStatus{Port: 80, InUse: true, PID: 4, ProcessName: "System"}, ""},
+        {PortStatus{Port: 443, InUse: true, PID: 1200, ProcessName: "svchost.exe"}, `C:\Windows\System32\svchost.exe`},
+        {PortStatus{Port: 3306, InUse: true, PID: 8888, ProcessName: "mysqld.exe"}, `C:\xampp\mysql\bin\mysqld.exe`},
+        {PortStatus{Port: 8080, InUse: true, PID: os.Getpid(), ProcessName: "HavenAMP.exe"}, `C:\HavenAMP\runtime\bin\nginx\nginx.exe`},
+    }
+    for _, tc := range blocked {
+        reclaimed, err := reclaimOrphanPortWithHooks(
+            tc.st,
+            binDirs,
+            func(int) (string, error) { return tc.exe, nil },
+            mockKill,
+        )
+        if err != nil || reclaimed {
+            t.Fatalf("tidak boleh mereclaim %+v (exe=%q): reclaimed=%v err=%v", tc.st, tc.exe, reclaimed, err)
+        }
+    }
+    if killed != 0 {
+        t.Fatalf("mockKill tidak boleh dipanggil untuk proses sistem/eksternal, terhitung %d", killed)
+    }
+
+    // 2. Pesan konflik terstruktur harus memuat port, PID, proses, dan saran port alternatif.
+    msg := FormatPortConflictMessage("Nginx", 80, 4, "System", 8080)
+    for _, want := range []string{"80", "System", "PID 4", "8080", "sistem terlindungi"} {
+        if !strings.Contains(msg, want) {
+            t.Fatalf("FormatPortConflictMessage kurang %q: %s", want, msg)
+        }
+    }
+
+    // 3. SuggestSafePortForService menemukan port alternatif bebas melewati port sibuk & reserved.
+    busy := map[int]bool{8080: true, 8081: true}
+    suggested := SuggestSafePortForService("nginx", 80, map[int]bool{8000: true}, func(ports []int) ([]PortStatus, error) {
+        out := make([]PortStatus, 0, len(ports))
+        for _, p := range ports {
+            out = append(out, PortStatus{Port: p, InUse: busy[p]})
+        }
+        return out, nil
+    })
+    if suggested != 8888 {
+        t.Fatalf("SuggestSafePortForService = %d, ingin 8888", suggested)
+    }
+}

@@ -188,14 +188,20 @@ func (d *PHPDriver) Start() error {
                 st = recheck
             }
             if st.InUse {
+                reserved := make(map[int]bool, len(ports))
+                for _, p := range ports {
+                    reserved[p] = true
+                }
+                suggested := core.SuggestSafePortForService(phpDriverID, st.Port, reserved, nil)
                 return &core.PortConflictError{
                     Info: core.PortConflictInfo{
-                        ServiceID:   phpDriverID,
-                        ServiceName: "PHP-CGI",
-                        Port:        st.Port,
-                        PID:         st.PID,
-                        ProcessName: st.ProcessName,
-                        Message:     fmt.Sprintf("port PHP worker %d sedang dipakai oleh %s (PID %d)", st.Port, st.ProcessName, st.PID),
+                        ServiceID:     phpDriverID,
+                        ServiceName:   "PHP-CGI",
+                        Port:          st.Port,
+                        PID:           st.PID,
+                        ProcessName:   st.ProcessName,
+                        SuggestedPort: suggested,
+                        Message:       core.FormatPortConflictMessage("PHP-CGI", st.Port, st.PID, st.ProcessName, suggested),
                     },
                 }
             }

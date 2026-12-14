@@ -5,6 +5,7 @@ package core
 import (
     "errors"
     "fmt"
+    "os"
     "path/filepath"
     "strings"
     "time"
@@ -46,6 +47,74 @@ type PortConflictError struct {
 
 func (e *PortConflictError) Error() string {
     return e.Info.Message
+}
+
+// FormatPortConflictMessage menyusun pesan bentrok port yang konsisten dan memuat
+// identitas pemilik port serta saran resolusi aman.
+func FormatPortConflictMessage(serviceName string, port, pid int, processName string, suggestedPort int) string {
+    proc := strings.TrimSpace(processName)
+    if proc == "" {
+        proc = "proses lain"
+    }
+    base := fmt.Sprintf("Port %s %d sedang dipakai oleh %s (PID %d)", serviceName, port, proc, pid)
+    if IsProtectedSystemProcess(pid, proc, "") {
+        if suggestedPort > 0 {
+            return fmt.Sprintf("%s (proses sistem terlindungi; ubah ke port alternatif %d)", base, suggestedPort)
+        }
+        return fmt.Sprintf("%s (proses sistem terlindungi; ubah port layanan di Pengaturan)", base)
+    }
+    if suggestedPort > 0 {
+        return fmt.Sprintf("%s; hentikan aplikasi tersebut atau pindah ke port %d", base, suggestedPort)
+    }
+    return base
+}
+
+// SuggestSafePortForService memilih port alternatif bebas untuk layanan tertentu
+// (nginx, nginx-https, mysql, php) dengan menghindari port pada reserved.
+func SuggestSafePortForService(serviceID string, currentPort int, reserved map[int]bool, inspect func([]int) ([]PortStatus, error)) int {
+    var candidates []int
+    fallbackStart := 8090
+    switch serviceID {
+    case "nginx":
+        candidates = defaultHTTPCandidates
+        fallbackStart = 8090
+    case "nginx-https":
+        candidates = defaultHTTPSCandidates
+        fallbackStart = 8450
+    case "mysql":
+        candidates = defaultMySQLCandidates
+        fallbackStart = 3311
+    case "php":
+        candidates = defaultPHPCandidates
+        fallbackStart = 9010
+    default:
+        candidates = defaultHTTPCandidates
+    }
+
+    if inspect == nil {
+        inspect = InspectPorts
+    }
+    res := make(map[int]bool, len(reserved)+1)
+    for p, v := range reserved {
+        if v {
+            res[p] = true
+        }
+    }
+    if currentPort >= minValidPort && currentPort <= maxValidPort {
+        res[currentPort] = true
+    }
+
+    statusByPort := make(map[int]PortStatus, len(candidates))
+    if statuses, err := inspect(candidates); err == nil {
+        for _, st := range statuses {
+            statusByPort[st.Port] = st
+        }
+    }
+    suggested, err := FindNextAvailablePort(candidates, fallbackStart, res, makePortInUseChecker(statusByPort, nil, inspect))
+    if err != nil {
+        return 0
+    }
+    return suggested
 }
 
 // SafePortPlan berisi hasil resolusi port non-bentrok untuk HTTP, HTTPS, dan MySQL.
@@ -307,7 +376,7 @@ func reclaimOrphanPortWithHooks(
     lookupExe func(int) (string, error),
     killPID func(int) error,
 ) (bool, error) {
-    if !st.InUse || st.PID < minKillablePID {
+    if !st.InUse || st.PID == os.Getpid() || IsProtectedSystemProcess(st.PID, st.ProcessName, "") {
         return false, nil
     }
     if lookupExe == nil {
@@ -318,7 +387,7 @@ func reclaimOrphanPortWithHooks(
     }
 
     exePath, err := lookupExe(st.PID)
-    if err != nil || !IsOwnRuntimeBinaryPath(exePath, runtimeBinDirs) {
+    if err != nil || IsProtectedSystemProcess(st.PID, st.ProcessName, exePath) || !IsOwnRuntimeBinaryPath(exePath, runtimeBinDirs) {
         return false, nil
     }
 
@@ -490,7 +559,7 @@ func detectPortConflictsWithHooks(
             PID:           st.PID,
             ProcessName:   procName,
             SuggestedPort: suggested,
-            Message:       fmt.Sprintf("Port %s %d sedang dipakai oleh %s (PID %d)", item.serviceName, item.port, procName, st.PID),
+            Message:       FormatPortConflictMessage(item.serviceName, item.port, st.PID, procName, suggested),
         })
     }
 
@@ -605,7 +674,7 @@ func resolveSafePortsWithHooks(
             if procName == "" {
                 procName = "proses lain"
             }
-            msg = fmt.Sprintf("Port %s %d sedang dipakai oleh %s (PID %d)", serviceName, current, procName, st.PID)
+            msg = FormatPortConflictMessage(serviceName, current, st.PID, procName, nextPort)
         }
 
         plan.Conflicts = append(plan.Conflicts, PortConflictInfo{

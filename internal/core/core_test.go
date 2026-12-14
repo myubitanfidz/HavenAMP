@@ -388,3 +388,42 @@ func TestFreePortBlocksSelfAndProtectedPIDs(t *testing.T) {
         t.Fatalf("FreePort seharusnya menolak menghentikan proses pemilik port milik os.Getpid()")
     }
 }
+
+func TestProtectedSystemProcessGuardBlocksCriticalProcesses(t *testing.T) {
+    killed := 0
+    killFn := func(pid int) error {
+        killed++
+        return nil
+    }
+
+    cases := []struct {
+        name    string
+        status  PortStatus
+        exePath string
+    }{
+        {"PID 0 reservation", PortStatus{Port: 80, InUse: true, PID: 0, ProcessName: "Reservasi sistem atau Hyper-V/WSL"}, ""},
+        {"PID 4 System", PortStatus{Port: 80, InUse: true, PID: 4, ProcessName: "System"}, ""},
+        {"svchost by name", PortStatus{Port: 443, InUse: true, PID: 1480, ProcessName: "svchost.exe"}, ""},
+        {"lsass by name", PortStatus{Port: 445, InUse: true, PID: 720, ProcessName: "LSASS.EXE"}, ""},
+        {"System32 executable path", PortStatus{Port: 5000, InUse: true, PID: 3333, ProcessName: "customsvc.exe"}, `C:\Windows\System32\customsvc.exe`},
+    }
+
+    for _, tc := range cases {
+        t.Run(tc.name, func(t *testing.T) {
+            err := validateAndFreePortStatusWithLookup(
+                tc.status,
+                9999,
+                nil,
+                func(int) (string, error) { return tc.exePath, nil },
+                killFn,
+            )
+            if err == nil {
+                t.Fatalf("seharusnya memblokir terminasi proses sistem %s", tc.name)
+            }
+        })
+    }
+
+    if killed != 0 {
+        t.Fatalf("killFn tidak boleh pernah dipanggil untuk proses sistem kritis, terhitung %d", killed)
+    }
+}

@@ -210,33 +210,17 @@ func (d *NginxDriver) Start() error {
         return err
     }
 
-    portStatus, err := core.InspectPort(d.cfg.HTTPPort)
-    if err != nil {
-        return fmt.Errorf("gagal memeriksa port HTTP %d: %w", d.cfg.HTTPPort, err)
+    runtimeBinDirs := core.DefaultRuntimeBinDirs(d.cfg.Paths.BinDir)
+    if err := d.checkPortBeforeStart(nginxProcessID, "Nginx", d.cfg.HTTPPort, runtimeBinDirs); err != nil {
+        return err
     }
-    if portStatus.InUse {
-        if reclaimed, recErr := core.ReclaimOrphanPort(portStatus, core.DefaultRuntimeBinDirs(d.cfg.Paths.BinDir)); recErr == nil && reclaimed {
-            _ = waitForPortState(d.cfg.HTTPPort, false, 3*time.Second, nil)
-            portStatus, err = core.InspectPort(d.cfg.HTTPPort)
-            if err != nil {
-                return fmt.Errorf("gagal memeriksa ulang port HTTP %d: %w", d.cfg.HTTPPort, err)
-            }
-        }
-        if portStatus.InUse {
-            return &core.PortConflictError{
-                Info: core.PortConflictInfo{
-                    ServiceID:   nginxProcessID,
-                    ServiceName: "Nginx",
-                    Port:        portStatus.Port,
-                    PID:         portStatus.PID,
-                    ProcessName: portStatus.ProcessName,
-                    Message:     fmt.Sprintf("port %d sedang dipakai oleh %s (PID %d)", portStatus.Port, portStatus.ProcessName, portStatus.PID),
-                },
-            }
+    if d.hasHTTPSVHost() {
+        if err := d.checkPortBeforeStart("nginx-https", "Nginx HTTPS", d.cfg.HTTPSPort, runtimeBinDirs); err != nil {
+            return err
         }
     }
 
-    _, err = d.pm.Start(core.ProcessSpec{
+    _, err := d.pm.Start(core.ProcessSpec{
         ID:         nginxProcessID,
         BinaryPath: d.cfg.Paths.NginxBinary(),
         Args: []string{
@@ -408,4 +392,58 @@ http {
         d.cfg.HTTPPort,
         sitesGlob,
     )
+}
+
+func (d *NginxDriver) checkPortBeforeStart(serviceID, serviceName string, port int, runtimeBinDirs []string) error {
+    portStatus, err := core.InspectPort(port)
+    if err != nil {
+        return fmt.Errorf("gagal memeriksa port %s %d: %w", serviceName, port, err)
+    }
+    if !portStatus.InUse {
+        return nil
+    }
+    if reclaimed, recErr := core.ReclaimOrphanPort(portStatus, runtimeBinDirs); recErr == nil && reclaimed {
+        _ = waitForPortState(port, false, 3*time.Second, nil)
+        portStatus, err = core.InspectPort(port)
+        if err != nil {
+            return fmt.Errorf("gagal memeriksa ulang port %s %d: %w", serviceName, port, err)
+        }
+    }
+    if !portStatus.InUse {
+        return nil
+    }
+    suggested := core.SuggestSafePortForService(serviceID, portStatus.Port, nil, nil)
+    return &core.PortConflictError{
+        Info: core.PortConflictInfo{
+            ServiceID:     serviceID,
+            ServiceName:   serviceName,
+            Port:          portStatus.Port,
+            PID:           portStatus.PID,
+            ProcessName:   portStatus.ProcessName,
+            SuggestedPort: suggested,
+            Message:       core.FormatPortConflictMessage(serviceName, portStatus.Port, portStatus.PID, portStatus.ProcessName, suggested),
+        },
+    }
+}
+
+func (d *NginxDriver) hasHTTPSVHost() bool {
+    entries, err := os.ReadDir(d.cfg.Paths.NginxSitesEnabledDir())
+    if err != nil {
+        return false
+    }
+    httpsListen := fmt.Sprintf(":%d ssl", d.cfg.HTTPSPort)
+    for _, entry := range entries {
+        if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".conf") {
+            continue
+        }
+        raw, err := os.ReadFile(filepath.Join(d.cfg.Paths.NginxSitesEnabledDir(), entry.Name()))
+        if err != nil {
+            continue
+        }
+        lower := strings.ToLower(string(raw))
+        if strings.Contains(lower, httpsListen) || strings.Contains(lower, "ssl_certificate") {
+            return true
+        }
+    }
+    return false
 }

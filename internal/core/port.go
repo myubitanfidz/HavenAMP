@@ -3,9 +3,11 @@
 package core
 
 import (
+    "errors"
     "fmt"
     "net"
     "os"
+    "path/filepath"
     "strconv"
     "strings"
     "unsafe"
@@ -24,6 +26,29 @@ const (
 var (
     iphlpapiDLL           = windows.NewLazySystemDLL("iphlpapi.dll")
     procGetExtendedTcpTbl = iphlpapiDLL.NewProc("GetExtendedTcpTable")
+
+    protectedSystemProcessNames = map[string]bool{
+        "system":                            true,
+        "system idle process":               true,
+        "idle":                              true,
+        "registry":                          true,
+        "memory compression":                true,
+        "secure system":                     true,
+        "ntoskrnl.exe":                      true,
+        "smss.exe":                          true,
+        "csrss.exe":                         true,
+        "wininit.exe":                       true,
+        "winlogon.exe":                      true,
+        "services.exe":                      true,
+        "lsass.exe":                         true,
+        "lsaiso.exe":                        true,
+        "svchost.exe":                       true,
+        "dwm.exe":                           true,
+        "explorer.exe":                      true,
+        "fontdrvhost.exe":                   true,
+        "spoolsv.exe":                       true,
+        "reservasi sistem atau hyper-v/wsl": true,
+    }
 )
 
 type mibTCPRowOwnerPID struct {
@@ -97,6 +122,16 @@ func InspectPorts(ports []int) ([]PortStatus, error) {
     for i, port := range ports {
         listener, ok := listeners[port]
         if !ok {
+            if isLoopbackPortExcluded(port) {
+                results[i] = PortStatus{
+                    Port:        port,
+                    InUse:       true,
+                    PID:         0,
+                    ProcessName: "Reservasi sistem atau Hyper-V/WSL",
+                    LocalAddr:   "127.0.0.1:" + strconv.Itoa(port),
+                }
+                continue
+            }
             results[i] = PortStatus{
                 Port:  port,
                 InUse: false,
@@ -143,6 +178,45 @@ func InspectPorts(ports []int) ([]PortStatus, error) {
     return results, nil
 }
 
+// IsProtectedSystemProcess mengembalikan true jika PID, nama proses, atau lokasi executable
+// merupakan proses sistem kritis Windows (PID 0/4, System, svchost, lsass, biner di %SystemRoot%)
+// yang tidak pernah boleh dihentikan secara otomatis maupun paksa.
+func IsProtectedSystemProcess(pid int, processName string, exePath string) bool {
+    if pid < minKillablePID {
+        return true
+    }
+    lowerName := strings.ToLower(strings.TrimSpace(processName))
+    if lowerName != "" && protectedSystemProcessNames[lowerName] {
+        return true
+    }
+    cleanExe := normalizeWindowsPath(exePath)
+    if cleanExe != "" {
+        if protectedSystemProcessNames[strings.ToLower(filepath.Base(cleanExe))] {
+            return true
+        }
+        sysRoot := strings.TrimSpace(os.Getenv("SystemRoot"))
+        if sysRoot == "" {
+            sysRoot = `C:\Windows`
+        }
+        cleanSysRoot := strings.ToLower(strings.TrimRight(filepath.Clean(sysRoot), `\/`)) + `\`
+        if strings.HasPrefix(strings.ToLower(cleanExe), cleanSysRoot) {
+            return true
+        }
+    }
+    return false
+}
+
+// isLoopbackPortExcluded menguji bind loopback singkat hanya untuk mendeteksi reservasi port
+// Hyper-V/WSL/WinNAT (WSAEACCES) tanpa memicu false-positive pada soket TIME_WAIT (WSAEADDRINUSE).
+func isLoopbackPortExcluded(port int) bool {
+    ln, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(port))
+    if err == nil {
+        _ = ln.Close()
+        return false
+    }
+    return errors.Is(err, windows.WSAEACCES)
+}
+
 // FreePort menghentikan proses yang sedang menduduki port tujuan, kecuali PID sistem kritis Windows
 // atau proses HavenAMP sendiri.
 func FreePort(port int) error {
@@ -163,15 +237,29 @@ func FreePortExcluding(port int, protectedPIDs map[int]bool) error {
     if len(protectedPIDs) > 0 {
         expanded = ExpandOwnPIDsWithChildren(protectedPIDs)
     }
-    return validateAndFreePortStatus(status, os.Getpid(), expanded, KillProcessTree)
+    return validateAndFreePortStatusWithLookup(status, os.Getpid(), expanded, LookupProcessExecutablePath, KillProcessTree)
 }
 
 func validateAndFreePortStatus(status PortStatus, selfPID int, protectedPIDs map[int]bool, killFn func(int) error) error {
+    return validateAndFreePortStatusWithLookup(status, selfPID, protectedPIDs, nil, killFn)
+}
+
+func validateAndFreePortStatusWithLookup(
+    status PortStatus,
+    selfPID int,
+    protectedPIDs map[int]bool,
+    lookupExe func(int) (string, error),
+    killFn func(int) error,
+) error {
     if !status.InUse {
         return nil
     }
-    if status.PID < minKillablePID {
-        return fmt.Errorf("port %d dipakai oleh proses sistem (%s, PID %d) dan tidak boleh dihentikan paksa", status.Port, status.ProcessName, status.PID)
+    var exePath string
+    if lookupExe != nil && status.PID >= minKillablePID {
+        exePath, _ = lookupExe(status.PID)
+    }
+    if IsProtectedSystemProcess(status.PID, status.ProcessName, exePath) {
+        return fmt.Errorf("port %d dipakai oleh proses sistem kritis Windows (%s, PID %d) dan tidak boleh dihentikan paksa; gunakan port alternatif", status.Port, status.ProcessName, status.PID)
     }
     if (selfPID > 0 && status.PID == selfPID) || protectedPIDs[status.PID] {
         return fmt.Errorf("port %d sedang digunakan oleh proses HavenAMP sendiri (%s, PID %d); hentikan layanan lewat tombol Stop", status.Port, status.ProcessName, status.PID)
