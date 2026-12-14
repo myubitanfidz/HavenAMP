@@ -35,6 +35,7 @@ jobs:
         working-directory: frontend
         run: |
           npm ci
+          npx tsc --noEmit
           npm run build
 
       - name: Run Go vet & tests
@@ -42,3 +43,8 @@ jobs:
         run: |
           go vet ./...
           go test -count=1 ./cmd/... ./internal/...
+
+      - name: Run Go vulnerability check
+        shell: pwsh
+        run: |
+          go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
