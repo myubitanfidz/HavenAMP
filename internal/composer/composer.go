@@ -3,6 +3,9 @@ package composer
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -17,11 +20,14 @@ import (
 const (
 	// DefaultDownloadURL is the official Composer stable PHAR download endpoint.
 	DefaultDownloadURL = "https://getcomposer.org/download/latest-stable/composer.phar"
+	// DefaultChecksumURL is the official Composer SHA-256 checksum endpoint for latest-stable.
+	DefaultChecksumURL = "https://getcomposer.org/download/latest-stable/composer.phar.sha256sum"
 	// MaxDownloadBytes caps the maximum accepted composer.phar download size (15 MB).
 	MaxDownloadBytes int64 = 15 * 1024 * 1024
 
 	downloadTimeout      = 5 * time.Minute
 	maxRedirects         = 5
+	maxChecksumBytes     = int64(4096)
 	progressEmitInterval = 120 * time.Millisecond
 	pharHeaderReadLimit  = 512 * 1024
 )
@@ -46,6 +52,7 @@ type Manager struct {
 	composerDir string
 	phpExePath  string
 	downloadURL string
+	checksumURL string
 	maxBytes    int64
 	httpClient  *http.Client
 }
@@ -56,6 +63,7 @@ func NewManager(composerDir, phpExePath string) *Manager {
 		composerDir: filepath.Clean(strings.TrimSpace(composerDir)),
 		phpExePath:  filepath.Clean(strings.TrimSpace(phpExePath)),
 		downloadURL: DefaultDownloadURL,
+		checksumURL: DefaultChecksumURL,
 		maxBytes:    MaxDownloadBytes,
 		httpClient:  &http.Client{Timeout: downloadTimeout},
 	}
@@ -128,6 +136,12 @@ func (m *Manager) Ensure(ctx context.Context, onProgress func(Progress)) (string
 	}
 
 	client := m.buildHTTPClient()
+	checksumURL := m.resolveChecksumURL(downloadURL)
+	expectedDigest, err := fetchExpectedSHA256(ctx, client, checksumURL)
+	if err != nil {
+		return "", fmt.Errorf("verify composer.phar checksum manifest: %w", err)
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {
 		return "", fmt.Errorf("create composer download request: %w", err)
@@ -171,6 +185,8 @@ func (m *Manager) Ensure(ctx context.Context, onProgress func(Progress)) (string
 	})
 
 	limited := io.LimitReader(resp.Body, maxBytes+1)
+	hasher := sha256.New()
+	writer := io.MultiWriter(out, hasher)
 	buf := make([]byte, 32*1024)
 	var downloaded int64
 	lastEmit := time.Now()
@@ -182,7 +198,7 @@ func (m *Manager) Ensure(ctx context.Context, onProgress func(Progress)) (string
 			if downloaded > maxBytes {
 				return "", fmt.Errorf("composer.phar download exceeded %d bytes", maxBytes)
 			}
-			if _, writeErr := out.Write(buf[:n]); writeErr != nil {
+			if _, writeErr := writer.Write(buf[:n]); writeErr != nil {
 				return "", fmt.Errorf("write temporary composer.phar: %w", writeErr)
 			}
 			if onProgress != nil && time.Since(lastEmit) >= progressEmitInterval {
@@ -207,6 +223,15 @@ func (m *Manager) Ensure(ctx context.Context, onProgress func(Progress)) (string
 		return "", fmt.Errorf("flush temporary composer.phar: %w", err)
 	}
 
+	actualDigest := hasher.Sum(nil)
+	if subtle.ConstantTimeCompare(actualDigest, expectedDigest) != 1 {
+		return "", fmt.Errorf(
+			"composer.phar sha256 checksum mismatch: expected %s, got %s",
+			hex.EncodeToString(expectedDigest),
+			hex.EncodeToString(actualDigest),
+		)
+	}
+
 	if err := validatePharFile(tmpPath); err != nil {
 		return "", fmt.Errorf("invalid composer.phar download: %w", err)
 	}
@@ -224,6 +249,80 @@ func (m *Manager) Ensure(ctx context.Context, onProgress func(Progress)) (string
 	})
 
 	return pharPath, nil
+}
+
+func (m *Manager) resolveChecksumURL(downloadURL string) string {
+	trimmed := strings.TrimSpace(m.checksumURL)
+	if trimmed != "" && (downloadURL == DefaultDownloadURL || trimmed != DefaultChecksumURL) {
+		return trimmed
+	}
+	if downloadURL == DefaultDownloadURL {
+		return DefaultChecksumURL
+	}
+	return downloadURL + ".sha256sum"
+}
+
+func fetchExpectedSHA256(ctx context.Context, client *http.Client, checksumURL string) ([]byte, error) {
+	if err := validateDownloadURL(checksumURL); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, checksumURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("create checksum request: %w", err)
+	}
+	req.Header.Set("User-Agent", "HavenAMP-composer-manager")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("download checksum: %w", err)
+	}
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("checksum endpoint returned status %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read checksum response: %w", err)
+	}
+	if int64(len(body)) > maxChecksumBytes {
+		return nil, fmt.Errorf("checksum response exceeds %d bytes", maxChecksumBytes)
+	}
+	return parseSHA256Checksum(body)
+}
+
+func parseSHA256Checksum(raw []byte) ([]byte, error) {
+	text := strings.TrimSpace(string(raw))
+	if text == "" {
+		return nil, errors.New("composer checksum response is empty")
+	}
+	// Accept either raw 64-hex digest or sha256sum format ("<hash>  composer.phar" / "<hash> *composer.phar").
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	if len(lines) != 1 {
+		return nil, errors.New("malformed composer checksum response: expected single line")
+	}
+	fields := strings.Fields(lines[0])
+	if len(fields) == 0 || len(fields) > 2 {
+		return nil, errors.New("malformed composer checksum format")
+	}
+	if len(fields) == 2 {
+		name := strings.TrimPrefix(fields[1], "*")
+		if !strings.EqualFold(filepath.Base(name), "composer.phar") {
+			return nil, fmt.Errorf("unexpected filename %q in composer checksum", name)
+		}
+	}
+	hashHex := strings.TrimSpace(fields[0])
+	if len(hashHex) != sha256.Size*2 {
+		return nil, fmt.Errorf("invalid sha256 length %d (want %d)", len(hashHex), sha256.Size*2)
+	}
+	digest, err := hex.DecodeString(hashHex)
+	if err != nil || len(digest) != sha256.Size {
+		return nil, errors.New("invalid sha256 hex encoding")
+	}
+	return digest, nil
 }
 
 func (m *Manager) buildHTTPClient() *http.Client {

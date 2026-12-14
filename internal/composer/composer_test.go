@@ -2,6 +2,8 @@ package composer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,16 +15,30 @@ import (
 
 const validFakePhar = "#!/usr/bin/env php\n<?php\nPhar::mapPhar('composer.phar');\n__HALT_COMPILER(); ?>\n"
 
+func sha256Hex(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
 func TestEnsureDownloadsValidatesAndCreatesWrapper(t *testing.T) {
+	pharHash := sha256Hex([]byte(validFakePhar))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(validFakePhar)))
-		_, _ = w.Write([]byte(validFakePhar))
+		switch r.URL.Path {
+		case "/composer.phar.sha256sum":
+			_, _ = w.Write([]byte(pharHash + "  composer.phar\n"))
+		case "/composer.phar":
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(validFakePhar)))
+			_, _ = w.Write([]byte(validFakePhar))
+		default:
+			http.NotFound(w, r)
+		}
 	}))
 	defer srv.Close()
 
 	dir := filepath.Join(t.TempDir(), "composer")
 	mgr := NewManager(dir, filepath.Join(t.TempDir(), "php", "php.exe"))
 	mgr.downloadURL = srv.URL + "/composer.phar"
+	mgr.checksumURL = srv.URL + "/composer.phar.sha256sum"
 
 	var events []Progress
 	pharPath, err := mgr.Ensure(context.Background(), func(p Progress) {
@@ -85,13 +101,20 @@ func TestEnsureSkipsDownloadWhenValidPharExists(t *testing.T) {
 
 func TestEnsureRejectsInvalidPharAndOversizedDownload(t *testing.T) {
 	t.Run("invalid phar payload", func(t *testing.T) {
+		badPayload := []byte("not a valid phar archive")
+		badHash := sha256Hex(badPayload)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = w.Write([]byte("not a valid phar archive"))
+			if strings.HasSuffix(r.URL.Path, ".sha256sum") {
+				_, _ = w.Write([]byte(badHash + "  composer.phar\n"))
+				return
+			}
+			_, _ = w.Write(badPayload)
 		}))
 		defer srv.Close()
 
 		mgr := NewManager(t.TempDir(), "")
-		mgr.downloadURL = srv.URL
+		mgr.downloadURL = srv.URL + "/composer.phar"
+		mgr.checksumURL = srv.URL + "/composer.phar.sha256sum"
 
 		if _, err := mgr.Ensure(context.Background(), nil); err == nil {
 			t.Fatalf("Ensure should reject non-phar payload")
@@ -105,14 +128,20 @@ func TestEnsureRejectsInvalidPharAndOversizedDownload(t *testing.T) {
 	})
 
 	t.Run("exceeds maxBytes", func(t *testing.T) {
-		payload := validFakePhar + strings.Repeat("A", 512)
+		payload := []byte(validFakePhar + strings.Repeat("A", 512))
+		payloadHash := sha256Hex(payload)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = w.Write([]byte(payload))
+			if strings.HasSuffix(r.URL.Path, ".sha256sum") {
+				_, _ = w.Write([]byte(payloadHash + "  composer.phar\n"))
+				return
+			}
+			_, _ = w.Write(payload)
 		}))
 		defer srv.Close()
 
 		mgr := NewManager(t.TempDir(), "")
-		mgr.downloadURL = srv.URL
+		mgr.downloadURL = srv.URL + "/composer.phar"
+		mgr.checksumURL = srv.URL + "/composer.phar.sha256sum"
 		mgr.maxBytes = 100
 
 		if _, err := mgr.Ensure(context.Background(), nil); err == nil {
@@ -120,6 +149,95 @@ func TestEnsureRejectsInvalidPharAndOversizedDownload(t *testing.T) {
 		}
 		if mgr.IsInstalled() {
 			t.Fatalf("composer.phar must not be saved when size limit exceeded")
+		}
+	})
+}
+
+func TestEnsureSHA256IntegrityFailClosed(t *testing.T) {
+	t.Run("hash mismatch deletes temp and fails closed", func(t *testing.T) {
+		wrongHash := strings.Repeat("0", 64)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/composer.phar.sha256sum" {
+				_, _ = w.Write([]byte(wrongHash + "  composer.phar\n"))
+				return
+			}
+			_, _ = w.Write([]byte(validFakePhar))
+		}))
+		defer srv.Close()
+
+		mgr := NewManager(t.TempDir(), "")
+		mgr.downloadURL = srv.URL + "/composer.phar"
+		mgr.checksumURL = srv.URL + "/composer.phar.sha256sum"
+
+		_, err := mgr.Ensure(context.Background(), nil)
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "checksum mismatch") {
+			t.Fatalf("expected sha256 checksum mismatch error, got: %v", err)
+		}
+		if mgr.IsInstalled() {
+			t.Fatal("composer.phar must not exist on hash mismatch")
+		}
+		if _, statErr := os.Stat(mgr.PharPath() + ".tmp"); !os.IsNotExist(statErr) {
+			t.Fatalf("temp .tmp file must be removed on hash mismatch, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("missing or corrupt checksum fails closed", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{"404 missing", http.StatusNotFound, "not found"},
+			{"html error page", http.StatusOK, "<html>502 Bad Gateway</html>"},
+			{"wrong length hash", http.StatusOK, "deadbeef  composer.phar"},
+			{"wrong filename", http.StatusOK, sha256Hex([]byte(validFakePhar)) + "  evil.phar"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/composer.phar.sha256sum" {
+						w.WriteHeader(tc.status)
+						_, _ = w.Write([]byte(tc.body))
+						return
+					}
+					_, _ = w.Write([]byte(validFakePhar))
+				}))
+				defer srv.Close()
+
+				mgr := NewManager(t.TempDir(), "")
+				mgr.downloadURL = srv.URL + "/composer.phar"
+				mgr.checksumURL = srv.URL + "/composer.phar.sha256sum"
+
+				if _, err := mgr.Ensure(context.Background(), nil); err == nil {
+					t.Fatalf("expected fail-closed error for checksum case %q", tc.name)
+				}
+				if mgr.IsInstalled() {
+					t.Fatal("composer.phar must not be installed when checksum is missing/corrupt")
+				}
+			})
+		}
+	})
+
+	t.Run("non-200 HTTP status on phar rejected", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/composer.phar.sha256sum" {
+				_, _ = w.Write([]byte(sha256Hex([]byte(validFakePhar)) + "\n"))
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("service unavailable"))
+		}))
+		defer srv.Close()
+
+		mgr := NewManager(t.TempDir(), "")
+		mgr.downloadURL = srv.URL + "/composer.phar"
+		mgr.checksumURL = srv.URL + "/composer.phar.sha256sum"
+
+		if _, err := mgr.Ensure(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "status 503") {
+			t.Fatalf("expected HTTP 503 error, got: %v", err)
+		}
+		if mgr.IsInstalled() {
+			t.Fatal("composer.phar must not be saved on non-200 response")
 		}
 	})
 }
@@ -161,6 +279,7 @@ func TestValidateDownloadURLAndRedirectGuard(t *testing.T) {
 
 		mgr := NewManager(t.TempDir(), "")
 		mgr.downloadURL = srv.URL + "/start"
+		mgr.checksumURL = srv.URL + "/start"
 		if _, err := mgr.Ensure(context.Background(), nil); err == nil {
 			t.Fatalf("expected error after exceeding max redirects")
 		}
@@ -174,6 +293,7 @@ func TestValidateDownloadURLAndRedirectGuard(t *testing.T) {
 
 		mgr := NewManager(t.TempDir(), "")
 		mgr.downloadURL = srv.URL + "/start"
+		mgr.checksumURL = srv.URL + "/start"
 		if _, err := mgr.Ensure(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "redirect blocked") {
 			t.Fatalf("expected redirect blocked error, got: %v", err)
 		}

@@ -6,6 +6,8 @@ import (
     "archive/zip"
     "bytes"
     "context"
+    "crypto/sha256"
+    "encoding/hex"
     "encoding/json"
     "net/http"
     "net/http/httptest"
@@ -237,18 +239,43 @@ func TestManagerConcurrentStartSameProjectPreventsDuplicateSpawn(t *testing.T) {
     }
 }
 
+func testSHA256Hex(b []byte) string {
+    sum := sha256.Sum256(b)
+    return hex.EncodeToString(sum[:])
+}
+
 func TestDownloadBinaryAtomicSaveAndRejectsNonPE(t *testing.T) {
-    t.Run("atomic save valid PE with progress callback", func(t *testing.T) {
+    t.Run("atomic save valid PE with SHA-256 verification and progress callback", func(t *testing.T) {
         payload := append([]byte{'M', 'Z'}, bytes.Repeat([]byte{'A'}, 4094)...)
-        srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-            w.WriteHeader(http.StatusOK)
-            _, _ = w.Write(payload)
+        payloadHash := testSHA256Hex(payload)
+        var srv *httptest.Server
+        srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+            switch r.URL.Path {
+            case "/releases/latest":
+                w.Header().Set("Content-Type", "application/json")
+                _ = json.NewEncoder(w).Encode(map[string]any{
+                    "body": "cloudflared-windows-amd64.exe: " + payloadHash + "\n",
+                    "assets": []map[string]any{
+                        {
+                            "name":                 cloudflaredAssetName,
+                            "browser_download_url": srv.URL + "/download/" + cloudflaredAssetName,
+                            "digest":               "sha256:" + payloadHash,
+                        },
+                    },
+                })
+            case "/download/" + cloudflaredAssetName:
+                w.WriteHeader(http.StatusOK)
+                _, _ = w.Write(payload)
+            default:
+                http.NotFound(w, r)
+            }
         }))
         defer srv.Close()
 
         tmp := t.TempDir()
         mgr := NewManager(filepath.Join(tmp, "bin"), filepath.Join(tmp, "logs"))
-        mgr.downloadURL = srv.URL
+        mgr.cloudflaredReleaseAPIURL = srv.URL + "/releases/latest"
+        mgr.allowLoopbackHTTP = true
         mgr.httpClient = srv.Client()
         mgr.minBinaryBytes = 1024
 
@@ -297,7 +324,22 @@ func TestDownloadBinaryAtomicSaveAndRejectsNonPE(t *testing.T) {
 
     t.Run("rejects non-PE payload and cleans temp file", func(t *testing.T) {
         payload := bytes.Repeat([]byte("<html>error</html>"), 128)
-        srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        payloadHash := testSHA256Hex(payload)
+        var srv *httptest.Server
+        srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+            if r.URL.Path == "/releases/latest" {
+                w.Header().Set("Content-Type", "application/json")
+                _ = json.NewEncoder(w).Encode(map[string]any{
+                    "body": "cloudflared-windows-amd64.exe: " + payloadHash + "\n",
+                    "assets": []map[string]any{
+                        {
+                            "name":                 cloudflaredAssetName,
+                            "browser_download_url": srv.URL + "/download/" + cloudflaredAssetName,
+                        },
+                    },
+                })
+                return
+            }
             w.WriteHeader(http.StatusOK)
             _, _ = w.Write(payload)
         }))
@@ -305,7 +347,8 @@ func TestDownloadBinaryAtomicSaveAndRejectsNonPE(t *testing.T) {
 
         tmp := t.TempDir()
         mgr := NewManager(filepath.Join(tmp, "bin"), filepath.Join(tmp, "logs"))
-        mgr.downloadURL = srv.URL
+        mgr.cloudflaredReleaseAPIURL = srv.URL + "/releases/latest"
+        mgr.allowLoopbackHTTP = true
         mgr.httpClient = srv.Client()
         mgr.minBinaryBytes = 1024
 
@@ -321,6 +364,105 @@ func TestDownloadBinaryAtomicSaveAndRejectsNonPE(t *testing.T) {
         }
         if len(entries) != 0 {
             t.Fatalf("direktori target seharusnya bersih dari file sementara, ditemukan %d file", len(entries))
+        }
+    })
+
+    t.Run("fail-closed on SHA-256 mismatch, missing checksum, non-200, and unsafe redirect", func(t *testing.T) {
+        payload := append([]byte{'M', 'Z'}, bytes.Repeat([]byte{'B'}, 4094)...)
+        wrongHash := strings.Repeat("f", 64)
+
+        // 1. Hash tidak cocok -> fail-closed & bersihkan file temp
+        var mismatchSrv *httptest.Server
+        mismatchSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+            if r.URL.Path == "/releases/latest" {
+                _ = json.NewEncoder(w).Encode(map[string]any{
+                    "assets": []map[string]any{
+                        {
+                            "name":                 cloudflaredAssetName,
+                            "browser_download_url": mismatchSrv.URL + "/bin.exe",
+                            "digest":               "sha256:" + wrongHash,
+                        },
+                    },
+                })
+                return
+            }
+            _, _ = w.Write(payload)
+        }))
+        defer mismatchSrv.Close()
+
+        tmp1 := t.TempDir()
+        mgr1 := NewManager(filepath.Join(tmp1, "bin"), filepath.Join(tmp1, "logs"))
+        mgr1.cloudflaredReleaseAPIURL = mismatchSrv.URL + "/releases/latest"
+        mgr1.allowLoopbackHTTP = true
+        mgr1.httpClient = mismatchSrv.Client()
+        mgr1.minBinaryBytes = 1024
+
+        if _, err := mgr1.DownloadBinary(context.Background()); err == nil || !strings.Contains(strings.ToLower(err.Error()), "checksum") {
+            t.Fatalf("seharusnya gagal dengan error checksum mismatch, dapat: %v", err)
+        }
+        if entries, _ := os.ReadDir(filepath.Dir(mgr1.ManagedBinaryPath())); len(entries) != 0 {
+            t.Fatalf("file sementara tertinggal saat hash tidak cocok: %d file", len(entries))
+        }
+
+        // 2. Checksum hilang pada rilis -> fail-closed
+        var missingHashSrv *httptest.Server
+        missingHashSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+            _ = json.NewEncoder(w).Encode(map[string]any{
+                "body": "release notes without any sha256",
+                "assets": []map[string]any{
+                    {
+                        "name":                 cloudflaredAssetName,
+                        "browser_download_url": missingHashSrv.URL + "/bin.exe",
+                    },
+                },
+            })
+        }))
+        defer missingHashSrv.Close()
+
+        tmp2 := t.TempDir()
+        mgr2 := NewManager(filepath.Join(tmp2, "bin"), filepath.Join(tmp2, "logs"))
+        mgr2.cloudflaredReleaseAPIURL = missingHashSrv.URL + "/releases/latest"
+        mgr2.allowLoopbackHTTP = true
+        mgr2.httpClient = missingHashSrv.Client()
+        if _, err := mgr2.DownloadBinary(context.Background()); err == nil {
+            t.Fatal("seharusnya fail-closed saat checksum cloudflared tidak tersedia")
+        }
+
+        // 3. Status HTTP non-200 pada unduhan binary -> ditolak
+        var non200Srv *httptest.Server
+        non200Srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+            if r.URL.Path == "/releases/latest" {
+                _ = json.NewEncoder(w).Encode(map[string]any{
+                    "assets": []map[string]any{
+                        {
+                            "name":                 cloudflaredAssetName,
+                            "browser_download_url": non200Srv.URL + "/bin.exe",
+                            "digest":               "sha256:" + testSHA256Hex(payload),
+                        },
+                    },
+                })
+                return
+            }
+            w.WriteHeader(http.StatusBadGateway)
+            _, _ = w.Write([]byte("<html>502</html>"))
+        }))
+        defer non200Srv.Close()
+
+        tmp3 := t.TempDir()
+        mgr3 := NewManager(filepath.Join(tmp3, "bin"), filepath.Join(tmp3, "logs"))
+        mgr3.cloudflaredReleaseAPIURL = non200Srv.URL + "/releases/latest"
+        mgr3.allowLoopbackHTTP = true
+        mgr3.httpClient = non200Srv.Client()
+        if _, err := mgr3.DownloadBinary(context.Background()); err == nil || !strings.Contains(err.Error(), "502") {
+            t.Fatalf("seharusnya menolak HTTP 502, dapat: %v", err)
+        }
+
+        // 4. URL non-HTTPS / host tak dikenal ditolak oleh guard
+        if err := validateTunnelDownloadURL("http://github.com/cloudflare/cloudflared", cloudflaredAllowedHosts, false); err == nil {
+            t.Fatal("skema HTTP non-loopback seharusnya ditolak")
+        }
+        if err := validateTunnelDownloadURL("https://evil.example.com/cloudflared.exe", cloudflaredAllowedHosts, false); err == nil {
+            t.Fatal("host di luar allowlist seharusnya ditolak")
         }
     })
 }
@@ -563,6 +705,8 @@ func TestDownloadNgrokExtractsValidPEFromZip(t *testing.T) {
     mgr.SetEtcDir(filepath.Join(tmp, "etc"))
     _ = mgr.SetProvider(ProviderNgrok)
     mgr.ngrokDownloadURL = srv.URL
+    mgr.allowLoopbackHTTP = true
+    mgr.ngrokExpectedSHA256 = testSHA256Hex(zipBytes)
     mgr.httpClient = srv.Client()
     mgr.minBinaryBytes = 1024
 
@@ -608,6 +752,21 @@ func TestDownloadNgrokExtractsValidPEFromZip(t *testing.T) {
     defer mu.Unlock()
     if lastProg.Provider != ProviderNgrok || lastProg.Stage != "ready" || lastProg.Percent != 100 {
         t.Fatalf("progres akhir DownloadNgrok tidak sesuai: %+v (stages=%v)", lastProg, stages)
+    }
+
+    // Uji fail-closed bila ngrokExpectedSHA256 tidak cocok: tidak boleh mengekstrak ZIP dan temp harus terhapus.
+    badTmp := t.TempDir()
+    badMgr := NewManager(filepath.Join(badTmp, "bin"), filepath.Join(badTmp, "logs"))
+    badMgr.ngrokDownloadURL = srv.URL
+    badMgr.allowLoopbackHTTP = true
+    badMgr.ngrokExpectedSHA256 = strings.Repeat("a", 64)
+    badMgr.httpClient = srv.Client()
+    badMgr.minBinaryBytes = 1024
+    if _, err := badMgr.DownloadNgrok(context.Background()); err == nil || !strings.Contains(strings.ToLower(err.Error()), "checksum") {
+        t.Fatalf("DownloadNgrok seharusnya menolak hash tidak cocok, dapat: %v", err)
+    }
+    if entries, _ := os.ReadDir(filepath.Dir(badMgr.ManagedNgrokBinaryPath())); len(entries) != 0 {
+        t.Fatalf("folder ngrok seharusnya bersih dari file temp saat hash gagal, ditemukan %d file", len(entries))
     }
 }
 

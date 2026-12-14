@@ -6,6 +6,10 @@ import (
     "archive/zip"
     "bufio"
     "context"
+    "crypto/sha256"
+    "crypto/subtle"
+    "encoding/hex"
+    "encoding/json"
     "errors"
     "fmt"
     "io"
@@ -31,15 +35,24 @@ const (
     ProviderCloudflare = "cloudflare"
     ProviderNgrok      = "ngrok"
 
+    // CloudflaredReleaseAPIURL adalah endpoint resmi GitHub Releases API untuk cloudflared.
+    CloudflaredReleaseAPIURL = "https://api.github.com/repos/cloudflare/cloudflared/releases/latest"
     // CloudflaredDownloadURL adalah rilis resmi Windows 64-bit dari repositori cloudflare/cloudflared.
     CloudflaredDownloadURL = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
     // NgrokDownloadURL adalah arsip zip resmi Windows 64-bit untuk ngrok v3 stable.
+    // Catatan keamanan: endpoint rolling Equinox ini tidak menyediakan manifest SHA-256 resmi
+    // dari upstream; integritas bergantung pada TLS + allowlist host + validasi ZIP/PE kecuali
+    // hash pin diberikan melalui ngrokExpectedSHA256.
     NgrokDownloadURL = "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip"
 
+    cloudflaredAssetName           = "cloudflared-windows-amd64.exe"
     createNoWindowFlag      uint32 = 0x08000000
     defaultStartTimeout            = 25 * time.Second
     defaultStopTimeout             = 5 * time.Second
+    releaseAPITimeout              = 20 * time.Second
     downloadTimeout                = 5 * time.Minute
+    maxDownloadRedirects           = 5
+    maxReleaseManifestBytes        = int64(2 * 1024 * 1024)
     minValidBinaryBytes            = 1024 * 1024 // Pastikan hasil unduhan bukan halaman error HTML kecil
     maxExtractedBinaryBytes        = 128 * 1024 * 1024
     maxDownloadArchiveBytes        = 160 * 1024 * 1024
@@ -49,6 +62,20 @@ const (
 )
 
 var (
+    cloudflaredAllowedHosts = []string{
+        "api.github.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    }
+    ngrokAllowedHosts = []string{
+        "bin.equinox.io",
+        "dl.equinox.io",
+        "equinox.io",
+        "equinox-binaries.s3.amazonaws.com",
+        "dl.ngrok.com",
+    }
+    sha256HexPattern        = regexp.MustCompile(`(?i)\b[0-9a-f]{64}\b`)
     tryCloudflareURLPattern = regexp.MustCompile(`https://[a-z0-9-]+\.trycloudflare\.com`)
     ngrokURLPattern         = regexp.MustCompile(`https://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ngrok(?:-free)?\.(?:app|dev|io)\b`)
     ngrokAuthTokenPattern   = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -119,10 +146,13 @@ type Manager struct {
     logsDir            string
     etcDir             string
     provider           string
-    startTimeout       time.Duration
-    downloadURL        string
-    ngrokDownloadURL   string
-    httpClient         *http.Client
+    startTimeout             time.Duration
+    downloadURL              string
+    cloudflaredReleaseAPIURL string
+    ngrokDownloadURL         string
+    ngrokExpectedSHA256      string
+    allowLoopbackHTTP        bool
+    httpClient               *http.Client
     minBinaryBytes     int64
     mu                 sync.Mutex
     tunnels            map[string]*activeTunnel
@@ -149,10 +179,11 @@ func NewManager(binDir string, logsDir string) *Manager {
         logsDir:          logsDir,
         etcDir:           filepath.Join(filepath.Dir(binDir), "etc"),
         provider:         ProviderCloudflare,
-        startTimeout:     defaultStartTimeout,
-        downloadURL:      CloudflaredDownloadURL,
-        ngrokDownloadURL: NgrokDownloadURL,
-        httpClient:       http.DefaultClient,
+        startTimeout:             defaultStartTimeout,
+        downloadURL:              CloudflaredDownloadURL,
+        cloudflaredReleaseAPIURL: CloudflaredReleaseAPIURL,
+        ngrokDownloadURL:         NgrokDownloadURL,
+        httpClient:               &http.Client{Timeout: downloadTimeout},
         minBinaryBytes:   minValidBinaryBytes,
         tunnels:          make(map[string]*activeTunnel),
         starting:         make(map[string]struct{}),
@@ -655,7 +686,7 @@ func (m *Manager) Status() Status {
 }
 
 // DownloadBinary mengunduh rilis resmi cloudflared-windows-amd64.exe ke runtime/bin/cloudflared/
-// secara atomik serta memverifikasi header executable Windows (MZ).
+// secara atomik dengan verifikasi SHA-256 fail-closed dari metadata rilis resmi serta header PE (MZ).
 func (m *Manager) DownloadBinary(ctx context.Context) (string, error) {
     dstPath := m.ManagedBinaryPath()
     dstDir := filepath.Dir(dstPath)
@@ -663,10 +694,11 @@ func (m *Manager) DownloadBinary(ctx context.Context) (string, error) {
         return "", fmt.Errorf("gagal membuat folder cloudflared: %w", err)
     }
 
-    dlURL := m.downloadURL
-    if dlURL == "" {
-        dlURL = CloudflaredDownloadURL
+    dlURL, expectedDigest, err := m.resolveCloudflaredRelease(ctx)
+    if err != nil {
+        return "", err
     }
+
     minBytes := m.minBinaryBytes
     if minBytes <= 0 {
         minBytes = minValidBinaryBytes
@@ -675,6 +707,8 @@ func (m *Manager) DownloadBinary(ctx context.Context) (string, error) {
     tmpPath, written, total, err := m.downloadToTempFile(
         ctx,
         dlURL,
+        cloudflaredAllowedHosts,
+        expectedDigest,
         dstDir,
         "cloudflared-*.tmp",
         ProviderCloudflare,
@@ -716,8 +750,9 @@ func (m *Manager) DownloadBinary(ctx context.Context) (string, error) {
     return dstPath, nil
 }
 
-// DownloadNgrok mengunduh arsip zip resmi ngrok v3 Windows amd64, mengekstrak ngrok.exe secara aman,
-// memverifikasi header PE (MZ), dan menyimpannya secara atomik ke runtime/bin/ngrok/ngrok.exe.
+// DownloadNgrok mengunduh arsip zip resmi ngrok v3 Windows amd64, memverifikasi SHA-256 bila
+// pin hash dikonfigurasi, mengekstrak ngrok.exe secara aman, memverifikasi header PE (MZ),
+// dan menyimpannya secara atomik ke runtime/bin/ngrok/ngrok.exe.
 func (m *Manager) DownloadNgrok(ctx context.Context) (string, error) {
     dstPath := m.ManagedNgrokBinaryPath()
     dstDir := filepath.Dir(dstPath)
@@ -729,6 +764,15 @@ func (m *Manager) DownloadNgrok(ctx context.Context) (string, error) {
     if dlURL == "" {
         dlURL = NgrokDownloadURL
     }
+    var expectedDigest []byte
+    if strings.TrimSpace(m.ngrokExpectedSHA256) != "" {
+        var err error
+        expectedDigest, err = decodeSHA256Hex(m.ngrokExpectedSHA256)
+        if err != nil {
+            return "", fmt.Errorf("checksum SHA-256 ngrok tidak valid: %w", err)
+        }
+    }
+
     minBytes := m.minBinaryBytes
     if minBytes <= 0 {
         minBytes = minValidBinaryBytes
@@ -737,6 +781,8 @@ func (m *Manager) DownloadNgrok(ctx context.Context) (string, error) {
     tmpZipPath, written, total, err := m.downloadToTempFile(
         ctx,
         dlURL,
+        ngrokAllowedHosts,
+        expectedDigest,
         dstDir,
         "ngrok-*.zip.tmp",
         ProviderNgrok,
@@ -847,22 +893,208 @@ func (m *Manager) DownloadNgrok(ctx context.Context) (string, error) {
     return dstPath, nil
 }
 
+type githubReleaseResponse struct {
+    Body   string `json:"body"`
+    Assets []struct {
+        Name               string `json:"name"`
+        BrowserDownloadURL string `json:"browser_download_url"`
+        Digest             string `json:"digest"`
+    } `json:"assets"`
+}
+
+func (m *Manager) resolveCloudflaredRelease(ctx context.Context) (string, []byte, error) {
+    apiURL := strings.TrimSpace(m.cloudflaredReleaseAPIURL)
+    if apiURL == "" {
+        apiURL = CloudflaredReleaseAPIURL
+    }
+    if err := validateTunnelDownloadURL(apiURL, cloudflaredAllowedHosts, m.allowLoopbackHTTP); err != nil {
+        return "", nil, fmt.Errorf("URL API rilis cloudflared tidak valid: %w", err)
+    }
+
+    apiCtx, cancel := ensureTimeout(ctx, releaseAPITimeout)
+    defer cancel()
+
+    client := m.buildDownloadClient(cloudflaredAllowedHosts, releaseAPITimeout)
+    req, err := http.NewRequestWithContext(apiCtx, http.MethodGet, apiURL, nil)
+    if err != nil {
+        return "", nil, fmt.Errorf("gagal menyiapkan permintaan metadata rilis cloudflared: %w", err)
+    }
+    req.Header.Set("User-Agent", "HavenAMP-local-dev/1.0")
+    req.Header.Set("Accept", "application/vnd.github+json")
+
+    resp, err := client.Do(req)
+    if err != nil {
+        return "", nil, fmt.Errorf("gagal mengambil metadata rilis cloudflared: %w", err)
+    }
+    defer func() {
+        _ = resp.Body.Close()
+    }()
+
+    if resp.StatusCode != http.StatusOK {
+        return "", nil, fmt.Errorf("API rilis cloudflared mengembalikan status HTTP %d", resp.StatusCode)
+    }
+
+    raw, err := io.ReadAll(io.LimitReader(resp.Body, maxReleaseManifestBytes+1))
+    if err != nil {
+        return "", nil, fmt.Errorf("gagal membaca metadata rilis cloudflared: %w", err)
+    }
+    if int64(len(raw)) > maxReleaseManifestBytes {
+        return "", nil, fmt.Errorf("metadata rilis cloudflared melebihi batas %d byte", maxReleaseManifestBytes)
+    }
+
+    var rel githubReleaseResponse
+    if err := json.Unmarshal(raw, &rel); err != nil {
+        return "", nil, fmt.Errorf("format JSON rilis cloudflared tidak valid: %w", err)
+    }
+
+    var assetURL string
+    var digestRaw string
+    for _, asset := range rel.Assets {
+        if strings.EqualFold(strings.TrimSpace(asset.Name), cloudflaredAssetName) {
+            assetURL = strings.TrimSpace(asset.BrowserDownloadURL)
+            digestRaw = strings.TrimSpace(asset.Digest)
+            break
+        }
+    }
+    if assetURL == "" {
+        return "", nil, fmt.Errorf("aset %s tidak ditemukan pada rilis terbaru cloudflared", cloudflaredAssetName)
+    }
+    if err := validateTunnelDownloadURL(assetURL, cloudflaredAllowedHosts, m.allowLoopbackHTTP); err != nil {
+        return "", nil, fmt.Errorf("URL aset cloudflared tidak tepercaya: %w", err)
+    }
+
+    var expectedDigest []byte
+    if digestRaw != "" {
+        lower := strings.ToLower(digestRaw)
+        if !strings.HasPrefix(lower, "sha256:") {
+            return "", nil, fmt.Errorf("format digest aset cloudflared tidak didukung: %q", digestRaw)
+        }
+        expectedDigest, err = decodeSHA256Hex(digestRaw[len("sha256:"):])
+        if err != nil {
+            return "", nil, fmt.Errorf("digest SHA-256 aset cloudflared tidak valid: %w", err)
+        }
+    } else {
+        expectedDigest, err = extractNamedSHA256FromReleaseBody(rel.Body, cloudflaredAssetName)
+        if err != nil {
+            return "", nil, fmt.Errorf("checksum SHA-256 untuk %s tidak ditemukan pada rilis cloudflared: %w", cloudflaredAssetName, err)
+        }
+    }
+
+    return assetURL, expectedDigest, nil
+}
+
+func extractNamedSHA256FromReleaseBody(body string, assetName string) ([]byte, error) {
+    target := strings.ToLower(strings.TrimSpace(assetName))
+    scanner := bufio.NewScanner(strings.NewReader(body))
+    for scanner.Scan() {
+        line := strings.TrimSpace(scanner.Text())
+        if line == "" || !strings.Contains(strings.ToLower(line), target) {
+            continue
+        }
+        match := sha256HexPattern.FindString(line)
+        if match == "" {
+            continue
+        }
+        digest, err := decodeSHA256Hex(match)
+        if err == nil {
+            return digest, nil
+        }
+    }
+    return nil, errors.New("checksum SHA-256 tidak tersedia atau korup")
+}
+
+func decodeSHA256Hex(raw string) ([]byte, error) {
+    trimmed := strings.TrimSpace(raw)
+    if len(trimmed) != sha256.Size*2 {
+        return nil, fmt.Errorf("panjang hash SHA-256 tidak valid (%d karakter)", len(trimmed))
+    }
+    decoded, err := hex.DecodeString(trimmed)
+    if err != nil || len(decoded) != sha256.Size {
+        return nil, errors.New("encoding hex SHA-256 tidak valid")
+    }
+    return decoded, nil
+}
+
+func validateTunnelDownloadURL(rawURL string, allowedHosts []string, allowLoopbackHTTP bool) error {
+    trimmed := strings.TrimSpace(rawURL)
+    if trimmed == "" {
+        return errors.New("URL unduhan kosong")
+    }
+    u, err := url.Parse(trimmed)
+    if err != nil {
+        return fmt.Errorf("URL unduhan tidak valid: %w", err)
+    }
+    if u.User != nil {
+        return errors.New("URL unduhan tidak boleh mengandung userinfo")
+    }
+    host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+    if host == "" {
+        return errors.New("hostname URL unduhan kosong")
+    }
+
+    scheme := strings.ToLower(u.Scheme)
+    isLoopback := host == "127.0.0.1" || host == "localhost"
+    if scheme == "http" {
+        if allowLoopbackHTTP && isLoopback {
+            return nil
+        }
+        return fmt.Errorf("skema HTTP tidak aman ditolak untuk host %q", host)
+    }
+    if scheme != "https" {
+        return fmt.Errorf("skema URL %q tidak diizinkan", u.Scheme)
+    }
+    if allowLoopbackHTTP && isLoopback {
+        return nil
+    }
+    for _, allowed := range allowedHosts {
+        if strings.EqualFold(strings.TrimSpace(allowed), host) {
+            return nil
+        }
+    }
+    return fmt.Errorf("host unduhan %q tidak masuk daftar tepercaya", host)
+}
+
+func (m *Manager) buildDownloadClient(allowedHosts []string, timeout time.Duration) *http.Client {
+    client := &http.Client{Timeout: timeout}
+    if m.httpClient != nil {
+        client.Transport = m.httpClient.Transport
+        client.Jar = m.httpClient.Jar
+        if m.httpClient.Timeout > 0 && m.httpClient.Timeout < timeout {
+            client.Timeout = m.httpClient.Timeout
+        }
+    }
+    allowLoopback := m.allowLoopbackHTTP
+    client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+        if len(via) > maxDownloadRedirects {
+            return fmt.Errorf("unduhan dihentikan setelah %d redirect", maxDownloadRedirects)
+        }
+        if err := validateTunnelDownloadURL(req.URL.String(), allowedHosts, allowLoopback); err != nil {
+            return fmt.Errorf("redirect diblokir: %w", err)
+        }
+        return nil
+    }
+    return client
+}
+
 func (m *Manager) downloadToTempFile(
     ctx context.Context,
     dlURL string,
+    allowedHosts []string,
+    expectedDigest []byte,
     dstDir string,
     tempPattern string,
     provider string,
     label string,
     maxPercent int,
 ) (string, int64, int64, error) {
+    if err := validateTunnelDownloadURL(dlURL, allowedHosts, m.allowLoopbackHTTP); err != nil {
+        return "", 0, 0, fmt.Errorf("URL unduhan %s ditolak: %w", label, err)
+    }
+
     dlCtx, cancel := ensureTimeout(ctx, downloadTimeout)
     defer cancel()
 
-    client := m.httpClient
-    if client == nil {
-        client = http.DefaultClient
-    }
+    client := m.buildDownloadClient(allowedHosts, downloadTimeout)
 
     req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, dlURL, nil)
     if err != nil {
@@ -881,6 +1113,9 @@ func (m *Manager) downloadToTempFile(
     if resp.StatusCode != http.StatusOK {
         return "", 0, 0, fmt.Errorf("server unduhan %s mengembalikan status HTTP %d", label, resp.StatusCode)
     }
+    if resp.ContentLength > maxDownloadArchiveBytes {
+        return "", 0, 0, fmt.Errorf("ukuran unduhan %s melebihi batas aman (%d byte)", label, maxDownloadArchiveBytes)
+    }
 
     outFile, err := os.CreateTemp(dstDir, tempPattern)
     if err != nil {
@@ -896,6 +1131,8 @@ func (m *Manager) downloadToTempFile(
 
     total := resp.ContentLength
     limitedBody := io.LimitReader(resp.Body, maxDownloadArchiveBytes+1)
+    hasher := sha256.New()
+    writer := io.MultiWriter(outFile, hasher)
     var written int64
     buf := make([]byte, 32*1024)
     lastEmitAt := time.Time{}
@@ -909,7 +1146,7 @@ func (m *Manager) downloadToTempFile(
                 _ = outFile.Close()
                 return "", 0, 0, fmt.Errorf("ukuran unduhan %s melebihi batas aman (%d byte)", label, maxDownloadArchiveBytes)
             }
-            if _, writeErr := outFile.Write(buf[:n]); writeErr != nil {
+            if _, writeErr := writer.Write(buf[:n]); writeErr != nil {
                 _ = outFile.Close()
                 return "", 0, 0, fmt.Errorf("gagal menulis unduhan %s: %w", label, writeErr)
             }
@@ -945,6 +1182,19 @@ func (m *Manager) downloadToTempFile(
     if err := outFile.Close(); err != nil {
         return "", 0, 0, fmt.Errorf("gagal menutup file unduhan %s: %w", label, err)
     }
+
+    if len(expectedDigest) > 0 {
+        actualDigest := hasher.Sum(nil)
+        if subtle.ConstantTimeCompare(actualDigest, expectedDigest) != 1 {
+            return "", 0, 0, fmt.Errorf(
+                "checksum SHA-256 %s tidak cocok: harap %s, dapat %s",
+                label,
+                hex.EncodeToString(expectedDigest),
+                hex.EncodeToString(actualDigest),
+            )
+        }
+    }
+
     if total <= 0 {
         total = written
     }
