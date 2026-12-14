@@ -76,6 +76,49 @@ jobs:
           }
           Split-Path $iscc -Parent | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
+      - name: Restore Runtime Binaries (runtime-bundle)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tmpDir = Join-Path $env:RUNNER_TEMP "havenamp-runtime-bundle"
+          if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+
+          gh release download runtime-bundle `
+            --repo ${{ github.repository }} `
+            -p "havenamp-runtime-bin.zip" `
+            -p "havenamp-runtime-bin.zip.sha256" `
+            -D $tmpDir --clobber
+          if ($LASTEXITCODE -ne 0) {
+            throw "Gagal mengunduh aset runtime-bundle dari GitHub Releases."
+          }
+
+          $zipPath = Join-Path $tmpDir "havenamp-runtime-bin.zip"
+          $shaPath = Join-Path $tmpDir "havenamp-runtime-bin.zip.sha256"
+          $expected = ((Get-Content -LiteralPath $shaPath -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+          if ($expected -notmatch '^[0-9a-f]{64}$') {
+            throw "Format checksum runtime-bundle tidak valid: $expected"
+          }
+          $actual = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "Verifikasi SHA-256 runtime-bundle gagal. Expected=$expected Actual=$actual"
+          }
+
+          $targetDir = Join-Path (Get-Location).Path "build\bin\runtime\bin"
+          if (Test-Path -LiteralPath $targetDir) { Remove-Item -LiteralPath $targetDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $targetDir)
+
+          foreach ($req in @("nginx", "php", "mysql", "adminer\adminer.php")) {
+            if (-not (Test-Path -LiteralPath (Join-Path $targetDir $req))) {
+              throw "Komponen wajib '$req' tidak ditemukan setelah ekstraksi runtime-bundle."
+            }
+          }
+          Remove-Item -LiteralPath $tmpDir -Recurse -Force
+
       - name: Build, Package & Compile Installers
         shell: pwsh
         env:
@@ -117,4 +160,5 @@ jobs:
               --generate-notes
           }
           if ($LASTEXITCODE -ne 0) {
-            throw "Publikasi GitHub
+            throw "Publikasi GitHub Release gagal (exit code $LASTEXITCODE)."
+          }
