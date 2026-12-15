@@ -12,7 +12,7 @@ import (
 )
 
 // AppVersion menyimpan versi aplikasi HavenAMP (dapat di-override via -ldflags saat build).
-var AppVersion = "1.4.1"
+var AppVersion = "1.6.2"
 
 const (
     CurrentSchemaVersion = "1.0.0"

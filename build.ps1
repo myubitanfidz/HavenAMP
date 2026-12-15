@@ -4,7 +4,7 @@ param(
     [switch]$PackageRelease,
     [switch]$IncludeBinaries,
     [switch]$BuildInstaller,
-    [string]$Version = "1.6.1"
+    [string]$Version = "1.6.2"
 )
 
 $ErrorActionPreference = "Stop"
