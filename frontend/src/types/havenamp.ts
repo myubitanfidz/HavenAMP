@@ -281,7 +281,9 @@ export interface UpdateCheckResult {
   releaseUrl: string;
   releaseNotes: string;
   publishedAt: string;
+  assetSize?: number;
   updateAvailable: boolean;
+  checksumsUrl?: string;
   assets: UpdateAsset[];
 }
 

@@ -1,4 +1,10 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  parseChangelogMarkdown,
+  sanitizeHttpsUrl,
+  type InlineToken,
+  type MarkdownBlock,
+} from "../lib/changelogMarkdown";
 import { formatError, havenampApi, subscribeWailsEvent } from "../lib/wailsBridge";
 import type {
   UpdateAsset,
@@ -42,6 +48,80 @@ function formatSize(bytes: number): string {
     idx += 1;
   }
   return `${idx === 0 ? value : value.toFixed(1)} ${units[idx]}`;
+}
+
+function formatPublishedDate(raw?: string): string | null {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) {
+    return null;
+  }
+  const ts = Date.parse(trimmed);
+  if (Number.isNaN(ts)) {
+    return null;
+  }
+  return new Intl.DateTimeFormat("id-ID", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  }).format(new Date(ts));
+}
+
+function renderInlineTokens(
+  tokens: InlineToken[],
+  onOpenLink: (href: string) => void
+) {
+  return tokens.map((token, idx) => {
+    switch (token.type) {
+      case "strong":
+        return <strong key={idx}>{token.text}</strong>;
+      case "code":
+        return <code key={idx}>{token.text}</code>;
+      case "link":
+        return (
+          <a
+            key={idx}
+            href={token.href}
+            rel="noopener noreferrer"
+            onClick={(e) => {
+              e.preventDefault();
+              onOpenLink(token.href);
+            }}
+          >
+            {token.label}
+          </a>
+        );
+      case "text":
+        return <span key={idx}>{token.text}</span>;
+    }
+  });
+}
+
+function renderMarkdownBlocks(
+  blocks: MarkdownBlock[],
+  onOpenLink: (href: string) => void
+) {
+  return blocks.map((block, idx) => {
+    switch (block.type) {
+      case "heading": {
+        const children = renderInlineTokens(block.tokens, onOpenLink);
+        if (block.level === 1) {
+          return <h2 key={idx}>{children}</h2>;
+        }
+        if (block.level === 2) {
+          return <h3 key={idx}>{children}</h3>;
+        }
+        return <h4 key={idx}>{children}</h4>;
+      }
+      case "list": {
+        const items = block.items.map((itemTokens, itemIdx) => (
+          <li key={itemIdx}>{renderInlineTokens(itemTokens, onOpenLink)}</li>
+        ));
+        return block.ordered ? <ol key={idx}>{items}</ol> : <ul key={idx}>{items}</ul>;
+      }
+      case "paragraph":
+        return <p key={idx}>{renderInlineTokens(block.tokens, onOpenLink)}</p>;
+    }
+  });
 }
 
 function isOutsideDialog(e: React.PointerEvent<HTMLDialogElement>, dialog: HTMLDialogElement): boolean {
@@ -127,6 +207,35 @@ export const UpdateModal = memo(function UpdateModal({
   const assets: UpdateAsset[] = result?.assets ?? [];
   const selectedAsset =
     assets.find((asset) => asset.name === selectedAssetName) ?? assets[0] ?? null;
+
+  const safeReleaseUrl = useMemo(
+    () => sanitizeHttpsUrl(result?.releaseUrl),
+    [result?.releaseUrl]
+  );
+  const changelogBlocks = useMemo(
+    () => parseChangelogMarkdown(result?.releaseNotes ?? ""),
+    [result?.releaseNotes]
+  );
+  const publishedDateLabel = useMemo(
+    () => formatPublishedDate(result?.publishedAt),
+    [result?.publishedAt]
+  );
+  const openExternalLink = useCallback(
+    (href: string) => {
+      const safe = sanitizeHttpsUrl(href);
+      if (!safe) {
+        return;
+      }
+      void havenampApi.OpenExternalURL(safe).catch((err) => {
+        onNotify("err", formatError(err));
+      });
+    },
+    [onNotify]
+  );
+
+  const displayedCurrentVer = formatVersion(result?.currentVersion || currentVersion);
+  const displayedTargetVer = formatVersion(result?.latestVersion);
+  const primarySizeBytes = selectedAsset?.size ?? result?.assetSize ?? 0;
 
   const handleApply = async () => {
     if (!selectedAsset || applying || checking) {
@@ -285,12 +394,38 @@ export const UpdateModal = memo(function UpdateModal({
           {result && (
             <>
               <div className="update-notes-wrap">
-                <span className="update-notes-label">
-                  Catatan Rilis{result.releaseName ? ` — ${result.releaseName}` : ""}
-                </span>
-                <pre className="update-notes">
-                  {result.releaseNotes || "Tidak ada catatan rilis."}
-                </pre>
+                <div className="update-notes-head">
+                  <span className="update-notes-label">
+                    Catatan Rilis{result.releaseName ? ` — ${result.releaseName}` : ""}
+                  </span>
+                  {safeReleaseUrl && (
+                    <button
+                      type="button"
+                      className="btn-link update-release-link"
+                      onClick={() => openExternalLink(safeReleaseUrl)}
+                    >
+                      Lihat di GitHub
+                    </button>
+                  )}
+                </div>
+
+                <div className="update-notes-meta">
+                  <span className="mono">{`${displayedCurrentVer} -> ${displayedTargetVer}`}</span>
+                  {publishedDateLabel && <span>{`Rilis ${publishedDateLabel}`}</span>}
+                  {primarySizeBytes > 0 && <span>{formatSize(primarySizeBytes)}</span>}
+                </div>
+
+                <div
+                  className="update-notes update-notes-md"
+                  role="region"
+                  aria-label="Catatan Rilis"
+                >
+                  {changelogBlocks.length > 0 ? (
+                    renderMarkdownBlocks(changelogBlocks, openExternalLink)
+                  ) : (
+                    <p className="update-notes-empty">Tidak ada catatan rilis.</p>
+                  )}
+                </div>
               </div>
 
               {assets.length > 0 && (
