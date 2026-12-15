@@ -9,11 +9,13 @@ import {
   useRef,
   useState,
 } from "react";
+import { AppearanceSettingsCard } from "../components/AppearanceSettingsCard";
 import { HavenAMPLogo } from "../components/HavenAMPLogo";
 import { NginxConfigCheckCard } from "../components/NginxConfigCheckCard";
 import { PHPExtensionsPanel } from "../components/PHPExtensionsPanel";
 import { PortConflictBanner } from "../components/PortConflictBanner";
 import { formatError, havenampApi, subscribeWailsEvent } from "../lib/wailsBridge";
+import type { AppearanceSettings } from "../types/appearance";
 import type {
   AppConfig,
   HealthReport,
@@ -40,6 +42,9 @@ interface SettingsViewProps {
   onRefreshDashboard: () => Promise<void>;
   onOpenUpdater: () => void;
   onNavigateProjects: () => void;
+  appearance: AppearanceSettings;
+  onAppearanceChange: (next: AppearanceSettings) => void;
+  onReleaseBackgroundVideo: () => void;
   onNotify: (tone: "ok" | "warn" | "err", message: string) => void;
 }
 
@@ -160,6 +165,9 @@ export const SettingsView = memo(function SettingsView({
   onRefreshDashboard,
   onOpenUpdater,
   onNavigateProjects,
+  appearance,
+  onAppearanceChange,
+  onReleaseBackgroundVideo,
   onNotify,
 }: SettingsViewProps) {
   const rawVer = (appVersion || "").trim().replace(/^v/i, "");
@@ -698,6 +706,15 @@ export const SettingsView = memo(function SettingsView({
               </label>
             </div>
           </form>
+
+          <hr style={{ border: 0, borderTop: "1px solid var(--border)", margin: 0 }} />
+
+          <AppearanceSettingsCard
+            settings={appearance}
+            onChange={onAppearanceChange}
+            onReleaseVideo={onReleaseBackgroundVideo}
+            onNotify={onNotify}
+          />
 
           <hr style={{ border: 0, borderTop: "1px solid var(--border)", margin: 0 }} />
 

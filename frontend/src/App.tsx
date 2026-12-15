@@ -1,8 +1,22 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import { BackgroundLayer, type BackgroundLayerHandle } from "./components/BackgroundLayer";
 import { Sidebar } from "./components/Sidebar";
 import { ToastHost, type ToastHostHandle, type ToastTone } from "./components/ToastHost";
 import { UpdateModal } from "./components/UpdateModal";
-import { formatError, havenampApi, runDiagnostics, subscribeWailsEvent } from "./lib/wailsBridge";
+import {
+  DEFAULT_APPEARANCE_SETTINGS,
+  buildAppearanceCssVars,
+  isCustomBackgroundActive,
+  normalizeAppearanceSettings,
+} from "./lib/appearanceHelpers";
+import {
+  formatError,
+  getAppearanceSettings,
+  havenampApi,
+  runDiagnostics,
+  subscribeWailsEvent,
+} from "./lib/wailsBridge";
+import type { AppearanceSettings } from "./types/appearance";
 import type { DiagnosticReport } from "./types/diagnostics";
 import type {
   DashboardState,
@@ -59,6 +73,8 @@ export default function App() {
   const [docHidden, setDocHidden] = useState(() =>
     typeof document !== "undefined" ? document.hidden : false
   );
+  const [appearance, setAppearance] = useState<AppearanceSettings>(DEFAULT_APPEARANCE_SETTINGS);
+  const bgLayerRef = useRef<BackgroundLayerHandle | null>(null);
   const toastRef = useRef<ToastHostHandle | null>(null);
   const coldStartRecordedRef = useRef(false);
   const dashboardInFlightRef = useRef(false);
@@ -147,6 +163,12 @@ export default function App() {
     sharedInFlightRef.current = task;
     return task;
   }, [applyShareStatus, runDiagnosticsScan]);
+
+  useEffect(() => {
+    void getAppearanceSettings()
+      .then((loaded) => setAppearance(normalizeAppearanceSettings(loaded)))
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     const onVisChange = () => setDocHidden(document.hidden);
@@ -311,11 +333,20 @@ export default function App() {
   }, []);
   const handleCloseUpdater = useCallback(() => setUpdateModalOpen(false), []);
   const handleNavigateProjects = useCallback(() => setPage("projects"), []);
+  const releaseBackgroundVideo = useCallback(() => {
+    bgLayerRef.current?.releaseMedia();
+  }, []);
 
   const currentAppVersion = dashboard?.appVersion || "";
+  const customBgActive = isCustomBackgroundActive(appearance);
+  const appearanceCssVars = buildAppearanceCssVars(appearance) as CSSProperties;
 
   return (
-    <div className="app-shell">
+    <div
+      className={`app-shell ${customBgActive ? "has-custom-bg" : ""}`}
+      style={appearanceCssVars}
+    >
+      <BackgroundLayer ref={bgLayerRef} settings={appearance} windowActive={isWindowActive} />
       <Sidebar
         activePage={page}
         onSelect={setPage}
@@ -401,6 +432,9 @@ export default function App() {
                   onRefreshDashboard={refreshDashboard}
                   onOpenUpdater={handleOpenUpdater}
                   onNavigateProjects={handleNavigateProjects}
+                  appearance={appearance}
+                  onAppearanceChange={setAppearance}
+                  onReleaseBackgroundVideo={releaseBackgroundVideo}
                   onNotify={notify}
                 />
               )}

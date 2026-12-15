@@ -1,4 +1,8 @@
 import type {
+  AppearanceSettings,
+  AppearanceSettingsInput,
+} from "../types/appearance";
+import type {
   DiagnosticCheckID,
   DiagnosticHealResult,
   DiagnosticReport,
@@ -115,6 +119,10 @@ interface WailsAppBindings {
   GetDefaultProjectsDir(): Promise<string>;
   CreateProject(req: CreateProjectRequest): Promise<CreateProjectResult>;
   CancelProjectCreate(): Promise<void>;
+  GetAppearanceSettings(): Promise<AppearanceSettings>;
+  SelectBackgroundMedia(): Promise<AppearanceSettings>;
+  UpdateAppearanceSettings(input: AppearanceSettingsInput): Promise<AppearanceSettings>;
+  ResetAppearanceSettings(): Promise<AppearanceSettings>;
 }
 
 interface WailsRuntime {
@@ -273,6 +281,72 @@ export async function resetPHPExtensionsToDefault(): Promise<PHPExtensionsResetR
   if (typeof fn !== "function") {
     throw new Error(
       "Runtime Wails belum siap untuk mereset ekstensi PHP. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn();
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Loads persisted appearance and custom background settings via Wails IPC. */
+export async function getAppearanceSettings(): Promise<AppearanceSettings> {
+  const fn =
+    typeof window !== "undefined" ? window.go?.main?.App?.GetAppearanceSettings : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk membaca pengaturan tampilan. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn();
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Opens the native media picker dialog to set a custom background photo or video. */
+export async function selectBackgroundMedia(): Promise<AppearanceSettings> {
+  const fn =
+    typeof window !== "undefined" ? window.go?.main?.App?.SelectBackgroundMedia : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk memilih media latar. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn();
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Updates appearance sliders, fit mode, or switches back to default solid background. */
+export async function updateAppearanceSettings(
+  input: AppearanceSettingsInput
+): Promise<AppearanceSettings> {
+  const fn =
+    typeof window !== "undefined" ? window.go?.main?.App?.UpdateAppearanceSettings : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk menyimpan pengaturan tampilan. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(input);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Resets appearance settings to solid defaults and clears local background media files. */
+export async function resetAppearanceSettings(): Promise<AppearanceSettings> {
+  const fn =
+    typeof window !== "undefined" ? window.go?.main?.App?.ResetAppearanceSettings : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk mereset pengaturan tampilan. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
     );
   }
   try {
