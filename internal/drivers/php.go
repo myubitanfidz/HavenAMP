@@ -408,6 +408,11 @@ func (d *PHPDriver) setLastError(msg string) {
     d.mu.Unlock()
 }
 
+// ActiveDir returns the resolved active PHP binary directory.
+func (d *PHPDriver) ActiveDir() string {
+    return d.activePHPDir()
+}
+
 func (d *PHPDriver) activePHPDir() string {
     if d.cfg.VersionDir != "" {
         return d.cfg.VersionDir

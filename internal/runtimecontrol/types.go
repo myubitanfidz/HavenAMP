@@ -30,6 +30,15 @@ type PHPExtensionToggleResult struct {
 	Message         string `json:"message"`
 }
 
+// PHPExtensionsResetResult reports the outcome of resetting php.ini extensions to HavenAMP defaults.
+type PHPExtensionsResetResult struct {
+	EnabledExtensions  []string `json:"enabledExtensions"`
+	DisabledExtensions []string `json:"disabledExtensions"`
+	Verified           bool     `json:"verified"`
+	RestartRequired    bool     `json:"restartRequired"`
+	Message            string   `json:"message"`
+}
+
 // IsSafeExtensionName validates a canonical PHP extension identifier before matching it against ext/*.dll or php.ini.
 // It rejects empty values, path separators, whitespace, and INI control characters.
 func IsSafeExtensionName(name string) bool {

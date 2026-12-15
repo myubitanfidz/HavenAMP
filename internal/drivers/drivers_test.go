@@ -16,6 +16,7 @@ import (
     "time"
 
     "havenamp/internal/core"
+    "havenamp/internal/runtimecontrol"
 )
 
 // Pastikan seluruh driver memenuhi kontrak ServiceDriver saat kompilasi.
@@ -628,5 +629,49 @@ func TestNginxCheckPortBeforeStartAndHTTPSVHostDetection(t *testing.T) {
     }
     if pce.Info.Port != busyPort || pce.Info.PID != os.Getpid() || pce.Info.SuggestedPort <= 0 {
         t.Fatalf("detail PortConflictError tidak lengkap: %+v", pce.Info)
+    }
+}
+
+func TestNginxDriverReloadAndRestartBlockedWhenConfigInvalid(t *testing.T) {
+    paths := NewRuntimePaths(filepath.Join(t.TempDir(), "runtime"))
+    if err := ensureDirs(paths.NginxDir(), paths.TmpDir); err != nil {
+        t.Fatalf("ensureDirs: %v", err)
+    }
+    if err := os.WriteFile(paths.NginxBinary(), []byte("stub"), 0o644); err != nil {
+        t.Fatalf("WriteFile nginx.exe: %v", err)
+    }
+
+    pm, err := core.NewProcessManager(filepath.Join(paths.TmpDir, "pids.json"))
+    if err != nil {
+        t.Fatalf("NewProcessManager: %v", err)
+    }
+
+    drv := NewNginxDriver(pm, NginxConfig{
+        Paths:    paths,
+        HTTPPort: 18081,
+    })
+    drv.validateConfigFn = func(ctx context.Context) (runtimecontrol.NginxValidationResult, error) {
+        return runtimecontrol.NginxValidationResult{
+            Valid:        false,
+            Output:       `nginx: [emerg] unexpected end of file in C:\HavenAMP\runtime\etc\nginx\sites-enabled\app.conf:18`,
+            ErrorFile:    `C:\HavenAMP\runtime\etc\nginx\sites-enabled\app.conf`,
+            ErrorLine:    18,
+            ErrorMessage: "unexpected end of file",
+        }, nil
+    }
+
+    err = drv.TestConfig()
+    var cfgErr *runtimecontrol.NginxConfigError
+    if !errors.As(err, &cfgErr) {
+        t.Fatalf("TestConfig seharusnya mengembalikan *NginxConfigError, dapat: %v", err)
+    }
+    if cfgErr.Result.ErrorLine != 18 || !strings.Contains(cfgErr.Error(), "app.conf:18") {
+        t.Fatalf("detail NginxConfigError tidak sesuai: %+v", cfgErr)
+    }
+
+    // Restart harus gagal di gate TestConfig sebelum menyentuh Stop/Start.
+    err = drv.Restart()
+    if !errors.As(err, &cfgErr) {
+        t.Fatalf("Restart seharusnya tertahan oleh gate TestConfig (*NginxConfigError), dapat: %v", err)
     }
 }

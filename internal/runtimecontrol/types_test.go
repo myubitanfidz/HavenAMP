@@ -75,4 +75,27 @@ func TestRuntimeControlJSONContract(t *testing.T) {
 			t.Errorf("PHPExtensionToggleResult JSON missing %s; got %s", token, string(rawToggle))
 		}
 	}
+
+	resetRes := PHPExtensionsResetResult{
+		EnabledExtensions:  []string{"curl", "mbstring"},
+		DisabledExtensions: []string{"xdebug"},
+		Verified:           true,
+		RestartRequired:    false,
+		Message:            "Ekstensi PHP dikembalikan ke default",
+	}
+	rawReset, err := json.Marshal(resetRes)
+	if err != nil {
+		t.Fatalf("json.Marshal(PHPExtensionsResetResult) failed: %v", err)
+	}
+	for _, token := range []string{
+		`"enabledExtensions":["curl","mbstring"]`,
+		`"disabledExtensions":["xdebug"]`,
+		`"verified":true`,
+		`"restartRequired":false`,
+		`"message":"Ekstensi PHP dikembalikan ke default"`,
+	} {
+		if !strings.Contains(string(rawReset), token) {
+			t.Errorf("PHPExtensionsResetResult JSON missing %s; got %s", token, string(rawReset))
+		}
+	}
 }

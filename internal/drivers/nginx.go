@@ -11,6 +11,7 @@ import (
     "time"
 
     "havenamp/internal/core"
+    "havenamp/internal/runtimecontrol"
 )
 
 const (
@@ -76,8 +77,9 @@ type NginxConfig struct {
 
 // NginxDriver mengelola siklus hidup Nginx di Windows beserta konfigurasi portabelnya.
 type NginxDriver struct {
-    pm  *core.ProcessManager
-    cfg NginxConfig
+    pm               *core.ProcessManager
+    cfg              NginxConfig
+    validateConfigFn func(ctx context.Context) (runtimecontrol.NginxValidationResult, error)
 }
 
 // NewNginxDriver membuat driver Nginx dengan nilai bawaan aman jika field kosong.
@@ -172,25 +174,33 @@ func (d *NginxDriver) WriteConfig() error {
     return nil
 }
 
-// TestConfig menjalankan nginx -t untuk mencegah kegagalan saat start atau reload.
-func (d *NginxDriver) TestConfig() error {
+// ValidateConfig menjalankan `nginx -t` dan mengembalikan hasil terstruktur tanpa menghentikan layanan aktif.
+func (d *NginxDriver) ValidateConfig(ctx context.Context) (runtimecontrol.NginxValidationResult, error) {
     if !d.IsInstalled() {
-        return fmt.Errorf("binary Nginx tidak ditemukan di %s", d.cfg.Paths.NginxBinary())
+        return runtimecontrol.NginxValidationResult{}, fmt.Errorf("binary Nginx tidak ditemukan di %s", d.cfg.Paths.NginxBinary())
     }
+    if d.validateConfigFn != nil {
+        return d.validateConfigFn(ctx)
+    }
+    return runtimecontrol.ValidateNginxConfig(
+        ctx,
+        d.cfg.Paths.NginxBinary(),
+        d.cfg.Paths.Root,
+        d.cfg.Paths.NginxConfFile(),
+    )
+}
 
-    ctx, cancel := context.WithTimeout(context.Background(), defaultCmdTimeout)
+// TestConfig menjalankan nginx -t untuk mencegah kegagalan saat start, reload, atau restart.
+func (d *NginxDriver) TestConfig() error {
+    ctx, cancel := context.WithTimeout(context.Background(), runtimecontrol.DefaultCommandTimeout)
     defer cancel()
 
-    out, err := runHiddenCommand(
-        ctx,
-        d.cfg.Paths.NginxDir(),
-        d.cfg.Paths.NginxBinary(),
-        "-p", toForwardSlash(d.cfg.Paths.Root),
-        "-c", toForwardSlash(d.cfg.Paths.NginxConfFile()),
-        "-t",
-    )
+    res, err := d.ValidateConfig(ctx)
     if err != nil {
-        return fmt.Errorf("konfigurasi Nginx tidak valid: %s (%w)", out, err)
+        return err
+    }
+    if !res.Valid {
+        return &runtimecontrol.NginxConfigError{Result: res}
     }
     return nil
 }
@@ -288,6 +298,17 @@ func (d *NginxDriver) Reload() error {
         return fmt.Errorf("gagal reload Nginx (%s): %w", out, err)
     }
     return nil
+}
+
+// Restart memvalidasi konfigurasi lebih dulu agar Nginx yang aktif tidak dimatikan bila sintaks rusak.
+func (d *NginxDriver) Restart() error {
+    if err := d.TestConfig(); err != nil {
+        return err
+    }
+    if err := d.Stop(); err != nil {
+        return err
+    }
+    return d.Start()
 }
 
 func (d *NginxDriver) Status() ServiceStatus {
