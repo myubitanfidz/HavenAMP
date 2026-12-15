@@ -2,7 +2,8 @@ import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react"
 import { Sidebar } from "./components/Sidebar";
 import { ToastHost, type ToastHostHandle, type ToastTone } from "./components/ToastHost";
 import { UpdateModal } from "./components/UpdateModal";
-import { formatError, havenampApi, subscribeWailsEvent } from "./lib/wailsBridge";
+import { formatError, havenampApi, runDiagnostics, subscribeWailsEvent } from "./lib/wailsBridge";
+import type { DiagnosticReport } from "./types/diagnostics";
 import type {
   DashboardState,
   NavPage,
@@ -20,6 +21,9 @@ const DatabaseView = lazy(() =>
 );
 const LogsPortsView = lazy(() =>
   import("./views/LogsPortsView").then((m) => ({ default: m.LogsPortsView }))
+);
+const DiagnosticsView = lazy(() =>
+  import("./components/DiagnosticsView").then((m) => ({ default: m.DiagnosticsView }))
 );
 const SettingsView = lazy(() =>
   import("./views/SettingsView").then((m) => ({ default: m.SettingsView }))
@@ -48,6 +52,9 @@ export default function App() {
   const [droppedSQLPath, setDroppedSQLPath] = useState<string | null>(null);
   const [droppedZipPath, setDroppedZipPath] = useState<string | null>(null);
   const [coldStartMs, setColdStartMs] = useState<number | null>(null);
+  const [diagnosticsReport, setDiagnosticsReport] = useState<DiagnosticReport | null>(null);
+  const [diagnosticsScanning, setDiagnosticsScanning] = useState(false);
+  const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
   const [windowVisible, setWindowVisible] = useState(true);
   const [docHidden, setDocHidden] = useState(() =>
     typeof document !== "undefined" ? document.hidden : false
@@ -59,6 +66,8 @@ export default function App() {
   const lastShareJsonRef = useRef("");
   const sharedInFlightRef = useRef<Promise<void> | null>(null);
   const sharedLoadedRef = useRef(false);
+  const diagnosticsInFlightRef = useRef<Promise<void> | null>(null);
+  const diagnosticsBgRanRef = useRef(false);
   const wasInactiveRef = useRef(false);
 
   const isWindowActive = windowVisible && !docHidden;
@@ -78,6 +87,34 @@ export default function App() {
     lastShareJsonRef.current = serialized;
     setShareStatus(next);
   }, []);
+
+  const runDiagnosticsScan = useCallback(
+    async (silent = false) => {
+      if (diagnosticsInFlightRef.current) {
+        return diagnosticsInFlightRef.current;
+      }
+      setDiagnosticsScanning(true);
+      setDiagnosticsError(null);
+      const task = (async () => {
+        try {
+          const report = await runDiagnostics();
+          setDiagnosticsReport(report);
+        } catch (err) {
+          const msg = formatError(err);
+          setDiagnosticsError(msg);
+          if (!silent) {
+            notify("err", msg);
+          }
+        } finally {
+          setDiagnosticsScanning(false);
+          diagnosticsInFlightRef.current = null;
+        }
+      })();
+      diagnosticsInFlightRef.current = task;
+      return task;
+    },
+    [notify]
+  );
 
   const refreshSharedState = useCallback(async () => {
     if (sharedInFlightRef.current) {
@@ -100,12 +137,16 @@ export default function App() {
       }
       sharedLoadedRef.current = true;
       setSharedLoaded(true);
+      if (!diagnosticsBgRanRef.current) {
+        diagnosticsBgRanRef.current = true;
+        void runDiagnosticsScan(true);
+      }
     })().finally(() => {
       sharedInFlightRef.current = null;
     });
     sharedInFlightRef.current = task;
     return task;
-  }, [applyShareStatus]);
+  }, [applyShareStatus, runDiagnosticsScan]);
 
   useEffect(() => {
     const onVisChange = () => setDocHidden(document.hidden);
@@ -279,6 +320,7 @@ export default function App() {
         activePage={page}
         onSelect={setPage}
         dashboard={dashboard}
+        diagnosticStatus={diagnosticsReport?.overallStatus ?? null}
         appVersion={currentAppVersion}
         coldStartMs={coldStartMs}
         onToggleMinimizeToTray={handleToggleMinimizeToTray}
@@ -334,6 +376,17 @@ export default function App() {
               )}
               {page === "logs" && (
                 <LogsPortsView onNotify={notify} windowVisible={isWindowActive} />
+              )}
+              {page === "diagnostics" && (
+                <DiagnosticsView
+                  report={diagnosticsReport}
+                  scanning={diagnosticsScanning}
+                  scanError={diagnosticsError}
+                  onScan={() => runDiagnosticsScan(false)}
+                  onReportChange={setDiagnosticsReport}
+                  onRefreshDashboard={refreshDashboard}
+                  onNotify={notify}
+                />
               )}
               {page === "settings" && (
                 <SettingsView

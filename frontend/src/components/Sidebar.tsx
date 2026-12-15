@@ -1,4 +1,5 @@
 import { memo } from "react";
+import type { DiagnosticStatus } from "../types/diagnostics";
 import type { DashboardState, NavPage } from "../types/havenamp";
 import { HavenAMPLogo } from "./HavenAMPLogo";
 
@@ -6,6 +7,7 @@ interface SidebarProps {
   activePage: NavPage;
   onSelect: (page: NavPage) => void;
   dashboard: DashboardState | null;
+  diagnosticStatus?: DiagnosticStatus | null;
   appVersion?: string;
   coldStartMs: number | null;
   onToggleMinimizeToTray: (enabled: boolean) => void;
@@ -18,6 +20,7 @@ const NAV_ITEMS: Array<{ id: NavPage; label: string }> = [
   { id: "projects", label: "Projects" },
   { id: "database", label: "Database" },
   { id: "logs", label: "Logs & Ports" },
+  { id: "diagnostics", label: "Diagnostik" },
   { id: "settings", label: "Settings" },
 ];
 
@@ -25,6 +28,7 @@ export const Sidebar = memo(function Sidebar({
   activePage,
   onSelect,
   dashboard,
+  diagnosticStatus,
   appVersion,
   coldStartMs,
   onToggleMinimizeToTray,
@@ -79,6 +83,9 @@ export const Sidebar = memo(function Sidebar({
                 : item.id === "home"
                   ? `${runningCount}/${totalServices}`
                   : null;
+            const showDiagDot =
+              item.id === "diagnostics" &&
+              (diagnosticStatus === "warning" || diagnosticStatus === "critical");
 
             return (
               <button
@@ -88,8 +95,42 @@ export const Sidebar = memo(function Sidebar({
                 aria-current={isActive ? "page" : undefined}
                 onClick={() => onSelect(item.id)}
               >
-                <span>{item.label}</span>
-                {badge !== null && <span className="nav-badge">{badge}</span>}
+                <span className="nav-item-label">
+                  {item.id === "diagnostics" ? (
+                    <svg
+                      className="nav-item-icon"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+                      <path d="M7.5 12h2l1.5-3 2 6 1.5-3h2" />
+                    </svg>
+                  ) : null}
+                  <span>{item.label}</span>
+                </span>
+                {badge !== null ? <span className="nav-badge">{badge}</span> : null}
+                {showDiagDot ? (
+                  <span
+                    className={`diag-nav-dot diag-nav-dot-${diagnosticStatus}`}
+                    aria-label={
+                      diagnosticStatus === "critical"
+                        ? "Diagnostik kritis"
+                        : "Diagnostik peringatan"
+                    }
+                    title={
+                      diagnosticStatus === "critical"
+                        ? "Status diagnostik: Tindakan diperlukan"
+                        : "Status diagnostik: Perlu perhatian"
+                    }
+                  />
+                ) : null}
               </button>
             );
           })}

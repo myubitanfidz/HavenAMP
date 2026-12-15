@@ -1,4 +1,4 @@
-export type NavPage = "home" | "projects" | "database" | "logs" | "settings";
+export type NavPage = "home" | "projects" | "database" | "logs" | "diagnostics" | "settings";
 
 export interface PortsConfig {
   http: number;
