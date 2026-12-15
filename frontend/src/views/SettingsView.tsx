@@ -10,6 +10,8 @@ import {
   useState,
 } from "react";
 import { HavenAMPLogo } from "../components/HavenAMPLogo";
+import { NginxConfigCheckCard } from "../components/NginxConfigCheckCard";
+import { PHPExtensionsPanel } from "../components/PHPExtensionsPanel";
 import { PortConflictBanner } from "../components/PortConflictBanner";
 import { formatError, havenampApi, subscribeWailsEvent } from "../lib/wailsBridge";
 import type {
@@ -162,7 +164,7 @@ export const SettingsView = memo(function SettingsView({
 }: SettingsViewProps) {
   const rawVer = (appVersion || "").trim().replace(/^v/i, "");
   const versionLabel = rawVer ? `v${rawVer}` : "...";
-  const [tab, setTab] = useState<"general" | "modules">("general");
+  const [tab, setTab] = useState<"general" | "runtime" | "modules">("general");
   const [form, setForm] = useState<SettingsPayload>(DEFAULT_FORM);
   const [phpQuickForm, setPhpQuickForm] = useState<PHPQuickConfig>(DEFAULT_PHP_QUICK);
   const [conflicts, setConflicts] = useState<PortConflictInfo[]>([]);
@@ -383,6 +385,15 @@ export const SettingsView = memo(function SettingsView({
             <button
               type="button"
               role="tab"
+              aria-selected={tab === "runtime"}
+              className={`tab-btn ${tab === "runtime" ? "active" : ""}`}
+              onClick={() => setTab("runtime")}
+            >
+              Kontrol Runtime
+            </button>
+            <button
+              type="button"
+              role="tab"
               aria-selected={tab === "modules"}
               className={`tab-btn ${tab === "modules" ? "active" : ""}`}
               onClick={() => setTab("modules")}
@@ -427,6 +438,14 @@ export const SettingsView = memo(function SettingsView({
             onNotify={onNotify}
           />
         </Suspense>
+      ) : tab === "runtime" ? (
+        <div className="section-group">
+          <NginxConfigCheckCard onNotify={onNotify} />
+          <PHPExtensionsPanel
+            onRefreshDashboard={onRefreshDashboard}
+            onNotify={onNotify}
+          />
+        </div>
       ) : (
         <div className="section-group">
           <PortConflictBanner

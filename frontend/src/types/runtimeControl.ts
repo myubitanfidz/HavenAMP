@@ -21,3 +21,11 @@ export interface PHPExtensionToggleResult {
   restartRequired: boolean;
   message: string;
 }
+
+export interface PHPExtensionsResetResult {
+  enabledExtensions: string[];
+  disabledExtensions: string[];
+  verified: boolean;
+  restartRequired: boolean;
+  message: string;
+}

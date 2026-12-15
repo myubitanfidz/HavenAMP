@@ -21,6 +21,7 @@ import (
     "havenamp/internal/db"
     "havenamp/internal/diagnostics"
     "havenamp/internal/drivers"
+    "havenamp/internal/runtimecontrol"
     "havenamp/internal/setup"
     "havenamp/internal/share"
     "havenamp/internal/ssl"
@@ -60,6 +61,7 @@ type App struct {
     opMu            sync.Mutex   // menserialisasi operasi mutasi berat (lifecycle layanan, konfigurasi, ZIP, PHP switch, vhost/hosts)
     updateMu        sync.Mutex   // mencegah dua proses unduh/staging pembaruan berjalan bersamaan tanpa memblokir opMu
     diagHealMu      sync.Mutex   // menolak klik ganda atau perbaikan diagnostik serentak
+    phpExtMu        sync.Mutex   // menolak mutasi ekstensi php.ini serentak
     runtimeRoot     string
     trayIconData    []byte
     paths           drivers.RuntimePaths
@@ -82,6 +84,8 @@ type App struct {
     runHostsHelper  func(ctx context.Context, helperExePath string, tmpDir string, domains []string) error
     updateClientFn  func() *updater.Client
     diagEngineFn    func(s appSnapshot) *diagnostics.Engine
+    nginxValidateFn func(ctx context.Context, s appSnapshot) (runtimecontrol.NginxValidationResult, error)
+    phpExtMgrFn     func(s appSnapshot) *runtimecontrol.PHPExtensionManager
     createMu        sync.Mutex
     createCancel    context.CancelFunc
 }

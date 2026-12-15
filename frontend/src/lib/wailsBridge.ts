@@ -4,6 +4,12 @@ import type {
   DiagnosticReport,
 } from "../types/diagnostics";
 import type {
+  NginxValidationResult,
+  PHPExtensionInfo,
+  PHPExtensionToggleResult,
+  PHPExtensionsResetResult,
+} from "../types/runtimeControl";
+import type {
   ActionResult,
   AppConfig,
   CreateProjectRequest,
@@ -41,6 +47,10 @@ interface WailsAppBindings {
   RunFirstTimeSetup(): Promise<SetupReport>;
   RunDiagnostics(): Promise<DiagnosticReport>;
   RunDiagnosticSelfHeal(checkId: DiagnosticCheckID): Promise<DiagnosticHealResult>;
+  ValidateNginxConfig(): Promise<NginxValidationResult>;
+  ListPHPExtensions(): Promise<PHPExtensionInfo[]>;
+  SetPHPExtensionEnabled(name: string, enabled: boolean): Promise<PHPExtensionToggleResult>;
+  ResetPHPExtensionsToDefault(): Promise<PHPExtensionsResetResult>;
   StartAllServices(): Promise<ActionResult>;
   StopAllServices(): Promise<ActionResult>;
   StartService(serviceId: string): Promise<void>;
@@ -201,6 +211,72 @@ export async function runDiagnosticSelfHeal(
   }
   try {
     return await fn(checkId);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Runs `nginx -t` pre-validation via Wails IPC without interrupting active Nginx. */
+export async function validateNginxConfig(): Promise<NginxValidationResult> {
+  const fn = typeof window !== "undefined" ? window.go?.main?.App?.ValidateNginxConfig : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk memvalidasi konfigurasi Nginx. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn();
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Lists PHP extensions discovered in ext/ along with php.ini and `php -m` status. */
+export async function listPHPExtensions(): Promise<PHPExtensionInfo[]> {
+  const fn = typeof window !== "undefined" ? window.go?.main?.App?.ListPHPExtensions : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk membaca daftar ekstensi PHP. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    const res = await fn();
+    return Array.isArray(res) ? res : [];
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Enables or disables one PHP extension in php.ini with `php -m` verification and auto-rollback. */
+export async function setPHPExtensionEnabled(
+  name: string,
+  enabled: boolean
+): Promise<PHPExtensionToggleResult> {
+  const fn =
+    typeof window !== "undefined" ? window.go?.main?.App?.SetPHPExtensionEnabled : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk mengubah ekstensi PHP. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(name, enabled);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Resets php.ini extension directives to HavenAMP defaults with `php -m` verification and auto-rollback. */
+export async function resetPHPExtensionsToDefault(): Promise<PHPExtensionsResetResult> {
+  const fn =
+    typeof window !== "undefined" ? window.go?.main?.App?.ResetPHPExtensionsToDefault : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk mereset ekstensi PHP. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn();
   } catch (err) {
     throw new Error(formatError(err));
   }

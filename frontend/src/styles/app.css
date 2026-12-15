@@ -2513,3 +2513,239 @@ dialog.project-modal {
     align-items: flex-start;
   }
 }
+
+/* Runtime Control */
+.rc-panel {
+  min-width: 0;
+}
+
+.rc-action-btn {
+  transition:
+    transform 150ms var(--ease-out),
+    background-color var(--dur-fast) ease-out,
+    border-color var(--dur-fast) ease-out,
+    opacity var(--dur-fast) ease-out;
+}
+
+.rc-action-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.rc-result-box {
+  min-height: 60px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.rc-placeholder {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.rc-valid-box,
+.rc-error-box {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: 12px 14px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+}
+
+.rc-valid-box {
+  background: var(--success-soft);
+  border-color: var(--success-border);
+}
+
+.rc-error-box {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+}
+
+.rc-valid-head,
+.rc-error-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.rc-valid-text {
+  font-size: 13px;
+  color: var(--success-text);
+}
+
+.rc-error-msg {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--danger-text);
+  overflow-wrap: anywhere;
+}
+
+.rc-mono-output {
+  margin: 0;
+  padding: 8px 10px;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.rc-ext-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.rc-restart-banner {
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.rc-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.rc-search-wrap {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.rc-filter-bar {
+  flex-shrink: 0;
+}
+
+.rc-ext-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.rc-ext-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+
+.rc-ext-row:last-child {
+  border-bottom: none;
+}
+
+.rc-ext-meta {
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.rc-ext-name-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.rc-ext-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.rc-ext-dll {
+  font-size: 11.5px;
+}
+
+.rc-ext-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.rc-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 38px;
+  height: 22px;
+  padding: 2px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-elevated);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.rc-switch.on {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.rc-switch:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.rc-switch-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: var(--radius-pill);
+  background: #ffffff;
+  transform: translateX(0);
+}
+
+.rc-switch.on .rc-switch-thumb {
+  transform: translateX(16px);
+}
+
+.rc-ext-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.rc-ext-skeleton-row {
+  height: 44px;
+  border-radius: var(--radius-control);
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+}
+
+.rc-dialog-copy {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .rc-switch {
+    transition:
+      background-color 160ms var(--ease-out),
+      border-color 160ms var(--ease-out);
+  }
+
+  .rc-switch-thumb {
+    transition: transform 160ms var(--ease-out);
+  }
+}
