@@ -16,6 +16,7 @@ import (
 
     wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
+    "havenamp/internal/appearance"
     "havenamp/internal/config"
     "havenamp/internal/core"
     "havenamp/internal/db"
@@ -62,6 +63,8 @@ type App struct {
     updateMu        sync.Mutex   // mencegah dua proses unduh/staging pembaruan berjalan bersamaan tanpa memblokir opMu
     diagHealMu      sync.Mutex   // menolak klik ganda atau perbaikan diagnostik serentak
     phpExtMu        sync.Mutex   // menolak mutasi ekstensi php.ini serentak
+    appearanceMu    sync.Mutex   // menserialisasi mutasi berkas latar dan settings tampilan
+    bgDialogOpen    atomic.Bool
     runtimeRoot     string
     trayIconData    []byte
     paths           drivers.RuntimePaths
@@ -75,6 +78,7 @@ type App struct {
     vhostGen        *vhost.NginxGenerator
     sslMgr          *ssl.Manager
     shareMgr        *share.Manager
+    appearanceMgr   *appearance.Manager
     tray            *sys.Tray
     quitting        atomic.Bool
     initErr         error
@@ -86,6 +90,7 @@ type App struct {
     diagEngineFn    func(s appSnapshot) *diagnostics.Engine
     nginxValidateFn func(ctx context.Context, s appSnapshot) (runtimecontrol.NginxValidationResult, error)
     phpExtMgrFn     func(s appSnapshot) *runtimecontrol.PHPExtensionManager
+    pickBgMediaFn   func(ctx context.Context) (string, error)
     createMu        sync.Mutex
     createCancel    context.CancelFunc
 }
@@ -175,6 +180,7 @@ func (a *App) startup(ctx context.Context) {
 
     go a.runPostStartupTasks(ctx, pm, paths)
     go a.runUpdaterTempCleanup(ctx, paths.LogsDir, defaultUpdaterCleanupDelay)
+    go a.runAppearanceOrphanSweep(ctx)
 }
 
 func (a *App) runUpdaterTempCleanup(ctx context.Context, logsDir string, delay time.Duration) {
@@ -318,6 +324,7 @@ func (a *App) SetMinimizeToTray(enabled bool) error {
 
 func (a *App) initializeLocked() error {
     a.paths = drivers.NewRuntimePaths(a.runtimeRoot)
+    a.appearanceMgr = appearance.NewManager(a.paths.DataDir)
 
     cfgPath := filepath.Join(a.paths.Root, "config", "app.json")
     cfg, err := config.Load(cfgPath)
