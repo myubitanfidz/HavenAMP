@@ -128,7 +128,7 @@ declare global {
 }
 
 function getApp(): WailsAppBindings {
-  const app = window.go?.main?.App;
+  const app = typeof window !== "undefined" ? window.go?.main?.App : undefined;
   if (!app) {
     throw new Error("Binding backend Wails tidak tersedia. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.");
   }
@@ -171,4 +171,37 @@ export function formatError(err: unknown): string {
     return err;
   }
   return "Terjadi kesalahan yang tidak diketahui";
+}
+
+/** Runs all system diagnostic checks via Wails IPC with a safe runtime fallback. */
+export async function runDiagnostics(): Promise<DiagnosticReport> {
+  const fn = typeof window !== "undefined" ? window.go?.main?.App?.RunDiagnostics : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk menjalankan diagnostik. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn();
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Runs targeted self-heal for one diagnostic check via Wails IPC with a safe runtime fallback. */
+export async function runDiagnosticSelfHeal(
+  checkId: DiagnosticCheckID
+): Promise<DiagnosticHealResult> {
+  const fn =
+    typeof window !== "undefined" ? window.go?.main?.App?.RunDiagnosticSelfHeal : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk menjalankan perbaikan otomatis. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(checkId);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
 }
