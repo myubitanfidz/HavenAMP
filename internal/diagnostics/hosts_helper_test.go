@@ -1,9 +1,13 @@
 package diagnostics
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"havenamp/internal/vhost"
 )
 
 func TestEvaluateHostsAndHelper(t *testing.T) {
@@ -129,5 +133,90 @@ func TestProbeHostsAndHelperPEValidation(t *testing.T) {
 	resMissing := ProbeHostsAndHelper(filepath.Join(tmp, "missing.exe"), hostsFile, []string{"portal.test"})
 	if resMissing.Status != StatusCritical || resMissing.CanSelfHeal {
 		t.Fatalf("ProbeHostsAndHelper missing PE = status %q canSelfHeal=%v, want critical/false", resMissing.Status, resMissing.CanSelfHeal)
+	}
+}
+
+func TestHostsHelperSelfHealDeduplicatesUnmanagedEntries(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	helperPath := filepath.Join(tmp, "havenamp-hosts.exe")
+	if err := os.WriteFile(helperPath, []byte("MZ\x90\x00stub-pe"), 0o644); err != nil {
+		t.Fatalf("WriteFile helper: %v", err)
+	}
+
+	hostsPath := filepath.Join(tmp, "hosts")
+	initialHosts := strings.Join([]string{
+		"# Windows default",
+		"127.0.0.1\tlocalhost",
+		"127.0.0.1   ayyubitanfidz.test",
+		"127.0.0.1   masyubi-web.test",
+		"127.0.0.1   db.test",
+		vhost.HostsBlockStart,
+		"127.0.0.1   db.test",
+		vhost.HostsBlockEnd,
+	}, "\r\n") + "\r\n"
+	if err := os.WriteFile(hostsPath, []byte(initialHosts), 0o644); err != nil {
+		t.Fatalf("WriteFile hosts: %v", err)
+	}
+
+	expectedDomains := []string{"db.test"}
+	engine := NewEngine(Deps{
+		Probes: map[CheckID]ProbeFunc{
+			CheckIDHostsHelper: func(ctx context.Context) (CheckItem, error) {
+				return ProbeHostsAndHelper(helperPath, hostsPath, expectedDomains), nil
+			},
+		},
+		Healers: map[CheckID]HealFunc{
+			CheckIDHostsHelper: func(ctx context.Context) (string, error) {
+				if err := vhost.SyncHostsFile(hostsPath, expectedDomains); err != nil {
+					return "", err
+				}
+				return "File hosts disinkronkan", nil
+			},
+		},
+	})
+
+	ctx := context.Background()
+	initial, err := engine.RunOne(ctx, CheckIDHostsHelper)
+	if err != nil {
+		t.Fatalf("RunOne awal gagal: %v", err)
+	}
+	if initial.Status != StatusWarning || !initial.CanSelfHeal {
+		t.Fatalf("status awal = (%q, canSelfHeal=%v), want (%q, true)", initial.Status, initial.CanSelfHeal, StatusWarning)
+	}
+	if !strings.Contains(strings.Join(initial.Details, "\n"), "db.test (2x)") {
+		t.Fatalf("detail awal seharusnya melaporkan db.test (2x), dapat: %v", initial.Details)
+	}
+
+	res, err := engine.SelfHeal(ctx, CheckIDHostsHelper)
+	if err != nil {
+		t.Fatalf("SelfHeal gagal: %v", err)
+	}
+	if !res.Healed {
+		t.Fatalf("SelfHeal.Healed = false, want true (msg=%q recheck=%+v)", res.Message, res.Recheck)
+	}
+	if res.Recheck.Status != StatusHealthy || res.Recheck.CanSelfHeal {
+		t.Fatalf("recheck setelah heal = (%q, canSelfHeal=%v), want (%q, false) details=%v", res.Recheck.Status, res.Recheck.CanSelfHeal, StatusHealthy, res.Recheck.Details)
+	}
+	for _, detail := range res.Recheck.Details {
+		if strings.Contains(strings.ToLower(detail), "duplikat") {
+			t.Fatalf("recheck tidak boleh masih memuat duplikat: %v", res.Recheck.Details)
+		}
+	}
+
+	rawAfter, err := os.ReadFile(hostsPath)
+	if err != nil {
+		t.Fatalf("ReadFile hosts setelah heal: %v", err)
+	}
+	parsed := ParseHostsContent(string(rawAfter))
+	if len(parsed["db.test"]) != 1 {
+		t.Fatalf("jumlah entri db.test setelah heal = %d (%v), want 1", len(parsed["db.test"]), parsed["db.test"])
+	}
+	for _, preserved := range []string{"ayyubitanfidz.test", "masyubi-web.test", "localhost"} {
+		ips := parsed[preserved]
+		if len(ips) != 1 || ips[0] != "127.0.0.1" {
+			t.Fatalf("entri %s tidak terjaga: %v", preserved, ips)
+		}
 	}
 }

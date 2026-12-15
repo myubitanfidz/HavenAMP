@@ -128,14 +128,16 @@ func HasManagedDomain(hostsPath string, domain string) bool {
     return false
 }
 
-// SyncHostsContent memperbarui hanya area di antara HostsBlockStart dan HostsBlockEnd
-// tanpa menyentuh entri manual pengguna di luar penanda.
+// SyncHostsContent memperbarui blok terkelola HavenAMP dan membersihkan entri loopback
+// duplikat di luar blok untuk domain yang sedang disinkronkan, tanpa menyentuh komentar,
+// localhost, maupun entri manual lain.
 func SyncHostsContent(existing string, domains []string) (string, error) {
     uniqueDomains, err := sanitizeDomainList(domains)
     if err != nil {
         return "", err
     }
 
+    lineEnding := detectLineEnding(existing)
     normalized := strings.ReplaceAll(existing, "\r\n", "\n")
     lines := stripLegacyHostsBlocks(strings.Split(normalized, "\n"))
 
@@ -169,13 +171,13 @@ func SyncHostsContent(existing string, domains []string) (string, error) {
 
     var updatedLines []string
     if startIdx != -1 {
-        before := lines[:startIdx]
-        after := lines[endIdx+1:]
+        before := deduplicateUnmanagedHostsLines(lines[:startIdx], uniqueDomains)
+        after := deduplicateUnmanagedHostsLines(lines[endIdx+1:], uniqueDomains)
         updatedLines = append(updatedLines, before...)
         updatedLines = append(updatedLines, managedLines...)
         updatedLines = append(updatedLines, after...)
     } else {
-        updatedLines = append(updatedLines, lines...)
+        updatedLines = append(updatedLines, deduplicateUnmanagedHostsLines(lines, uniqueDomains)...)
         if len(managedLines) > 0 {
             for len(updatedLines) > 0 && strings.TrimSpace(updatedLines[len(updatedLines)-1]) == "" {
                 updatedLines = updatedLines[:len(updatedLines)-1]
@@ -187,11 +189,96 @@ func SyncHostsContent(existing string, domains []string) (string, error) {
         }
     }
 
-    result := strings.TrimRight(strings.Join(updatedLines, "\r\n"), "\r\n")
+    result := strings.TrimRight(strings.Join(updatedLines, lineEnding), "\r\n")
     if result != "" {
-        result += "\r\n"
+        result += lineEnding
     }
     return result, nil
+}
+
+func detectLineEnding(existing string) string {
+    if strings.Contains(existing, "\r\n") {
+        return "\r\n"
+    }
+    if strings.Contains(existing, "\n") {
+        return "\n"
+    }
+    return "\r\n"
+}
+
+func deduplicateUnmanagedHostsLines(lines []string, managedDomains []string) []string {
+    if len(managedDomains) == 0 {
+        return lines
+    }
+    managedSet := make(map[string]struct{}, len(managedDomains))
+    for _, d := range managedDomains {
+        lower := strings.ToLower(strings.TrimSpace(d))
+        if lower == "" || lower == "localhost" {
+            continue
+        }
+        managedSet[lower] = struct{}{}
+    }
+    if len(managedSet) == 0 {
+        return lines
+    }
+
+    out := make([]string, 0, len(lines))
+    for _, line := range lines {
+        if cleaned, keep := deduplicateUnmanagedHostsLine(line, managedSet); keep {
+            out = append(out, cleaned)
+        }
+    }
+    return out
+}
+
+func deduplicateUnmanagedHostsLine(line string, managedSet map[string]struct{}) (string, bool) {
+    trimmed := strings.TrimSpace(line)
+    if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+        return line, true
+    }
+
+    codePart := line
+    commentPart := ""
+    if idx := strings.IndexByte(line, '#'); idx >= 0 {
+        codePart = line[:idx]
+        commentPart = strings.TrimSpace(line[idx:])
+    }
+
+    fields := strings.Fields(codePart)
+    if len(fields) < 2 {
+        return line, true
+    }
+
+    ip := fields[0]
+    if ip != "127.0.0.1" && ip != "::1" {
+        return line, true
+    }
+
+    kept := make([]string, 0, len(fields)-1)
+    removed := false
+    for _, host := range fields[1:] {
+        lower := strings.ToLower(host)
+        if lower != "localhost" {
+            if _, match := managedSet[lower]; match {
+                removed = true
+                continue
+            }
+        }
+        kept = append(kept, host)
+    }
+
+    if !removed {
+        return line, true
+    }
+    if len(kept) == 0 {
+        return "", false
+    }
+
+    rebuilt := ip + "   " + strings.Join(kept, " ")
+    if commentPart != "" {
+        rebuilt += " " + commentPart
+    }
+    return rebuilt, true
 }
 
 // SyncHostsFile membaca file hosts, membuat cadangan singkat (.havenamp.bak),

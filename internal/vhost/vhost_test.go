@@ -791,3 +791,139 @@ func TestRegistryCountAndNginxSyncAllNoOpWrite(t *testing.T) {
         t.Fatalf("SyncAll penghapusan stale ingin (true, nil), dapat (%v, %v)", changed, err)
     }
 }
+
+func TestSyncHostsContentDeduplicatesUnmanagedEntries(t *testing.T) {
+    t.Parallel()
+
+    tests := []struct {
+        name           string
+        existing       string
+        domains        []string
+        wantExact      string
+        wantContains   []string
+        wantNotContain []string
+        wantLineEnding string
+    }{
+        {
+            name: "duplikat db.test di luar blok dibersihkan tanpa sentuh domain lain",
+            existing: strings.Join([]string{
+                "# Komentar sistem",
+                "127.0.0.1\tlocalhost",
+                "127.0.0.1   ayyubitanfidz.test",
+                "127.0.0.1   masyubi-web.test",
+                "127.0.0.1   db.test",
+                HostsBlockStart,
+                "127.0.0.1   db.test",
+                HostsBlockEnd,
+            }, "\r\n") + "\r\n",
+            domains: []string{"db.test"},
+            wantExact: strings.Join([]string{
+                "# Komentar sistem",
+                "127.0.0.1\tlocalhost",
+                "127.0.0.1   ayyubitanfidz.test",
+                "127.0.0.1   masyubi-web.test",
+                HostsBlockStart,
+                "127.0.0.1   db.test",
+                HostsBlockEnd,
+            }, "\r\n") + "\r\n",
+            wantLineEnding: "\r\n",
+        },
+        {
+            name: "duplikat dengan komentar inline, tab campuran, uppercase, dan IPv6",
+            existing: strings.Join([]string{
+                "127.0.0.1\t  db.test   # lama",
+                "127.0.0.1   DB.TEST",
+                "::1\tdb.test",
+                "127.0.0.1   ayyubitanfidz.test",
+            }, "\r\n") + "\r\n",
+            domains: []string{"db.test"},
+            wantExact: strings.Join([]string{
+                "127.0.0.1   ayyubitanfidz.test",
+                "",
+                HostsBlockStart,
+                "127.0.0.1   db.test",
+                HostsBlockEnd,
+            }, "\r\n") + "\r\n",
+            wantLineEnding: "\r\n",
+        },
+        {
+            name: "baris multi-hostname hanya hapus domain terkelola dan jaga token lain",
+            existing: strings.Join([]string{
+                "127.0.0.1   keep.test db.test",
+                "::1\tkeep6.test\tDB.TEST # note",
+                "127.0.0.1 localhost db.test",
+            }, "\r\n") + "\r\n",
+            domains: []string{"db.test"},
+            wantContains: []string{
+                "127.0.0.1   keep.test\r\n",
+                "::1   keep6.test # note\r\n",
+                "127.0.0.1   localhost\r\n",
+                HostsBlockStart + "\r\n127.0.0.1   db.test\r\n" + HostsBlockEnd,
+            },
+            wantLineEnding: "\r\n",
+        },
+        {
+            name: "baris komentar dan non-loopback tidak disentuh",
+            existing: strings.Join([]string{
+                "# 127.0.0.1 db.test",
+                "192.168.1.50 db.test",
+            }, "\r\n") + "\r\n",
+            domains: []string{"db.test"},
+            wantExact: strings.Join([]string{
+                "# 127.0.0.1 db.test",
+                "192.168.1.50 db.test",
+                "",
+                HostsBlockStart,
+                "127.0.0.1   db.test",
+                HostsBlockEnd,
+            }, "\r\n") + "\r\n",
+            wantLineEnding: "\r\n",
+        },
+        {
+            name: "preservasi line ending LF",
+            existing: strings.Join([]string{
+                "127.0.0.1 localhost",
+                "127.0.0.1   db.test",
+            }, "\n") + "\n",
+            domains: []string{"db.test"},
+            wantExact: strings.Join([]string{
+                "127.0.0.1 localhost",
+                "",
+                HostsBlockStart,
+                "127.0.0.1   db.test",
+                HostsBlockEnd,
+            }, "\n") + "\n",
+            wantLineEnding: "\n",
+        },
+    }
+
+    for _, tc := range tests {
+        tc := tc
+        t.Run(tc.name, func(t *testing.T) {
+            t.Parallel()
+            got, err := SyncHostsContent(tc.existing, tc.domains)
+            if err != nil {
+                t.Fatalf("SyncHostsContent gagal: %v", err)
+            }
+            if tc.wantLineEnding == "\n" && strings.Contains(got, "\r\n") {
+                t.Fatalf("output seharusnya mempertahankan LF tanpa CRLF:\n%q", got)
+            }
+            if tc.wantLineEnding == "\r\n" && !strings.Contains(got, "\r\n") {
+                t.Fatalf("output seharusnya mempertahankan CRLF:\n%q", got)
+            }
+            if tc.wantExact != "" && got != tc.wantExact {
+                t.Fatalf("hasil tidak cocok:\ngot:\n%q\nwant:\n%q", got, tc.wantExact)
+            }
+            for _, sub := range tc.wantContains {
+                if !strings.Contains(got, sub) {
+                    t.Fatalf("hasil seharusnya memuat %q:\n%q", sub, got)
+                }
+            }
+            for _, sub := range tc.wantNotContain {
+                if strings.Contains(got, sub) {
+                    t.Fatalf("hasil tidak boleh memuat %q:\n%q", sub, got)
+                }
+            }
+        })
+    }
+}
