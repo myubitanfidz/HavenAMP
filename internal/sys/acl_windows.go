@@ -120,6 +120,17 @@ func RestrictTreeACL(dirPath string) error {
 	return errors.Join(errs...)
 }
 
+// SensitiveRuntimeDirs mengembalikan daftar direktori sensitif terurut di bawah runtimeRoot
+// yang dikunci ACL-nya oleh HavenAMP.
+func SensitiveRuntimeDirs(runtimeRoot string) []string {
+	cleanedRoot := filepath.Clean(strings.TrimSpace(runtimeRoot))
+	return []string{
+		filepath.Join(cleanedRoot, "config"),
+		filepath.Join(cleanedRoot, "etc", "ssl"),
+		filepath.Join(cleanedRoot, "etc", "ngrok"),
+	}
+}
+
 // HardenSensitiveRuntimePaths mengunci ACL pada direktori sensitif runtime HavenAMP
 // (config, etc/ssl, etc/ngrok) yang sudah ada di disk secara idempoten (aman untuk
 // fresh install maupun upgrade dari v1.5.0).
@@ -133,11 +144,7 @@ func HardenSensitiveRuntimePaths(runtimeRoot string) error {
 	}
 
 	cleanedRoot := filepath.Clean(trimmed)
-	sensitiveDirs := []string{
-		filepath.Join(cleanedRoot, "config"),
-		filepath.Join(cleanedRoot, "etc", "ssl"),
-		filepath.Join(cleanedRoot, "etc", "ngrok"),
-	}
+	sensitiveDirs := SensitiveRuntimeDirs(cleanedRoot)
 
 	var errs []error
 	for _, dir := range sensitiveDirs {
