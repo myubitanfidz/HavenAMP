@@ -102,3 +102,54 @@ func TestSaveLoadRoundTripsShareProviderAndHidesNgrokTokenFromJSONMarshal(t *tes
         t.Fatalf("json.Marshal(loaded) membocorkan ngrokAuthToken: %s", string(loadedIPCBytes))
     }
 }
+
+func TestValidateAndRoundTripPHPVersionPorts(t *testing.T) {
+    clashHTTP := DefaultAppConfig()
+    clashHTTP.PHPVersionPorts = map[string]int{"php-8.1": 80}
+    if err := Validate(clashHTTP); err == nil {
+        t.Fatalf("bentrok port PHP versi dengan HTTP seharusnya ditolak")
+    }
+
+    clashMySQL := DefaultAppConfig()
+    clashMySQL.PHPVersionPorts = map[string]int{"php-8.2": 3306}
+    if err := Validate(clashMySQL); err == nil {
+        t.Fatalf("bentrok port PHP versi dengan MySQL seharusnya ditolak")
+    }
+
+    dupPorts := DefaultAppConfig()
+    dupPorts.PHPVersionPorts = map[string]int{"php-8.1": 9081, "php-8.2": 9081}
+    if err := Validate(dupPorts); err == nil {
+        t.Fatalf("port duplikat antar versi PHP seharusnya ditolak")
+    }
+
+    valid := DefaultAppConfig()
+    valid.ActivePHPVersion = "  php-8.2  "
+    valid.PHPVersionPorts = map[string]int{
+        "php-8.1": 9081,
+        "php-8.2": 9082,
+    }
+    valid.PHPVersionDirs = map[string]string{
+        "php-8.3": `D:\php-8.3`,
+    }
+    if err := Validate(valid); err != nil {
+        t.Fatalf("konfigurasi PHPVersionPorts valid seharusnya lolos, dapat: %v", err)
+    }
+
+    cfgPath := filepath.Join(t.TempDir(), "config", "app.json")
+    if err := Save(cfgPath, valid); err != nil {
+        t.Fatalf("Save gagal: %v", err)
+    }
+    loaded, err := Load(cfgPath)
+    if err != nil {
+        t.Fatalf("Load gagal: %v", err)
+    }
+    if loaded.ActivePHPVersion != "php-8.2" {
+        t.Fatalf("ActivePHPVersion setelah Load = %q, harap php-8.2", loaded.ActivePHPVersion)
+    }
+    if loaded.PHPVersionPorts["php-8.1"] != 9081 || loaded.PHPVersionPorts["php-8.2"] != 9082 {
+        t.Fatalf("PHPVersionPorts setelah Load tidak cocok: %+v", loaded.PHPVersionPorts)
+    }
+    if loaded.PHPVersionDirs["php-8.3"] != `D:\php-8.3` {
+        t.Fatalf("PHPVersionDirs setelah Load tidak cocok: %+v", loaded.PHPVersionDirs)
+    }
+}

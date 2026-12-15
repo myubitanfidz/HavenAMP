@@ -6,6 +6,7 @@ import (
     "fmt"
     "os"
     "path/filepath"
+    "regexp"
     "strings"
     "sync"
     "time"
@@ -17,7 +18,10 @@ const (
     FrameworkWordPress = "wordpress"
     FrameworkPHP       = "php"
     FrameworkStatic    = "static"
+    PHPVersionGlobal   = "global"
 )
+
+var safeProjectPHPVersionPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
 // Project mewakili satu proyek lokal lintas folder atau lintas drive pada projects.json.
 type Project struct {
@@ -27,6 +31,7 @@ type Project struct {
     RootPath     string    `json:"rootPath"`
     DocumentRoot string    `json:"documentRoot"`
     Framework    string    `json:"framework"`
+    PHPVersion   string    `json:"phpVersion,omitempty"`
     SSLEnabled   bool      `json:"sslEnabled"`
     AutoManaged  bool      `json:"autoManaged"`
     CreatedAt    time.Time `json:"createdAt"`
@@ -176,6 +181,54 @@ func (r *Registry) Relocate(id string, newRootPath string) (Project, error) {
     updated.RootPath = absRoot
     updated.DocumentRoot = docRoot
     updated.Framework = framework
+    updated.UpdatedAt = time.Now().UTC()
+
+    r.projects[targetIdx] = updated
+    if err := r.saveLocked(); err != nil {
+        r.projects[targetIdx] = previous
+        return Project{}, err
+    }
+
+    return updated, nil
+}
+
+// NormalizeProjectPHPVersion menormalkan pilihan versi PHP domain menjadi "global" atau ID versi spesifik.
+func NormalizeProjectPHPVersion(raw string) string {
+    trimmed := strings.TrimSpace(raw)
+    if trimmed == "" || strings.EqualFold(trimmed, PHPVersionGlobal) {
+        return PHPVersionGlobal
+    }
+    return trimmed
+}
+
+// SetPHPVersion menetapkan versi PHP per domain ("global" atau ID versi spesifik) secara atomik.
+func (r *Registry) SetPHPVersion(id string, phpVersion string) (Project, error) {
+    normalized := NormalizeProjectPHPVersion(phpVersion)
+    if normalized != PHPVersionGlobal && !safeProjectPHPVersionPattern.MatchString(normalized) {
+        return Project{}, fmt.Errorf("versi PHP proyek %q tidak valid", phpVersion)
+    }
+
+    r.mu.Lock()
+    defer r.mu.Unlock()
+
+    targetIdx := -1
+    for i, existing := range r.projects {
+        if existing.ID == id {
+            targetIdx = i
+            break
+        }
+    }
+    if targetIdx == -1 {
+        return Project{}, fmt.Errorf("proyek dengan ID %q tidak ditemukan", id)
+    }
+
+    previous := r.projects[targetIdx]
+    if previous.PHPVersion == normalized {
+        return previous, nil
+    }
+
+    updated := previous
+    updated.PHPVersion = normalized
     updated.UpdatedAt = time.Now().UTC()
 
     r.projects[targetIdx] = updated

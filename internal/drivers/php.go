@@ -40,6 +40,7 @@ type workerHealState struct {
 type PHPConfig struct {
     Paths         RuntimePaths
     VersionDir    string
+    PoolKey       string
     BasePort      int
     WorkerCount   int
     CheckInterval time.Duration
@@ -229,7 +230,7 @@ func (d *PHPDriver) Stop() error {
     for i := 0; i < d.cfg.WorkerCount; i++ {
         go func(idx int) {
             defer wg.Done()
-            errs[idx] = d.pm.Stop(workerProcessID(idx), d.cfg.StopTimeout)
+            errs[idx] = d.pm.Stop(d.workerID(idx), d.cfg.StopTimeout)
         }(i)
     }
     wg.Wait()
@@ -247,7 +248,7 @@ func (d *PHPDriver) Reload() error {
 func (d *PHPDriver) Status() ServiceStatus {
     pids := make([]int, 0, d.cfg.WorkerCount)
     for i := 0; i < d.cfg.WorkerCount; i++ {
-        info := d.pm.Status(workerProcessID(i))
+        info := d.pm.Status(d.workerID(i))
         if info.Running && info.PID > 0 {
             pids = append(pids, info.PID)
         }
@@ -306,7 +307,7 @@ func (d *PHPDriver) healDeadWorkersWithStop(stopCh <-chan struct{}, states map[i
             if st != nil && (st.restartCount >= maxConsecutiveRestarts || (!st.nextRetryAt.IsZero() && now.Before(st.nextRetryAt))) {
                 continue
             }
-            if !d.pm.Status(workerProcessID(idx)).Running {
+            if !d.pm.Status(d.workerID(idx)).Running {
                 deadPorts = append(deadPorts, port)
             }
         }
@@ -331,7 +332,7 @@ func (d *PHPDriver) healDeadWorkersWithStop(stopCh <-chan struct{}, states map[i
             states[idx] = st
         }
 
-        id := workerProcessID(idx)
+        id := d.workerID(idx)
         if d.pm.Status(id).Running {
             st.restartCount = 0
             st.conflictCount = 0
@@ -427,7 +428,7 @@ func (d *PHPDriver) cgiBinaryPath() string {
 func (d *PHPDriver) defaultWorkerSpec(index int, port int) core.ProcessSpec {
     phpDir := d.activePHPDir()
     return core.ProcessSpec{
-        ID:         workerProcessID(index),
+        ID:         d.workerID(index),
         BinaryPath: d.cgiBinaryPath(),
         Args:       []string{"-b", fmt.Sprintf("127.0.0.1:%d", port)},
         WorkDir:    phpDir,
@@ -437,6 +438,13 @@ func (d *PHPDriver) defaultWorkerSpec(index int, port int) core.ProcessSpec {
         },
         LogPath: filepath.Join(d.cfg.Paths.LogsDir, "php-cgi.log"),
     }
+}
+
+func (d *PHPDriver) workerID(index int) string {
+    if d.cfg.PoolKey == "" {
+        return workerProcessID(index)
+    }
+    return fmt.Sprintf("php-cgi-%s-%d", d.cfg.PoolKey, index+1)
 }
 
 func workerProcessID(index int) string {

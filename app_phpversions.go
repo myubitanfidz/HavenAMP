@@ -1,0 +1,634 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	"havenamp/internal/config"
+	"havenamp/internal/runtimecontrol"
+	"havenamp/internal/sys"
+	"havenamp/internal/vhost"
+)
+
+// PHPVersionsOverview summarizes all discovered PHP versions, their isolated FastCGI ports, and active global selection.
+type PHPVersionsOverview struct {
+	GlobalVersionID string                          `json:"globalVersionId"`
+	GlobalPort      int                             `json:"globalPort"`
+	PHPRunning      bool                            `json:"phpRunning"`
+	Versions        []runtimecontrol.PHPVersionInfo `json:"versions"`
+}
+
+// PHPVersionSwitchResult reports the outcome of switching HavenAMP's global PHP version.
+type PHPVersionSwitchResult struct {
+	Overview       PHPVersionsOverview `json:"overview"`
+	NginxValidated bool                `json:"nginxValidated"`
+	NginxReloaded  bool                `json:"nginxReloaded"`
+	Message        string              `json:"message"`
+}
+
+// DomainPHPVersionResult reports the outcome of switching a .test domain's PHP version.
+type DomainPHPVersionResult struct {
+	Project        vhost.Project       `json:"project"`
+	Projects       []vhost.Project     `json:"projects"`
+	Overview       PHPVersionsOverview `json:"overview"`
+	NginxValidated bool                `json:"nginxValidated"`
+	NginxReloaded  bool                `json:"nginxReloaded"`
+	Message        string              `json:"message"`
+}
+
+// GetPHPVersions returns discovered PHP runtimes, isolated FastCGI ports, and global status.
+func (a *App) GetPHPVersions() (PHPVersionsOverview, error) {
+	s, err := a.snapshot()
+	if err != nil {
+		return PHPVersionsOverview{}, err
+	}
+	return buildPHPVersionsOverview(s), nil
+}
+
+// SetGlobalPHPVersion switches HavenAMP's global PHP version, ensures its FastCGI pool is running
+// if PHP is active, updates Nginx vhosts, runs `nginx -t`, and rolls back automatically on failure.
+func (a *App) SetGlobalPHPVersion(versionID string) (PHPVersionSwitchResult, error) {
+	trimmed := strings.TrimSpace(versionID)
+	if trimmed == "" || strings.EqualFold(trimmed, runtimecontrol.PHPVersionGlobal) || !runtimecontrol.IsSafePHPVersionID(trimmed) {
+		return PHPVersionSwitchResult{}, fmt.Errorf("versi PHP tujuan %q tidak valid", versionID)
+	}
+
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+
+	s, err := a.snapshot()
+	if err != nil {
+		return PHPVersionSwitchResult{}, err
+	}
+
+	versions, portMap := discoverPHPVersionsForSnapshot(s)
+	target, err := runtimecontrol.ResolvePHPVersion(versions, trimmed)
+	if err != nil {
+		return PHPVersionSwitchResult{}, err
+	}
+
+	prevCfg := s.cfg
+	prevCfg.PHPVersionPorts = runtimecontrol.CopyPortMap(s.cfg.PHPVersionPorts)
+	prevAutoConfigs, err := s.vhostGen.SnapshotAutoConfigs()
+	if err != nil {
+		return PHPVersionSwitchResult{}, err
+	}
+	prevNginxConf, prevNginxConfExists := readOptionalFile(s.paths.NginxConfFile())
+	prevRunning := isAnyPHPActive(s)
+
+	nextCfg := prevCfg
+	nextCfg.ActivePHPVersion = target.ID
+	nextCfg.PHPVersionPorts = portMap
+	if err := config.Validate(nextCfg); err != nil {
+		return PHPVersionSwitchResult{}, err
+	}
+
+	cfgPath := filepath.Join(s.paths.Root, "config", "app.json")
+	if err := config.Save(cfgPath, nextCfg); err != nil {
+		return PHPVersionSwitchResult{}, err
+	}
+
+	a.stateMu.Lock()
+	a.cfg = nextCfg
+	if refreshErr := a.refreshPHPStateLocked(); refreshErr != nil {
+		a.cfg = prevCfg
+		_ = a.refreshPHPStateLocked()
+		a.stateMu.Unlock()
+		_ = config.Save(cfgPath, prevCfg)
+		return PHPVersionSwitchResult{}, refreshErr
+	}
+	a.stateMu.Unlock()
+
+	nextSnap, err := a.snapshot()
+	if err != nil {
+		return PHPVersionSwitchResult{}, err
+	}
+
+	startedNow := false
+	rollback := func(cause error) (PHPVersionSwitchResult, error) {
+		if startedNow && nextSnap.phpPools != nil {
+			_ = nextSnap.phpPools.StopVersion(target.ID)
+		}
+		_ = nextSnap.vhostGen.RestoreAutoConfigs(prevAutoConfigs)
+		restoreOptionalFile(s.paths.NginxConfFile(), prevNginxConf, prevNginxConfExists)
+		_ = config.Save(cfgPath, prevCfg)
+
+		a.stateMu.Lock()
+		a.cfg = prevCfg
+		_ = a.refreshPHPStateLocked()
+		a.stateMu.Unlock()
+		a.refreshTrayTooltip()
+		return PHPVersionSwitchResult{}, cause
+	}
+
+	if prevRunning && nextSnap.phpPools != nil {
+		started, startErr := nextSnap.phpPools.EnsureVersionRunning(target.ID)
+		if startErr != nil {
+			return rollback(fmt.Errorf("gagal menyalakan pool PHP %s: %w", target.Label, startErr))
+		}
+		startedNow = started
+	}
+
+	if nextSnap.nginx != nil && (nextSnap.nginx.IsInstalled() || pathExists(nextSnap.paths.NginxConfFile())) {
+		if writeErr := nextSnap.nginx.WriteConfig(); writeErr != nil {
+			return rollback(fmt.Errorf("gagal menulis konfigurasi Nginx: %w", writeErr))
+		}
+	}
+
+	projects := nextSnap.registry.List()
+	if _, syncErr := nextSnap.vhostGen.SyncAll(projects); syncErr != nil {
+		return rollback(fmt.Errorf("gagal menyinkronkan vhost Nginx: %w", syncErr))
+	}
+
+	ctx := nextSnap.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	validated, valErr := a.validateNginxBeforeReload(ctx, nextSnap)
+	if valErr != nil {
+		return rollback(fmt.Errorf("pra-validasi nginx -t gagal (perubahan dibatalkan otomatis): %w", valErr))
+	}
+
+	nginxReloaded := false
+	if nextSnap.nginx != nil && nextSnap.nginx.Status().Running {
+		if reloadErr := nextSnap.nginx.Reload(); reloadErr != nil {
+			return rollback(fmt.Errorf("reload Nginx gagal (perubahan dibatalkan otomatis): %w", reloadErr))
+		}
+		nginxReloaded = true
+	}
+
+	if strings.EqualFold(filepath.Clean(filepath.Dir(target.Dir)), filepath.Clean(nextSnap.paths.PHPDir())) {
+		_, _ = sys.SwitchPHPVersion(nextSnap.paths.PHPDir(), target.ID)
+	}
+
+	if prevRunning && nextSnap.phpPools != nil {
+		nextVersions, _ := discoverPHPVersionsForSnapshot(nextSnap)
+		_ = nextSnap.phpPools.StopUnused(neededPHPVersionSet(nextVersions, target.ID, projects))
+	}
+
+	if a.versionCache != nil {
+		a.versionCache.Invalidate(filepath.Join(nextSnap.paths.PHPCurrentDir(), "php-cgi.exe"))
+		a.versionCache.Invalidate(target.CGIExePath)
+	}
+	a.refreshTrayTooltip()
+
+	finalSnap, err := a.snapshot()
+	if err != nil {
+		return PHPVersionSwitchResult{}, err
+	}
+	return PHPVersionSwitchResult{
+		Overview:       buildPHPVersionsOverview(finalSnap),
+		NginxValidated: validated,
+		NginxReloaded:  nginxReloaded,
+		Message:        fmt.Sprintf("Versi PHP global berpindah ke %s (127.0.0.1:%d).", target.Label, target.Port),
+	}, nil
+}
+
+// SetDomainPHPVersion sets one .test domain's PHP version ("global" or a specific version ID),
+// routes its Nginx `fastcgi_pass 127.0.0.1:<port>;`, runs `nginx -t`, and rolls back on failure.
+func (a *App) SetDomainPHPVersion(projectID string, versionID string) (DomainPHPVersionResult, error) {
+	normalized := vhost.NormalizeProjectPHPVersion(versionID)
+	if normalized != vhost.PHPVersionGlobal && !runtimecontrol.IsSafePHPVersionID(normalized) {
+		return DomainPHPVersionResult{}, fmt.Errorf("versi PHP domain %q tidak valid", versionID)
+	}
+
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+
+	s, err := a.snapshot()
+	if err != nil {
+		return DomainPHPVersionResult{}, err
+	}
+
+	prevProject, ok := s.registry.Get(projectID)
+	if !ok {
+		return DomainPHPVersionResult{}, fmt.Errorf("proyek dengan ID %q tidak ditemukan", projectID)
+	}
+
+	versions, portMap := discoverPHPVersionsForSnapshot(s)
+	targetVer, err := runtimecontrol.ResolvePHPVersion(versions, normalized)
+	if err != nil {
+		return DomainPHPVersionResult{}, err
+	}
+
+	storedChoice := vhost.PHPVersionGlobal
+	if normalized != vhost.PHPVersionGlobal {
+		storedChoice = targetVer.ID
+	}
+
+	prevProjectPHP := prevProject.PHPVersion
+	prevCfg := s.cfg
+	prevCfg.PHPVersionPorts = runtimecontrol.CopyPortMap(s.cfg.PHPVersionPorts)
+	prevAutoConfigs, err := s.vhostGen.SnapshotAutoConfigs()
+	if err != nil {
+		return DomainPHPVersionResult{}, err
+	}
+	prevRunning := isAnyPHPActive(s)
+
+	cfgPath := filepath.Join(s.paths.Root, "config", "app.json")
+	cfgUpdated := false
+	if len(portMap) > 0 && !intMapsEqual(prevCfg.PHPVersionPorts, portMap) {
+		nextCfg := prevCfg
+		nextCfg.PHPVersionPorts = portMap
+		if err := config.Validate(nextCfg); err != nil {
+			return DomainPHPVersionResult{}, err
+		}
+		if err := config.Save(cfgPath, nextCfg); err != nil {
+			return DomainPHPVersionResult{}, err
+		}
+		a.stateMu.Lock()
+		a.cfg = nextCfg
+		if refreshErr := a.refreshPHPStateLocked(); refreshErr != nil {
+			a.cfg = prevCfg
+			_ = a.refreshPHPStateLocked()
+			a.stateMu.Unlock()
+			_ = config.Save(cfgPath, prevCfg)
+			return DomainPHPVersionResult{}, refreshErr
+		}
+		a.stateMu.Unlock()
+		cfgUpdated = true
+	}
+
+	nextSnap, err := a.snapshot()
+	if err != nil {
+		return DomainPHPVersionResult{}, err
+	}
+
+	startedNow := false
+	registryUpdated := false
+	rollback := func(cause error) (DomainPHPVersionResult, error) {
+		if registryUpdated {
+			_, _ = nextSnap.registry.SetPHPVersion(projectID, prevProjectPHP)
+		}
+		_ = nextSnap.vhostGen.RestoreAutoConfigs(prevAutoConfigs)
+		if startedNow && nextSnap.phpPools != nil {
+			_ = nextSnap.phpPools.StopVersion(targetVer.ID)
+		}
+		if cfgUpdated {
+			_ = config.Save(cfgPath, prevCfg)
+			a.stateMu.Lock()
+			a.cfg = prevCfg
+			_ = a.refreshPHPStateLocked()
+			a.stateMu.Unlock()
+		}
+		a.refreshTrayTooltip()
+		return DomainPHPVersionResult{}, cause
+	}
+
+	if prevRunning && nextSnap.phpPools != nil {
+		started, startErr := nextSnap.phpPools.EnsureVersionRunning(targetVer.ID)
+		if startErr != nil {
+			return rollback(fmt.Errorf("gagal menyalakan pool PHP %s: %w", targetVer.Label, startErr))
+		}
+		startedNow = started
+	}
+
+	updatedProject, err := nextSnap.registry.SetPHPVersion(projectID, storedChoice)
+	if err != nil {
+		return rollback(err)
+	}
+	registryUpdated = true
+
+	projects := nextSnap.registry.List()
+	if _, syncErr := nextSnap.vhostGen.SyncAll(projects); syncErr != nil {
+		return rollback(fmt.Errorf("gagal menyinkronkan vhost Nginx: %w", syncErr))
+	}
+
+	ctx := nextSnap.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	validated, valErr := a.validateNginxBeforeReload(ctx, nextSnap)
+	if valErr != nil {
+		return rollback(fmt.Errorf("pra-validasi nginx -t gagal (perubahan versi PHP domain dibatalkan otomatis): %w", valErr))
+	}
+
+	nginxReloaded := false
+	if nextSnap.nginx != nil && nextSnap.nginx.Status().Running {
+		if reloadErr := nextSnap.nginx.Reload(); reloadErr != nil {
+			return rollback(fmt.Errorf("reload Nginx gagal (perubahan versi PHP domain dibatalkan otomatis): %w", reloadErr))
+		}
+		nginxReloaded = true
+	}
+
+	if prevRunning && nextSnap.phpPools != nil {
+		nextVersions, _ := discoverPHPVersionsForSnapshot(nextSnap)
+		globalID := effectiveGlobalPHPVersionID(nextVersions, nextSnap.cfg)
+		_ = nextSnap.phpPools.StopUnused(neededPHPVersionSet(nextVersions, globalID, projects))
+	}
+
+	a.refreshTrayTooltip()
+	finalSnap, err := a.snapshot()
+	if err != nil {
+		return DomainPHPVersionResult{}, err
+	}
+
+	modeText := targetVer.Label
+	if storedChoice == vhost.PHPVersionGlobal {
+		modeText = fmt.Sprintf("Global (%s)", targetVer.Label)
+	}
+	return DomainPHPVersionResult{
+		Project:        updatedProject,
+		Projects:       projects,
+		Overview:       buildPHPVersionsOverview(finalSnap),
+		NginxValidated: validated,
+		NginxReloaded:  nginxReloaded,
+		Message:        fmt.Sprintf("Domain %s diarahkan ke %s (127.0.0.1:%d).", updatedProject.Domain, modeText, targetVer.Port),
+	}, nil
+}
+
+func (a *App) refreshPHPStateLocked() error {
+	var running map[string]bool
+	if a.phpPools != nil {
+		running = a.phpPools.RunningVersions()
+	}
+
+	versions, portMap := discoverPHPVersions(a.paths.Root, a.cfg, running)
+
+	var globalID string
+	var globalPort int
+	if len(versions) > 0 {
+		if len(portMap) > 0 {
+			a.cfg.PHPVersionPorts = portMap
+		}
+		globalVer, err := runtimecontrol.ResolvePHPVersion(versions, "")
+		if err == nil {
+			globalID = globalVer.ID
+			globalPort = globalVer.Port
+			if a.cfg.ActivePHPVersion == "" {
+				a.cfg.ActivePHPVersion = globalID
+			}
+		}
+	}
+
+	var versionPorts map[string]int
+	if len(versions) > 0 {
+		versionPorts = portMap
+	}
+	if err := a.rebuildVHostGeneratorWithPortsLocked(globalPort, versionPorts); err != nil {
+		return err
+	}
+	a.rebuildDriversWithVersionsLocked(versions, globalID)
+	return nil
+}
+
+func (a *App) validateNginxBeforeReload(ctx context.Context, s appSnapshot) (bool, error) {
+	if a.nginxValidateFn != nil {
+		res, err := a.nginxValidateFn(ctx, s)
+		if err != nil {
+			return false, err
+		}
+		if !res.Valid {
+			return false, &runtimecontrol.NginxConfigError{Result: res}
+		}
+		return true, nil
+	}
+	if s.nginx != nil && s.nginx.IsInstalled() {
+		if err := s.nginx.TestConfig(); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+func buildPHPVersionsOverview(s appSnapshot) PHPVersionsOverview {
+	versions, _ := discoverPHPVersionsForSnapshot(s)
+	globalID := ""
+	globalPort := 0
+	if globalVer, err := runtimecontrol.ResolvePHPVersion(versions, ""); err == nil {
+		globalID = globalVer.ID
+		globalPort = globalVer.Port
+	}
+	return PHPVersionsOverview{
+		GlobalVersionID: globalID,
+		GlobalPort:      globalPort,
+		PHPRunning:      isAnyPHPActive(s),
+		Versions:        versions,
+	}
+}
+
+func discoverPHPVersionsForSnapshot(s appSnapshot) ([]runtimecontrol.PHPVersionInfo, map[string]int) {
+	var running map[string]bool
+	if s.phpPools != nil {
+		running = s.phpPools.RunningVersions()
+	}
+	return discoverPHPVersions(s.paths.Root, s.cfg, running)
+}
+
+func discoverPHPVersions(
+	runtimeRoot string,
+	cfg config.AppConfig,
+	runningVersions map[string]bool,
+) ([]runtimecontrol.PHPVersionInfo, map[string]int) {
+	primaryPort := 0
+	if cfg.Ports.PHPCGIBase > 0 && cfg.Ports.PHPCGIBase != config.DefaultPHPCGIBase {
+		primaryPort = cfg.Ports.PHPCGIBase
+	}
+	return runtimecontrol.DiscoverPHPVersions(runtimecontrol.PHPDiscoveryOptions{
+		RuntimeRoot:     runtimeRoot,
+		ConfiguredDirs:  cfg.PHPVersionDirs,
+		SavedPorts:      cfg.PHPVersionPorts,
+		GlobalVersionID: cfg.ActivePHPVersion,
+		PrimaryPort:     primaryPort,
+		ReservedPorts:   reservedCorePortsMap(cfg),
+		RunningVersions: runningVersions,
+		Runner:          runHiddenPHPProbe,
+	})
+}
+
+func reservedCorePortsMap(cfg config.AppConfig) map[int]bool {
+	reserved := make(map[int]bool, 3)
+	for _, p := range []int{cfg.Ports.HTTP, cfg.Ports.HTTPS, cfg.Ports.MySQL} {
+		if p > 0 {
+			reserved[p] = true
+		}
+	}
+	return reserved
+}
+
+func neededPHPVersionIDs(
+	versions []runtimecontrol.PHPVersionInfo,
+	globalID string,
+	projects []vhost.Project,
+) []string {
+	if len(versions) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(versions))
+	ids := make([]string, 0, len(versions))
+	add := func(candidate string) {
+		resolved, err := runtimecontrol.ResolvePHPVersion(versions, candidate)
+		if err != nil {
+			return
+		}
+		key := strings.ToLower(resolved.ID)
+		if !seen[key] {
+			seen[key] = true
+			ids = append(ids, resolved.ID)
+		}
+	}
+
+	if globalID != "" {
+		add(globalID)
+	} else {
+		add(runtimecontrol.PHPVersionGlobal)
+	}
+	for _, p := range projects {
+		norm := vhost.NormalizeProjectPHPVersion(p.PHPVersion)
+		if norm != vhost.PHPVersionGlobal {
+			add(norm)
+		}
+	}
+	return ids
+}
+
+func neededPHPVersionSet(
+	versions []runtimecontrol.PHPVersionInfo,
+	globalID string,
+	projects []vhost.Project,
+) map[string]bool {
+	ids := neededPHPVersionIDs(versions, globalID, projects)
+	set := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		set[id] = true
+	}
+	return set
+}
+
+func effectiveGlobalPHPVersionID(versions []runtimecontrol.PHPVersionInfo, cfg config.AppConfig) string {
+	if globalVer, err := runtimecontrol.ResolvePHPVersion(versions, cfg.ActivePHPVersion); err == nil {
+		return globalVer.ID
+	}
+	return ""
+}
+
+func startPHPPoolsForSnapshot(s appSnapshot) error {
+	versions, _ := discoverPHPVersionsForSnapshot(s)
+	if len(versions) > 0 && s.phpPools != nil {
+		var projects []vhost.Project
+		if s.registry != nil {
+			projects = s.registry.List()
+		}
+		needed := neededPHPVersionIDs(versions, effectiveGlobalPHPVersionID(versions, s.cfg), projects)
+		if len(needed) > 0 {
+			return s.phpPools.StartVersions(needed)
+		}
+	}
+	if s.php != nil {
+		return s.php.Start()
+	}
+	return errors.New("driver PHP tidak tersedia")
+}
+
+func stopPHPPoolsForSnapshot(s appSnapshot) error {
+	var errs []error
+	if s.phpPools != nil {
+		if err := s.phpPools.StopAll(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.php != nil {
+		if err := s.php.Stop(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func reloadPHPPoolsForSnapshot(s appSnapshot) error {
+	versions, _ := discoverPHPVersionsForSnapshot(s)
+	if len(versions) > 0 && s.phpPools != nil {
+		var projects []vhost.Project
+		if s.registry != nil {
+			projects = s.registry.List()
+		}
+		needed := neededPHPVersionIDs(versions, effectiveGlobalPHPVersionID(versions, s.cfg), projects)
+		if len(needed) > 0 {
+			return s.phpPools.ReloadVersions(needed)
+		}
+	}
+	if s.php != nil {
+		return s.php.Reload()
+	}
+	return errors.New("driver PHP tidak tersedia")
+}
+
+func isAnyPHPActive(s appSnapshot) bool {
+	if s.phpPools != nil && s.phpPools.AnyRunning() {
+		return true
+	}
+	return s.php != nil && s.php.Status().Running
+}
+
+func activePHPWorkerPortsForSnapshot(s appSnapshot) []int {
+	versions, _ := discoverPHPVersionsForSnapshot(s)
+	if len(versions) > 0 && s.phpPools != nil {
+		var projects []vhost.Project
+		if s.registry != nil {
+			projects = s.registry.List()
+		}
+		needed := neededPHPVersionIDs(versions, effectiveGlobalPHPVersionID(versions, s.cfg), projects)
+		if ports := s.phpPools.ActivePorts(needed); len(ports) > 0 {
+			return ports
+		}
+	}
+	if s.php != nil {
+		return s.php.WorkerPorts()
+	}
+	return nil
+}
+
+func runHiddenPHPProbe(ctx context.Context, workDir, binary string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: 0x08000000,
+	}
+	if workDir != "" {
+		cmd.Dir = workDir
+	}
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+func readOptionalFile(path string) ([]byte, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
+}
+
+func restoreOptionalFile(path string, data []byte, existed bool) {
+	if !existed {
+		_ = os.Remove(path)
+		return
+	}
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0o644); err == nil {
+		if err := os.Rename(tmpPath, path); err != nil {
+			_ = os.Remove(tmpPath)
+		}
+	}
+}
+
+func intMapsEqual(a, b map[string]int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}

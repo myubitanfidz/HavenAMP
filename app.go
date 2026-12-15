@@ -72,6 +72,7 @@ type App struct {
     pm              *core.ProcessManager
     nginx           *drivers.NginxDriver
     php             *drivers.PHPDriver
+    phpPools        *drivers.PHPPoolManager
     mysql           *drivers.MySQLDriver
     dbMgr           *db.MySQLManager
     registry        *vhost.Registry
@@ -107,6 +108,7 @@ type appSnapshot struct {
     pm           *core.ProcessManager
     nginx        *drivers.NginxDriver
     php          *drivers.PHPDriver
+    phpPools     *drivers.PHPPoolManager
     mysql        *drivers.MySQLDriver
     dbMgr        *db.MySQLManager
     registry     *vhost.Registry
@@ -130,6 +132,7 @@ func (a *App) snapshot() (appSnapshot, error) {
         pm:           a.pm,
         nginx:        a.nginx,
         php:          a.php,
+        phpPools:     a.phpPools,
         mysql:        a.mysql,
         dbMgr:        a.dbMgr,
         registry:     a.registry,
@@ -361,23 +364,31 @@ func (a *App) initializeLocked() error {
         _ = a.shareMgr.SeedNgrokAuthToken(a.cfg.NgrokAuthToken())
     }
 
-    if err := a.rebuildVHostGeneratorLocked(); err != nil {
-        return err
+    if a.phpPools == nil {
+        a.phpPools = drivers.NewPHPPoolManager(a.pm, a.paths)
     }
 
-    a.rebuildDriversLocked()
+    if err := a.refreshPHPStateLocked(); err != nil {
+        return err
+    }
     return nil
 }
 
 func (a *App) rebuildVHostGeneratorLocked() error {
+    return a.rebuildVHostGeneratorWithPortsLocked(0, nil)
+}
+
+func (a *App) rebuildVHostGeneratorWithPortsLocked(globalPort int, versionPorts map[string]int) error {
     gen, err := vhost.NewNginxGenerator(vhost.NginxGeneratorConfig{
-        SitesEnabledDir: a.paths.NginxSitesEnabledDir(),
-        NginxConfDir:    a.paths.NginxConfDir(),
-        SSLDir:          filepath.Join(a.paths.EtcDir, "ssl"),
-        AdminerDir:      adminerDirForPaths(a.paths),
-        AdminerDomain:   vhost.DefaultAdminerDomain,
-        HTTPPort:        a.cfg.Ports.HTTP,
-        HTTPSPort:       a.cfg.Ports.HTTPS,
+        SitesEnabledDir:     a.paths.NginxSitesEnabledDir(),
+        NginxConfDir:        a.paths.NginxConfDir(),
+        SSLDir:              filepath.Join(a.paths.EtcDir, "ssl"),
+        AdminerDir:          adminerDirForPaths(a.paths),
+        AdminerDomain:       vhost.DefaultAdminerDomain,
+        HTTPPort:            a.cfg.Ports.HTTP,
+        HTTPSPort:           a.cfg.Ports.HTTPS,
+        GlobalFastCGIPort:   globalPort,
+        VersionFastCGIPorts: versionPorts,
     })
     if err != nil {
         return err
@@ -401,7 +412,33 @@ func phpDriverMatchesConfig(drv *drivers.PHPDriver, cfg config.AppConfig) bool {
 }
 
 func (a *App) rebuildDriversLocked() {
-    if !phpDriverMatchesConfig(a.php, a.cfg) {
+    a.rebuildDriversWithVersionsLocked(nil, "")
+}
+
+func (a *App) rebuildDriversWithVersionsLocked(versions []runtimecontrol.PHPVersionInfo, globalID string) {
+    if len(versions) > 0 && a.phpPools != nil {
+        globalPort := 0
+        if globalVer, err := runtimecontrol.ResolvePHPVersion(versions, globalID); err == nil {
+            globalPort = globalVer.Port
+        }
+        a.phpPools.SyncDefinitions(
+            versions,
+            globalID,
+            globalPort,
+            a.cfg.PHPPoolWorkers,
+            reservedCorePortsMap(a.cfg),
+        )
+        if drv := a.phpPools.GlobalDriver(globalID); drv != nil {
+            a.php = drv
+        }
+    } else if !phpDriverMatchesConfig(a.php, a.cfg) {
+        a.php = drivers.NewPHPDriver(a.pm, drivers.PHPConfig{
+            Paths:       a.paths,
+            BasePort:    a.cfg.Ports.PHPCGIBase,
+            WorkerCount: a.cfg.PHPPoolWorkers,
+        })
+    }
+    if a.php == nil {
         a.php = drivers.NewPHPDriver(a.pm, drivers.PHPConfig{
             Paths:       a.paths,
             BasePort:    a.cfg.Ports.PHPCGIBase,
@@ -551,6 +588,14 @@ func (a *App) GetDashboardState() (DashboardState, error) {
     nginxSt := nginx.Status()
     phpSt := php.Status()
     mysqlSt := mysql.Status()
+    if s.phpPools != nil {
+        if s.phpPools.AnyRunning() {
+            phpSt.Running = true
+        }
+        if allPIDs := s.phpPools.AllPIDs(); len(allPIDs) > 0 {
+            phpSt.PIDs = allPIDs
+        }
+    }
 
     var needNginxVer, needMySQLVer bool
     if nginxSt.Installed && verCache != nil {
@@ -562,6 +607,16 @@ func (a *App) GetDashboardState() (DashboardState, error) {
     }
     if phpSt.Installed {
         phpSt.Version = strings.TrimPrefix(cfg.ActivePHPVersion, "php-")
+        if versions, _ := discoverPHPVersionsForSnapshot(s); len(versions) > 0 {
+            if globalVer, verErr := runtimecontrol.ResolvePHPVersion(versions, ""); verErr == nil {
+                if globalVer.Version != "" {
+                    phpSt.Version = globalVer.Version
+                }
+                if globalVer.Port > 0 {
+                    phpSt.Port = globalVer.Port
+                }
+            }
+        }
     }
     if mysqlSt.Installed && verCache != nil {
         if v, ok := verCache.Lookup(paths.MySQLBinary()); ok {
@@ -628,8 +683,7 @@ func (a *App) RunFirstTimeSetup() (setup.Report, error) {
 
     a.stateMu.Lock()
     a.cfg = report.Config
-    _ = a.rebuildVHostGeneratorLocked()
-    a.rebuildDriversLocked()
+    _ = a.refreshPHPStateLocked()
     vhostGen := a.vhostGen
     a.stateMu.Unlock()
 
@@ -666,6 +720,19 @@ func (a *App) StartAllServices() (ActionResult, error) {
     for i, drv := range ordered {
         go func(idx int, d drivers.ServiceDriver) {
             defer wg.Done()
+            if drv.ID() == "php" {
+                if !d.IsInstalled() {
+                    slotWarnings[idx] = fmt.Sprintf("%s dilewati karena binary belum terpasang", d.DisplayName())
+                    return
+                }
+                if err := startPHPPoolsForSnapshot(s); err != nil {
+                    slotErrs[idx] = err
+                    slotWarnings[idx] = fmt.Sprintf("%s gagal menyala: %v", d.DisplayName(), err)
+                    return
+                }
+                startedFlags[idx] = true
+                return
+            }
             if !d.IsInstalled() {
                 slotWarnings[idx] = fmt.Sprintf("%s dilewati karena binary belum terpasang", d.DisplayName())
                 return
@@ -742,6 +809,12 @@ func (a *App) StopAllServices() (ActionResult, error) {
     for i, drv := range ordered {
         go func(idx int, d drivers.ServiceDriver) {
             defer wg.Done()
+            if d.ID() == "php" {
+                if err := stopPHPPoolsForSnapshot(s); err != nil {
+                    slotWarnings[1+idx] = fmt.Sprintf("%s: %v", d.DisplayName(), err)
+                }
+                return
+            }
             if err := d.Stop(); err != nil {
                 slotWarnings[1+idx] = fmt.Sprintf("%s: %v", d.DisplayName(), err)
             }
@@ -776,19 +849,25 @@ func (a *App) StartService(serviceID string) error {
     a.opMu.Lock()
     defer a.opMu.Unlock()
 
+    s, err := a.snapshot()
+    if err != nil {
+        return err
+    }
     a.stateMu.RLock()
     drv, err := a.getDriverLocked(serviceID)
-    vhostGen := a.vhostGen
-    registry := a.registry
     a.stateMu.RUnlock()
     if err != nil {
         return err
     }
 
-    if serviceID == "nginx" && vhostGen != nil && registry != nil {
-        _, _ = vhostGen.SyncAll(registry.List())
+    if serviceID == "nginx" && s.vhostGen != nil && s.registry != nil {
+        _, _ = s.vhostGen.SyncAll(s.registry.List())
     }
-    err = drv.Start()
+    if serviceID == "php" {
+        err = startPHPPoolsForSnapshot(s)
+    } else {
+        err = drv.Start()
+    }
     if err != nil {
         a.emitPortConflictIfAny(err)
     }
@@ -802,6 +881,10 @@ func (a *App) StopService(serviceID string) error {
     a.opMu.Lock()
     defer a.opMu.Unlock()
 
+    s, err := a.snapshot()
+    if err != nil {
+        return err
+    }
     a.stateMu.RLock()
     drv, err := a.getDriverLocked(serviceID)
     a.stateMu.RUnlock()
@@ -809,7 +892,11 @@ func (a *App) StopService(serviceID string) error {
         return err
     }
 
-    err = drv.Stop()
+    if serviceID == "php" {
+        err = stopPHPPoolsForSnapshot(s)
+    } else {
+        err = drv.Stop()
+    }
 
     a.refreshTrayTooltip()
     return err
@@ -820,16 +907,21 @@ func (a *App) ReloadService(serviceID string) error {
     a.opMu.Lock()
     defer a.opMu.Unlock()
 
+    s, err := a.snapshot()
+    if err != nil {
+        return err
+    }
     a.stateMu.RLock()
     drv, err := a.getDriverLocked(serviceID)
-    vhostGen := a.vhostGen
-    registry := a.registry
     a.stateMu.RUnlock()
     if err != nil {
         return err
     }
-    if serviceID == "nginx" && vhostGen != nil && registry != nil {
-        _, _ = vhostGen.SyncAll(registry.List())
+    if serviceID == "nginx" && s.vhostGen != nil && s.registry != nil {
+        _, _ = s.vhostGen.SyncAll(s.registry.List())
+    }
+    if serviceID == "php" {
+        return reloadPHPPoolsForSnapshot(s)
     }
     return drv.Reload()
 }
@@ -953,6 +1045,16 @@ func (a *App) ownServicePIDs(nginx *drivers.NginxDriver, php *drivers.PHPDriver,
     }
     if php != nil {
         for _, pid := range php.Status().PIDs {
+            if pid > 0 {
+                pids[pid] = true
+            }
+        }
+    }
+    a.stateMu.RLock()
+    phpPools := a.phpPools
+    a.stateMu.RUnlock()
+    if phpPools != nil {
+        for _, pid := range phpPools.AllPIDs() {
             if pid > 0 {
                 pids[pid] = true
             }

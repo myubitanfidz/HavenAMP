@@ -71,7 +71,7 @@ func (a *App) applyConfigUpdateLocked(nextCfg config.AppConfig, forceStartChange
     if err != nil {
         return SettingsResult{}, err
     }
-    prevCfg, paths, prevNginx, prevPHP, prevMySQL, registry := s.cfg, s.paths, s.nginx, s.php, s.mysql, s.registry
+    prevCfg, paths, prevNginx, prevPHP, prevPHPPools, prevMySQL, registry := s.cfg, s.paths, s.nginx, s.php, s.phpPools, s.mysql, s.registry
 
     if err := config.Validate(nextCfg); err != nil {
         return SettingsResult{}, err
@@ -86,7 +86,7 @@ func (a *App) applyConfigUpdateLocked(nextCfg config.AppConfig, forceStartChange
     pathToggleChanged := prevCfg.SyncUserPath != nextCfg.SyncUserPath
 
     nginxWasRunning := prevNginx != nil && prevNginx.Status().Running
-    phpWasRunning := prevPHP != nil && prevPHP.Status().Running
+    phpWasRunning := isAnyPHPActive(s)
     mysqlWasRunning := prevMySQL != nil && prevMySQL.Status().Running
 
     restartNginx := nginxChanged && (nginxWasRunning || forceStartChanged)
@@ -99,9 +99,16 @@ func (a *App) applyConfigUpdateLocked(nextCfg config.AppConfig, forceStartChange
             warnings = append(warnings, fmt.Sprintf("Stop Nginx: %v", err))
         }
     }
-    if phpChanged && prevPHP != nil {
-        if err := prevPHP.Stop(); err != nil {
-            warnings = append(warnings, fmt.Sprintf("Stop PHP Pool: %v", err))
+    if phpChanged {
+        if prevPHPPools != nil {
+            if err := prevPHPPools.StopAll(); err != nil {
+                warnings = append(warnings, fmt.Sprintf("Stop PHP Pool: %v", err))
+            }
+        }
+        if prevPHP != nil {
+            if err := prevPHP.Stop(); err != nil {
+                warnings = append(warnings, fmt.Sprintf("Stop PHP Pool: %v", err))
+            }
         }
     }
     if mysqlChanged && mysqlWasRunning {
@@ -117,11 +124,10 @@ func (a *App) applyConfigUpdateLocked(nextCfg config.AppConfig, forceStartChange
 
     a.stateMu.Lock()
     a.cfg = nextCfg
-    if err := a.rebuildVHostGeneratorLocked(); err != nil {
+    if err := a.refreshPHPStateLocked(); err != nil {
         a.stateMu.Unlock()
         return SettingsResult{}, err
     }
-    a.rebuildDriversLocked()
     nginx := a.nginx
     php := a.php
     mysql := a.mysql
@@ -177,10 +183,12 @@ func (a *App) applyConfigUpdateLocked(nextCfg config.AppConfig, forceStartChange
 
     restarted := make([]string, 0, 3)
     if restartPHP {
-        if err := php.Start(); err != nil {
-            warnings = append(warnings, fmt.Sprintf("Start ulang PHP Pool gagal: %v", err))
-        } else {
-            restarted = append(restarted, "PHP FastCGI Pool")
+        if updatedSnap, snapErr := a.snapshot(); snapErr == nil {
+            if err := startPHPPoolsForSnapshot(updatedSnap); err != nil {
+                warnings = append(warnings, fmt.Sprintf("Start ulang PHP Pool gagal: %v", err))
+            } else {
+                restarted = append(restarted, "PHP FastCGI Pool")
+            }
         }
     }
     if restartNginx && nginx.IsInstalled() {

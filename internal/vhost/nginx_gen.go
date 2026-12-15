@@ -19,14 +19,16 @@ const (
 
 // NginxGeneratorConfig menentukan lokasi direktori sites-enabled, SSL, Adminer, dan port aktif.
 type NginxGeneratorConfig struct {
-    SitesEnabledDir string
-    NginxConfDir    string
-    SSLDir          string
-    AdminerDir      string
-    AdminerDomain   string
-    HTTPPort        int
-    HTTPSPort       int
-    UpstreamName    string
+    SitesEnabledDir     string
+    NginxConfDir        string
+    SSLDir              string
+    AdminerDir          string
+    AdminerDomain       string
+    HTTPPort            int
+    HTTPSPort           int
+    UpstreamName        string
+    GlobalFastCGIPort   int
+    VersionFastCGIPorts map[string]int
 }
 
 // NginxGenerator menghasilkan file konfigurasi virtual host berawalan auto.
@@ -54,6 +56,16 @@ func NewNginxGenerator(cfg NginxGeneratorConfig) (*NginxGenerator, error) {
     }
     if strings.TrimSpace(cfg.AdminerDomain) == "" {
         cfg.AdminerDomain = DefaultAdminerDomain
+    }
+    if len(cfg.VersionFastCGIPorts) > 0 {
+        cloned := make(map[string]int, len(cfg.VersionFastCGIPorts))
+        for verID, port := range cfg.VersionFastCGIPorts {
+            key := strings.ToLower(strings.TrimSpace(verID))
+            if key != "" && port > 0 {
+                cloned[key] = port
+            }
+        }
+        cfg.VersionFastCGIPorts = cloned
     }
 
     return &NginxGenerator{cfg: cfg}, nil
@@ -139,6 +151,10 @@ func (g *NginxGenerator) RenderAdminerConfig() (string, error) {
 
     adminerRoot := filepath.ToSlash(filepath.Clean(g.cfg.AdminerDir))
     fastCGIParams := filepath.ToSlash(filepath.Join(g.cfg.NginxConfDir, "fastcgi_params"))
+    fastCGIPass := g.cfg.UpstreamName
+    if g.cfg.GlobalFastCGIPort > 0 {
+        fastCGIPass = fmt.Sprintf("127.0.0.1:%d", g.cfg.GlobalFastCGIPort)
+    }
 
     return fmt.Sprintf(`# Dihasilkan otomatis oleh HavenAMP untuk klien database lokal Adminer.
 server {
@@ -170,7 +186,7 @@ server {
         g.cfg.HTTPPort,
         g.cfg.AdminerDomain,
         adminerRoot,
-        g.cfg.UpstreamName,
+        fastCGIPass,
         fastCGIParams,
     ), nil
 }
@@ -187,6 +203,10 @@ func (g *NginxGenerator) RenderProjectConfig(project Project) (string, error) {
     }
 
     fastCGIParams := filepath.ToSlash(filepath.Join(g.cfg.NginxConfDir, "fastcgi_params"))
+    fastCGIPass, err := g.resolveFastCGIPass(project)
+    if err != nil {
+        return "", err
+    }
 
     tryFilesRule := "try_files $uri $uri/ /index.php?$query_string;"
     if strings.EqualFold(project.Framework, FrameworkStatic) {
@@ -194,7 +214,7 @@ func (g *NginxGenerator) RenderProjectConfig(project Project) (string, error) {
     }
 
     if project.SSLEnabled {
-        return g.renderHTTPSConfig(project, docRoot, tryFilesRule, fastCGIParams)
+        return g.renderHTTPSConfig(project, docRoot, tryFilesRule, fastCGIParams, fastCGIPass)
     }
 
     return fmt.Sprintf(`# Dihasilkan otomatis oleh HavenAMP. Hapus awalan "auto." pada nama file ini jika ingin mengedit manual.
@@ -227,12 +247,12 @@ server {
         project.Domain,
         docRoot,
         tryFilesRule,
-        g.cfg.UpstreamName,
+        fastCGIPass,
         fastCGIParams,
     ), nil
 }
 
-func (g *NginxGenerator) renderHTTPSConfig(project Project, docRoot, tryFilesRule, fastCGIParams string) (string, error) {
+func (g *NginxGenerator) renderHTTPSConfig(project Project, docRoot, tryFilesRule, fastCGIParams, fastCGIPass string) (string, error) {
     if strings.TrimSpace(g.cfg.SSLDir) == "" {
         return "", errors.New("SSLDir belum dikonfigurasi pada NginxGenerator")
     }
@@ -295,9 +315,94 @@ server {
         certPath,
         keyPath,
         tryFilesRule,
-        g.cfg.UpstreamName,
+        fastCGIPass,
         fastCGIParams,
     ), nil
+}
+
+func (g *NginxGenerator) resolveFastCGIPass(project Project) (string, error) {
+    target := NormalizeProjectPHPVersion(project.PHPVersion)
+    if target != PHPVersionGlobal {
+        if port, ok := g.cfg.VersionFastCGIPorts[strings.ToLower(target)]; ok && port > 0 {
+            return fmt.Sprintf("127.0.0.1:%d", port), nil
+        }
+        if len(g.cfg.VersionFastCGIPorts) > 0 || g.cfg.GlobalFastCGIPort > 0 {
+            return "", fmt.Errorf("versi PHP %q untuk domain %s belum memiliki port FastCGI terdaftar", target, project.Domain)
+        }
+        return g.cfg.UpstreamName, nil
+    }
+    if g.cfg.GlobalFastCGIPort > 0 {
+        return fmt.Sprintf("127.0.0.1:%d", g.cfg.GlobalFastCGIPort), nil
+    }
+    return g.cfg.UpstreamName, nil
+}
+
+// SnapshotAutoConfigs membaca seluruh file auto.*.conf saat ini agar dapat dipulihkan saat rollback.
+func (g *NginxGenerator) SnapshotAutoConfigs() (map[string][]byte, error) {
+    entries, err := os.ReadDir(g.cfg.SitesEnabledDir)
+    if err != nil {
+        if errors.Is(err, os.ErrNotExist) {
+            return map[string][]byte{}, nil
+        }
+        return nil, fmt.Errorf("gagal membaca snapshot sites-enabled: %w", err)
+    }
+
+    snap := make(map[string][]byte, len(entries))
+    for _, entry := range entries {
+        if entry.IsDir() {
+            continue
+        }
+        name := entry.Name()
+        lower := strings.ToLower(name)
+        if !strings.HasPrefix(lower, autoConfigPrefix) || !strings.HasSuffix(lower, autoConfigSuffix) {
+            continue
+        }
+        raw, readErr := os.ReadFile(filepath.Join(g.cfg.SitesEnabledDir, name))
+        if readErr != nil {
+            return nil, fmt.Errorf("gagal membaca snapshot vhost %s: %w", name, readErr)
+        }
+        snap[name] = raw
+    }
+    return snap, nil
+}
+
+// RestoreAutoConfigs memulihkan seluruh file auto.*.conf ke kondisi snapshot sebelumnya.
+func (g *NginxGenerator) RestoreAutoConfigs(snapshot map[string][]byte) error {
+    if err := os.MkdirAll(g.cfg.SitesEnabledDir, 0o755); err != nil {
+        return fmt.Errorf("gagal menyiapkan sites-enabled saat rollback: %w", err)
+    }
+
+    entries, err := os.ReadDir(g.cfg.SitesEnabledDir)
+    if err != nil {
+        return fmt.Errorf("gagal membaca sites-enabled saat rollback: %w", err)
+    }
+
+    keepLower := make(map[string]struct{}, len(snapshot))
+    for name := range snapshot {
+        keepLower[strings.ToLower(name)] = struct{}{}
+    }
+
+    for _, entry := range entries {
+        if entry.IsDir() {
+            continue
+        }
+        name := entry.Name()
+        lower := strings.ToLower(name)
+        if !strings.HasPrefix(lower, autoConfigPrefix) || !strings.HasSuffix(lower, autoConfigSuffix) {
+            continue
+        }
+        if _, keep := keepLower[lower]; !keep {
+            _ = os.Remove(filepath.Join(g.cfg.SitesEnabledDir, name))
+        }
+    }
+
+    for name, content := range snapshot {
+        targetPath := filepath.Join(g.cfg.SitesEnabledDir, name)
+        if err := writeFileAtomic(targetPath, content); err != nil {
+            return fmt.Errorf("gagal memulihkan vhost %s: %w", name, err)
+        }
+    }
+    return nil
 }
 
 func (g *NginxGenerator) removeStaleAutoConfigs(expectedFiles map[string]struct{}) (bool, error) {

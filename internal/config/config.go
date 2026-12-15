@@ -6,6 +6,7 @@ import (
     "fmt"
     "os"
     "path/filepath"
+    "sort"
     "strings"
 
     "havenamp/internal/sys"
@@ -44,8 +45,10 @@ type AppConfig struct {
     Version           string      `json:"version"`
     FirstRunCompleted bool        `json:"firstRunCompleted"`
     ActiveWebServer   string      `json:"activeWebServer"`
-    ActivePHPVersion  string      `json:"activePhpVersion"`
-    Ports             PortsConfig `json:"ports"`
+    ActivePHPVersion  string            `json:"activePhpVersion"`
+    PHPVersionPorts   map[string]int    `json:"phpVersionPorts,omitempty"`
+    PHPVersionDirs    map[string]string `json:"phpVersionDirs,omitempty"`
+    Ports             PortsConfig       `json:"ports"`
     PHPPoolWorkers    int         `json:"phpPoolWorkers"`
     SyncUserPath      bool        `json:"syncUserPath"`
     MinimizeToTray    bool        `json:"minimizeToTray"`
@@ -145,6 +148,29 @@ func Validate(cfg AppConfig) error {
     provider := strings.ToLower(strings.TrimSpace(cfg.ShareProvider))
     if provider != "" && provider != ProviderCloudflare && provider != ProviderNgrok {
         return fmt.Errorf("penyedia tunnel %q tidak dikenali (gunakan %q atau %q)", cfg.ShareProvider, ProviderCloudflare, ProviderNgrok)
+    }
+
+    if len(cfg.PHPVersionPorts) > 0 {
+        verKeys := make([]string, 0, len(cfg.PHPVersionPorts))
+        for k := range cfg.PHPVersionPorts {
+            verKeys = append(verKeys, k)
+        }
+        sort.Strings(verKeys)
+
+        seenPHPPorts := make(map[int]string, len(verKeys))
+        for _, verID := range verKeys {
+            port := cfg.PHPVersionPorts[verID]
+            if err := validatePortRange("PHP "+verID, port); err != nil {
+                return err
+            }
+            if port == cfg.Ports.HTTP || port == cfg.Ports.HTTPS || port == cfg.Ports.MySQL {
+                return fmt.Errorf("port PHP %s (%d) bentrok dengan port layanan inti", verID, port)
+            }
+            if prevVer, clash := seenPHPPorts[port]; clash {
+                return fmt.Errorf("port PHP %d bentrok antara versi %s dan %s", port, prevVer, verID)
+            }
+            seenPHPPorts[port] = verID
+        }
     }
 
     return nil
@@ -248,6 +274,7 @@ func normalizeDefaults(cfg *AppConfig) {
     if cfg.PHPPoolWorkers <= 0 {
         cfg.PHPPoolWorkers = DefaultPHPWorkers
     }
+    cfg.ActivePHPVersion = strings.TrimSpace(cfg.ActivePHPVersion)
     cfg.ShareProvider = strings.ToLower(strings.TrimSpace(cfg.ShareProvider))
     if cfg.ShareProvider == "" {
         cfg.ShareProvider = ProviderCloudflare

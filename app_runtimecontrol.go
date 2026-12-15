@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"havenamp/internal/drivers"
 	"havenamp/internal/runtimecontrol"
 )
 
@@ -35,7 +36,17 @@ func (a *App) ValidateNginxConfig() (runtimecontrol.NginxValidationResult, error
 
 // ListPHPExtensions memindai folder ext/ PHP aktif, status php.ini, dan modul yang termuat (`php -m`).
 func (a *App) ListPHPExtensions() ([]runtimecontrol.PHPExtensionInfo, error) {
+	return a.ListPHPExtensionsForVersion("")
+}
+
+// ListPHPExtensionsForVersion memindai folder ext/, php.ini, dan `php -m` untuk versi PHP target ("global" atau ID spesifik).
+func (a *App) ListPHPExtensionsForVersion(versionID string) ([]runtimecontrol.PHPExtensionInfo, error) {
 	s, err := a.snapshot()
+	if err != nil {
+		return nil, err
+	}
+
+	mgr, _, err := a.phpExtensionManagerForVersion(s, versionID)
 	if err != nil {
 		return nil, err
 	}
@@ -45,11 +56,16 @@ func (a *App) ListPHPExtensions() ([]runtimecontrol.PHPExtensionInfo, error) {
 		ctx = context.Background()
 	}
 
-	return a.phpExtensionManager(s).List(ctx)
+	return mgr.List(ctx)
 }
 
 // SetPHPExtensionEnabled mengaktifkan atau menonaktifkan satu ekstensi PHP secara atomik dengan auto-rollback.
 func (a *App) SetPHPExtensionEnabled(name string, enabled bool) (runtimecontrol.PHPExtensionToggleResult, error) {
+	return a.SetPHPExtensionEnabledForVersion("", name, enabled)
+}
+
+// SetPHPExtensionEnabledForVersion mengubah ekstensi php.ini untuk versi PHP target dengan verifikasi `php -m` dan auto-rollback.
+func (a *App) SetPHPExtensionEnabledForVersion(versionID string, name string, enabled bool) (runtimecontrol.PHPExtensionToggleResult, error) {
 	trimmed := strings.ToLower(strings.TrimSpace(name))
 	if !runtimecontrol.IsSafeExtensionName(trimmed) {
 		return runtimecontrol.PHPExtensionToggleResult{}, fmt.Errorf("runtimecontrol: nama ekstensi %q tidak valid", name)
@@ -64,10 +80,13 @@ func (a *App) SetPHPExtensionEnabled(name string, enabled bool) (runtimecontrol.
 	if err != nil {
 		return runtimecontrol.PHPExtensionToggleResult{}, err
 	}
-	if s.php != nil && s.php.IsInstalled() {
-		if err := s.php.InitIfNeeded(); err != nil {
-			return runtimecontrol.PHPExtensionToggleResult{}, err
-		}
+
+	mgr, targetDir, err := a.phpExtensionManagerForVersion(s, versionID)
+	if err != nil {
+		return runtimecontrol.PHPExtensionToggleResult{}, err
+	}
+	if err := ensureTargetPHPIniReady(s, targetDir); err != nil {
+		return runtimecontrol.PHPExtensionToggleResult{}, err
 	}
 
 	ctx := s.ctx
@@ -75,11 +94,16 @@ func (a *App) SetPHPExtensionEnabled(name string, enabled bool) (runtimecontrol.
 		ctx = context.Background()
 	}
 
-	return a.phpExtensionManager(s).SetEnabled(ctx, trimmed, enabled)
+	return mgr.SetEnabled(ctx, trimmed, enabled)
 }
 
 // ResetPHPExtensionsToDefault mengembalikan daftar ekstensi php.ini ke preset standar HavenAMP dengan auto-rollback.
 func (a *App) ResetPHPExtensionsToDefault() (runtimecontrol.PHPExtensionsResetResult, error) {
+	return a.ResetPHPExtensionsToDefaultForVersion("")
+}
+
+// ResetPHPExtensionsToDefaultForVersion mereset ekstensi php.ini untuk versi PHP target ke preset standar dengan auto-rollback.
+func (a *App) ResetPHPExtensionsToDefaultForVersion(versionID string) (runtimecontrol.PHPExtensionsResetResult, error) {
 	if !a.phpExtMu.TryLock() {
 		return runtimecontrol.PHPExtensionsResetResult{}, errors.New("operasi ekstensi PHP sedang berjalan; tunggu hingga selesai")
 	}
@@ -89,10 +113,13 @@ func (a *App) ResetPHPExtensionsToDefault() (runtimecontrol.PHPExtensionsResetRe
 	if err != nil {
 		return runtimecontrol.PHPExtensionsResetResult{}, err
 	}
-	if s.php != nil && s.php.IsInstalled() {
-		if err := s.php.InitIfNeeded(); err != nil {
-			return runtimecontrol.PHPExtensionsResetResult{}, err
-		}
+
+	mgr, targetDir, err := a.phpExtensionManagerForVersion(s, versionID)
+	if err != nil {
+		return runtimecontrol.PHPExtensionsResetResult{}, err
+	}
+	if err := ensureTargetPHPIniReady(s, targetDir); err != nil {
+		return runtimecontrol.PHPExtensionsResetResult{}, err
 	}
 
 	ctx := s.ctx
@@ -100,12 +127,41 @@ func (a *App) ResetPHPExtensionsToDefault() (runtimecontrol.PHPExtensionsResetRe
 		ctx = context.Background()
 	}
 
-	return a.phpExtensionManager(s).ResetToDefault(ctx)
+	return mgr.ResetToDefault(ctx)
 }
 
 func (a *App) phpExtensionManager(s appSnapshot) *runtimecontrol.PHPExtensionManager {
-	if a.phpExtMgrFn != nil {
-		return a.phpExtMgrFn(s)
+	mgr, _, _ := a.phpExtensionManagerForVersion(s, "")
+	return mgr
+}
+
+func (a *App) phpExtensionManagerForVersion(s appSnapshot, versionID string) (*runtimecontrol.PHPExtensionManager, string, error) {
+	trimmed := strings.TrimSpace(versionID)
+	if trimmed == "" && a.phpExtMgrFn != nil {
+		return a.phpExtMgrFn(s), "", nil
+	}
+
+	versions, _ := discoverPHPVersionsForSnapshot(s)
+	if len(versions) > 0 {
+		target, err := runtimecontrol.ResolvePHPVersion(versions, trimmed)
+		if err != nil {
+			return nil, "", err
+		}
+		return &runtimecontrol.PHPExtensionManager{
+			PHPExePath: target.PHPExePath,
+			PHPIniPath: target.IniPath,
+			ExtDir:     target.ExtDir,
+			IsPHPRunning: func() bool {
+				if s.phpPools != nil {
+					return s.phpPools.RunningVersions()[target.ID]
+				}
+				return s.php != nil && s.php.Status().Running
+			},
+		}, target.Dir, nil
+	}
+
+	if trimmed != "" && !strings.EqualFold(trimmed, runtimecontrol.PHPVersionGlobal) {
+		return nil, "", errors.New("tidak ada runtime PHP yang terdeteksi")
 	}
 
 	phpDir := s.paths.PHPCurrentDir()
@@ -122,5 +178,25 @@ func (a *App) phpExtensionManager(s appSnapshot) *runtimecontrol.PHPExtensionMan
 		IsPHPRunning: func() bool {
 			return s.php != nil && s.php.Status().Running
 		},
+	}, phpDir, nil
+}
+
+func ensureTargetPHPIniReady(s appSnapshot, targetDir string) error {
+	if strings.TrimSpace(targetDir) == "" {
+		if s.php != nil && s.php.IsInstalled() {
+			return s.php.InitIfNeeded()
+		}
+		return nil
 	}
+	if s.php != nil && s.php.IsInstalled() && strings.EqualFold(filepath.Clean(targetDir), filepath.Clean(s.php.ActiveDir())) {
+		return s.php.InitIfNeeded()
+	}
+	drv := drivers.NewPHPDriver(s.pm, drivers.PHPConfig{
+		Paths:      s.paths,
+		VersionDir: targetDir,
+	})
+	if drv.IsInstalled() {
+		return drv.InitIfNeeded()
+	}
+	return nil
 }

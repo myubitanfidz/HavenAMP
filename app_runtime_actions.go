@@ -121,8 +121,15 @@ func (a *App) InstallBinaryZip(zipPath string, activateAfterInstall bool) (insta
 
 			a.stateMu.Lock()
 			a.cfg.ActivePHPVersion = res.VersionName
+			_ = a.refreshPHPStateLocked()
+			_ = config.Save(cfgPath, a.cfg)
 			a.stateMu.Unlock()
 			res.Activated = true
+		} else {
+			a.stateMu.Lock()
+			_ = a.refreshPHPStateLocked()
+			_ = config.Save(filepath.Join(paths.Root, "config", "app.json"), a.cfg)
+			a.stateMu.Unlock()
 		}
 	}
 
@@ -416,52 +423,10 @@ func (a *App) GetModulesState() (ModulesState, error) {
 	}, nil
 }
 
-// SwitchPHPVersion memindahkan junction bin/php/current dan merestart worker PHP bila sedang aktif.
+// SwitchPHPVersion memindahkan versi PHP global dan merestart worker PHP bila sedang aktif.
 func (a *App) SwitchPHPVersion(versionName string) error {
-	a.opMu.Lock()
-	defer a.opMu.Unlock()
-
-	s, err := a.snapshot()
-	if err != nil {
-		return err
-	}
-	php, paths, cfg := s.php, s.paths, s.cfg
-
-	wasRunning := php.Status().Running
-	if wasRunning {
-		if err := php.Stop(); err != nil {
-			return fmt.Errorf("gagal menghentikan worker PHP sebelum berpindah versi: %w", err)
-		}
-	}
-
-	if _, err := sys.SwitchPHPVersion(paths.PHPDir(), versionName); err != nil {
-		return err
-	}
-
-	if err := php.InitIfNeeded(); err != nil {
-		return err
-	}
-
-	cfg.ActivePHPVersion = versionName
-	cfgPath := filepath.Join(paths.Root, "config", "app.json")
-	if err := config.Save(cfgPath, cfg); err != nil {
-		return err
-	}
-
-	a.stateMu.Lock()
-	a.cfg.ActivePHPVersion = versionName
-	a.stateMu.Unlock()
-
-	if a.versionCache != nil {
-		a.versionCache.Invalidate(filepath.Join(paths.PHPCurrentDir(), "php-cgi.exe"))
-	}
-
-	if wasRunning {
-		err := php.Start()
-		a.refreshTrayTooltip()
-		return err
-	}
-	return nil
+	_, err := a.SetGlobalPHPVersion(versionName)
+	return err
 }
 
 // TogglePHPExtension mengaktifkan atau menonaktifkan ekstensi pada php.ini versi aktif.
@@ -610,7 +575,7 @@ func (a *App) InspectCorePorts() ([]core.PortStatus, error) {
 		return nil, err
 	}
 	ports := []int{s.cfg.Ports.HTTP, s.cfg.Ports.HTTPS, s.cfg.Ports.MySQL}
-	ports = append(ports, s.php.WorkerPorts()...)
+	ports = append(ports, activePHPWorkerPortsForSnapshot(s)...)
 
 	return core.InspectPorts(ports)
 }
@@ -641,10 +606,7 @@ func (a *App) GetPortConflicts() ([]core.PortConflictInfo, error) {
 			}
 		}
 	}
-	var phpPorts []int
-	if php != nil {
-		phpPorts = php.WorkerPorts()
-	}
+	phpPorts := activePHPWorkerPortsForSnapshot(s)
 	return core.DetectPortConflictsWithRuntime(
 		cfg.Ports.HTTP,
 		cfg.Ports.HTTPS,
@@ -669,10 +631,7 @@ func (a *App) SwitchToSafePorts() (SettingsResult, error) {
 	}
 	prevCfg, paths, prevNginx, prevPHP, prevMySQL := s.cfg, s.paths, s.nginx, s.php, s.mysql
 
-	var phpPorts []int
-	if prevPHP != nil {
-		phpPorts = prevPHP.WorkerPorts()
-	}
+	phpPorts := activePHPWorkerPortsForSnapshot(s)
 	plan, err := core.ResolveSafePortsWithRuntime(
 		prevCfg.Ports.HTTP,
 		prevCfg.Ports.HTTPS,
