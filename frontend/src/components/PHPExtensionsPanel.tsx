@@ -1,24 +1,34 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
+  formatPHPVersionLabel,
+  resolveExtensionTargetVersion,
+  shouldShowExtensionVersionSelector,
+} from "../lib/phpVersionHelpers";
+import {
   formatError,
+  getPHPVersions,
   havenampApi,
-  listPHPExtensions,
-  resetPHPExtensionsToDefault,
-  setPHPExtensionEnabled,
+  listPHPExtensionsForVersion,
+  resetPHPExtensionsToDefaultForVersion,
+  setPHPExtensionEnabledForVersion,
 } from "../lib/wailsBridge";
-import type { PHPExtensionInfo } from "../types/runtimeControl";
+import type { PHPExtensionInfo, PHPVersionsOverview } from "../types/runtimeControl";
 
 type ExtensionFilter = "all" | "enabled" | "disabled";
 
 interface PHPExtensionsPanelProps {
+  phpOverview?: PHPVersionsOverview | null;
   onRefreshDashboard: () => Promise<void>;
   onNotify: (tone: "ok" | "warn" | "err", message: string) => void;
 }
 
 export const PHPExtensionsPanel = memo(function PHPExtensionsPanel({
+  phpOverview,
   onRefreshDashboard,
   onNotify,
 }: PHPExtensionsPanelProps) {
+  const [localOverview, setLocalOverview] = useState<PHPVersionsOverview | null>(null);
+  const [targetVersionId, setTargetVersionId] = useState("");
   const [extensions, setExtensions] = useState<PHPExtensionInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -33,23 +43,45 @@ export const PHPExtensionsPanel = memo(function PHPExtensionsPanel({
   const [pendingDisableExt, setPendingDisableExt] = useState<PHPExtensionInfo | null>(null);
 
   const searchInputId = useId();
+  const versionSelectId = useId();
   const resetDialogTitleId = useId();
   const disableDialogTitleId = useId();
   const resetDialogRef = useRef<HTMLDialogElement | null>(null);
   const disableDialogRef = useRef<HTMLDialogElement | null>(null);
 
+  const activeOverview = phpOverview !== undefined ? phpOverview : localOverview;
+  const availableVersions = activeOverview?.versions ?? [];
+  const showVersionSelector = shouldShowExtensionVersionSelector(availableVersions);
+  const effectiveTargetVersion = resolveExtensionTargetVersion(targetVersionId, activeOverview);
+
+  useEffect(() => {
+    if (phpOverview !== undefined) {
+      return;
+    }
+    void getPHPVersions()
+      .then((ov) => setLocalOverview(ov))
+      .catch(() => {});
+  }, [phpOverview]);
+
+  useEffect(() => {
+    const globalId = activeOverview?.globalVersionId ?? "";
+    if (globalId) {
+      setTargetVersionId(globalId);
+    }
+  }, [activeOverview?.globalVersionId]);
+
   const fetchExtensions = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
     try {
-      const list = await listPHPExtensions();
+      const list = await listPHPExtensionsForVersion(effectiveTargetVersion);
       setExtensions(list);
     } catch (err) {
       setLoadError(formatError(err));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [effectiveTargetVersion]);
 
   useEffect(() => {
     void fetchExtensions();
@@ -94,7 +126,11 @@ export const PHPExtensionsPanel = memo(function PHPExtensionsPanel({
     setBusyKey(`ext:${extName}`);
     setFeedback(null);
     try {
-      const res = await setPHPExtensionEnabled(extName, nextEnabled);
+      const res = await setPHPExtensionEnabledForVersion(
+        effectiveTargetVersion,
+        extName,
+        nextEnabled
+      );
       const tone = res.verified ? "ok" : "warn";
       setFeedback({ tone, message: res.message });
       onNotify(tone, res.message);
@@ -154,7 +190,7 @@ export const PHPExtensionsPanel = memo(function PHPExtensionsPanel({
     setBusyKey("reset");
     setFeedback(null);
     try {
-      const res = await resetPHPExtensionsToDefault();
+      const res = await resetPHPExtensionsToDefaultForVersion(effectiveTargetVersion);
       const tone = res.verified ? "ok" : "warn";
       setFeedback({ tone, message: res.message });
       onNotify(tone, res.message);
@@ -255,6 +291,32 @@ export const PHPExtensionsPanel = memo(function PHPExtensionsPanel({
         ) : null}
 
         <div className="rc-toolbar">
+          {showVersionSelector ? (
+            <div className="rc-version-select-wrap">
+              <label htmlFor={versionSelectId} className="sr-only">
+                Target versi PHP untuk php.ini
+              </label>
+              <select
+                id={versionSelectId}
+                className="input-select input-select-sm mono"
+                value={effectiveTargetVersion}
+                disabled={isBusy}
+                onChange={(e) => {
+                  setTargetVersionId(e.target.value);
+                  setFeedback(null);
+                  setRestartRequired(false);
+                }}
+              >
+                {availableVersions.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {formatPHPVersionLabel(v)}
+                    {v.isGlobal ? " (Global)" : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : null}
+
           <div className="rc-search-wrap">
             <label htmlFor={searchInputId} className="sr-only">
               Cari ekstensi PHP

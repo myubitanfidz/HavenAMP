@@ -14,6 +14,7 @@ export interface AppConfig {
   firstRunCompleted: boolean;
   activeWebServer: string;
   activePhpVersion: string;
+  phpVersionPorts?: Record<string, number>;
   ports: PortsConfig;
   phpPoolWorkers: number;
   syncUserPath: boolean;
@@ -145,6 +146,7 @@ export interface Project {
   rootPath: string;
   documentRoot: string;
   framework: string;
+  phpVersion?: string;
   sslEnabled: boolean;
   autoManaged: boolean;
   createdAt: string;

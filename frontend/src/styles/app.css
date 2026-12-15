@@ -2859,3 +2859,106 @@ dialog.project-modal {
   opacity: 0.45;
   cursor: not-allowed;
 }
+
+/* Multi-PHP version switchers */
+.php-ver-header-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.php-ver-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.php-ver-selector-row {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.php-ver-select-field {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.php-ver-select-wrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.php-ver-select-wrap .input-select {
+  max-width: 340px;
+}
+
+.php-ver-applying {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: 12px;
+}
+
+.php-ver-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.php-ver-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.php-ver-row:last-child {
+  border-bottom: none;
+}
+
+.php-ver-meta,
+.php-ver-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.php-ver-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.php-ver-id {
+  font-size: 11.5px;
+}
+
+.rc-version-select-wrap {
+  flex: 0 1 220px;
+  min-width: 170px;
+}
+
+.input-select-sm {
+  height: 30px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.project-php-select {
+  width: auto;
+  min-width: 155px;
+  max-width: 220px;
+}

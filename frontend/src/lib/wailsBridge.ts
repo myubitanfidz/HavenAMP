@@ -8,10 +8,13 @@ import type {
   DiagnosticReport,
 } from "../types/diagnostics";
 import type {
+  DomainPHPVersionResult,
   NginxValidationResult,
   PHPExtensionInfo,
   PHPExtensionToggleResult,
   PHPExtensionsResetResult,
+  PHPVersionSwitchResult,
+  PHPVersionsOverview,
 } from "../types/runtimeControl";
 import type {
   ActionResult,
@@ -52,9 +55,19 @@ interface WailsAppBindings {
   RunDiagnostics(): Promise<DiagnosticReport>;
   RunDiagnosticSelfHeal(checkId: DiagnosticCheckID): Promise<DiagnosticHealResult>;
   ValidateNginxConfig(): Promise<NginxValidationResult>;
+  GetPHPVersions(): Promise<PHPVersionsOverview>;
+  SetGlobalPHPVersion(versionId: string): Promise<PHPVersionSwitchResult>;
+  SetDomainPHPVersion(projectId: string, versionId: string): Promise<DomainPHPVersionResult>;
   ListPHPExtensions(): Promise<PHPExtensionInfo[]>;
+  ListPHPExtensionsForVersion(versionId: string): Promise<PHPExtensionInfo[]>;
   SetPHPExtensionEnabled(name: string, enabled: boolean): Promise<PHPExtensionToggleResult>;
+  SetPHPExtensionEnabledForVersion(
+    versionId: string,
+    name: string,
+    enabled: boolean
+  ): Promise<PHPExtensionToggleResult>;
   ResetPHPExtensionsToDefault(): Promise<PHPExtensionsResetResult>;
+  ResetPHPExtensionsToDefaultForVersion(versionId: string): Promise<PHPExtensionsResetResult>;
   StartAllServices(): Promise<ActionResult>;
   StopAllServices(): Promise<ActionResult>;
   StartService(serviceId: string): Promise<void>;
@@ -234,6 +247,137 @@ export async function validateNginxConfig(): Promise<NginxValidationResult> {
   }
   try {
     return await fn();
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Lists installed PHP versions, isolated FastCGI ports, and active global selection. */
+export async function getPHPVersions(): Promise<PHPVersionsOverview> {
+  const fn = typeof window !== "undefined" ? window.go?.main?.App?.GetPHPVersions : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk membaca daftar versi PHP. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    const res = await fn();
+    return {
+      globalVersionId: res?.globalVersionId ?? "",
+      globalPort: res?.globalPort ?? 0,
+      phpRunning: Boolean(res?.phpRunning),
+      versions: Array.isArray(res?.versions) ? res.versions : [],
+    };
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Switches HavenAMP's global PHP version with nginx -t pre-validation and automatic rollback. */
+export async function setGlobalPHPVersion(versionId: string): Promise<PHPVersionSwitchResult> {
+  const fn = typeof window !== "undefined" ? window.go?.main?.App?.SetGlobalPHPVersion : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk mengganti versi PHP global. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(versionId);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Sets a .test domain's PHP version ("global" or specific version ID) with nginx -t rollback safety. */
+export async function setDomainPHPVersion(
+  projectId: string,
+  versionId: string
+): Promise<DomainPHPVersionResult> {
+  const fn = typeof window !== "undefined" ? window.go?.main?.App?.SetDomainPHPVersion : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk mengubah versi PHP domain. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(projectId, versionId);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Lists PHP extensions discovered in ext/ for a target PHP version ("global" or specific ID). */
+export async function listPHPExtensionsForVersion(
+  versionId = ""
+): Promise<PHPExtensionInfo[]> {
+  const app = typeof window !== "undefined" ? window.go?.main?.App : undefined;
+  const fn = versionId
+    ? app?.ListPHPExtensionsForVersion
+    : app?.ListPHPExtensionsForVersion ?? app?.ListPHPExtensions;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk membaca daftar ekstensi PHP. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    const res =
+      versionId || fn === app?.ListPHPExtensionsForVersion
+        ? await (fn as (v: string) => Promise<PHPExtensionInfo[]>)(versionId)
+        : await (fn as () => Promise<PHPExtensionInfo[]>)();
+    return Array.isArray(res) ? res : [];
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Enables or disables one PHP extension in a target PHP version's php.ini with auto-rollback. */
+export async function setPHPExtensionEnabledForVersion(
+  versionId: string,
+  name: string,
+  enabled: boolean
+): Promise<PHPExtensionToggleResult> {
+  const app = typeof window !== "undefined" ? window.go?.main?.App : undefined;
+  const fn = versionId
+    ? app?.SetPHPExtensionEnabledForVersion
+    : app?.SetPHPExtensionEnabledForVersion ?? app?.SetPHPExtensionEnabled;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk mengubah ekstensi PHP. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    if (versionId || fn === app?.SetPHPExtensionEnabledForVersion) {
+      return await (
+        fn as (v: string, n: string, e: boolean) => Promise<PHPExtensionToggleResult>
+      )(versionId, name, enabled);
+    }
+    return await (fn as (n: string, e: boolean) => Promise<PHPExtensionToggleResult>)(
+      name,
+      enabled
+    );
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Resets php.ini extension directives for a target PHP version to HavenAMP defaults. */
+export async function resetPHPExtensionsToDefaultForVersion(
+  versionId = ""
+): Promise<PHPExtensionsResetResult> {
+  const app = typeof window !== "undefined" ? window.go?.main?.App : undefined;
+  const fn = versionId
+    ? app?.ResetPHPExtensionsToDefaultForVersion
+    : app?.ResetPHPExtensionsToDefaultForVersion ?? app?.ResetPHPExtensionsToDefault;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk mereset ekstensi PHP. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    if (versionId || fn === app?.ResetPHPExtensionsToDefaultForVersion) {
+      return await (fn as (v: string) => Promise<PHPExtensionsResetResult>)(versionId);
+    }
+    return await (fn as () => Promise<PHPExtensionsResetResult>)();
   } catch (err) {
     throw new Error(formatError(err));
   }

@@ -10,12 +10,19 @@ import {
   useState,
 } from "react";
 import { AppearanceSettingsCard } from "../components/AppearanceSettingsCard";
+import { GlobalPHPVersionCard } from "../components/GlobalPHPVersionCard";
 import { HavenAMPLogo } from "../components/HavenAMPLogo";
 import { NginxConfigCheckCard } from "../components/NginxConfigCheckCard";
 import { PHPExtensionsPanel } from "../components/PHPExtensionsPanel";
 import { PortConflictBanner } from "../components/PortConflictBanner";
-import { formatError, havenampApi, subscribeWailsEvent } from "../lib/wailsBridge";
+import {
+  formatError,
+  getPHPVersions,
+  havenampApi,
+  subscribeWailsEvent,
+} from "../lib/wailsBridge";
 import type { AppearanceSettings } from "../types/appearance";
+import type { PHPVersionsOverview } from "../types/runtimeControl";
 import type {
   AppConfig,
   HealthReport,
@@ -178,6 +185,8 @@ export const SettingsView = memo(function SettingsView({
   const [conflicts, setConflicts] = useState<PortConflictInfo[]>([]);
   const [health, setHealth] = useState<HealthReport | null>(null);
   const [healthSettled, setHealthSettled] = useState(false);
+  const [phpOverview, setPhpOverview] = useState<PHPVersionsOverview | null>(null);
+  const [phpOverviewLoading, setPhpOverviewLoading] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const uploadMaxId = useId();
   const memoryLimitId = useId();
@@ -216,6 +225,17 @@ export const SettingsView = memo(function SettingsView({
     }
   }, []);
 
+  const loadPHPOverview = useCallback(async () => {
+    setPhpOverviewLoading(true);
+    try {
+      setPhpOverview(await getPHPVersions());
+    } catch {
+      // Non-fatal if PHP discovery is unavailable during initial mount.
+    } finally {
+      setPhpOverviewLoading(false);
+    }
+  }, []);
+
   const runHealthCheck = useCallback(async () => {
     setBusyKey("health");
     try {
@@ -237,6 +257,7 @@ export const SettingsView = memo(function SettingsView({
     void loadSettings();
     void loadPHPQuick();
     void loadPortConflicts();
+    void loadPHPOverview();
     void runHealthCheck();
 
     return subscribeWailsEvent<PortConflictInfo[] | PortConflictInfo>(
@@ -245,7 +266,7 @@ export const SettingsView = memo(function SettingsView({
         setConflicts(Array.isArray(payload) ? payload : payload ? [payload] : []);
       }
     );
-  }, [loadSettings, loadPHPQuick, loadPortConflicts, runHealthCheck]);
+  }, [loadPHPOverview, loadPHPQuick, loadPortConflicts, loadSettings, runHealthCheck]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -253,7 +274,7 @@ export const SettingsView = memo(function SettingsView({
     try {
       const res = await havenampApi.UpdateSettings(form);
       await onRefreshDashboard();
-      await Promise.all([runHealthCheck(), loadPortConflicts()]);
+      await Promise.all([runHealthCheck(), loadPortConflicts(), loadPHPOverview()]);
 
       const notes: string[] = [];
       if (res.restarted?.length) {
@@ -334,8 +355,8 @@ export const SettingsView = memo(function SettingsView({
   };
 
   const handleModulesRefresh = useCallback(async () => {
-    await Promise.all([onRefreshDashboard(), runHealthCheck()]);
-  }, [onRefreshDashboard, runHealthCheck]);
+    await Promise.all([onRefreshDashboard(), runHealthCheck(), loadPHPOverview()]);
+  }, [loadPHPOverview, onRefreshDashboard, runHealthCheck]);
 
   const handleOpenTrustCADialog = () => {
     const dialog = trustDialogRef.current;
@@ -448,8 +469,16 @@ export const SettingsView = memo(function SettingsView({
         </Suspense>
       ) : tab === "runtime" ? (
         <div className="section-group">
+          <GlobalPHPVersionCard
+            overview={phpOverview}
+            loading={phpOverviewLoading}
+            onOverviewChange={setPhpOverview}
+            onRefreshDashboard={onRefreshDashboard}
+            onNotify={onNotify}
+          />
           <NginxConfigCheckCard onNotify={onNotify} />
           <PHPExtensionsPanel
+            phpOverview={phpOverview}
             onRefreshDashboard={onRefreshDashboard}
             onNotify={onNotify}
           />

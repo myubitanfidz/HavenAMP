@@ -1,6 +1,18 @@
 import { type FormEvent, memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { NewProjectModal } from "../components/NewProjectModal";
-import { formatError, havenampApi, subscribeWailsEvent } from "../lib/wailsBridge";
+import {
+  PHP_VERSION_GLOBAL,
+  formatFastCGIEndpoint,
+  formatPHPVersionLabel,
+  resolveDomainPHPStatus,
+} from "../lib/phpVersionHelpers";
+import {
+  formatError,
+  getPHPVersions,
+  havenampApi,
+  setDomainPHPVersion,
+  subscribeWailsEvent,
+} from "../lib/wailsBridge";
 import type {
   CreateProjectResult,
   Project,
@@ -10,6 +22,7 @@ import type {
   ShareStatus,
   TunnelInfo,
 } from "../types/havenamp";
+import type { PHPVersionsOverview } from "../types/runtimeControl";
 
 function CloudflareHelpDetails() {
   return (
@@ -99,8 +112,21 @@ export const ProjectsView = memo(function ProjectsView({
   const [editingNgrokToken, setEditingNgrokToken] = useState(false);
   const [ngrokTokenDirty, setNgrokTokenDirty] = useState(false);
   const [ngrokTokenError, setNgrokTokenError] = useState<string | null>(null);
+  const [phpOverview, setPhpOverview] = useState<PHPVersionsOverview | null>(null);
   const ngrokTokenInputRef = useRef<HTMLInputElement | null>(null);
   const ngrokTokenId = useId();
+
+  const loadPHPOverview = useCallback(async () => {
+    try {
+      setPhpOverview(await getPHPVersions());
+    } catch {
+      // Non-fatal if PHP discovery is unavailable.
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadPHPOverview();
+  }, [loadPHPOverview]);
 
   useEffect(() => {
     if (!sharedLoaded) {
@@ -408,11 +434,27 @@ export const ProjectsView = memo(function ProjectsView({
     try {
       const res = await havenampApi.SyncAllVHostsAndHosts();
       onProjectsChange(res.projects);
+      await loadPHPOverview();
       if (res.warning) {
         onNotify("warn", res.warning);
       } else {
         onNotify("ok", "Seluruh vhost Nginx dan file hosts Windows berhasil disinkronkan.");
       }
+    } catch (err) {
+      onNotify("err", formatError(err));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleChangeProjectPHPVersion = async (project: Project, nextVersionId: string) => {
+    setBusyKey(`php-${project.id}`);
+    try {
+      const res = await setDomainPHPVersion(project.id, nextVersionId);
+      onProjectsChange(res.projects);
+      setPhpOverview(res.overview);
+      await onRefreshDashboard();
+      onNotify("ok", res.message);
     } catch (err) {
       onNotify("err", formatError(err));
     } finally {
@@ -900,7 +942,14 @@ export const ProjectsView = memo(function ProjectsView({
             {projects.map((project) => {
               const activeTunnel = tunnelByProject.get(project.id);
               const sharingThis = busyKey === `share-${project.id}`;
+              const changingPHP = busyKey === `php-${project.id}`;
               const tunnelProvider: ShareProvider = activeTunnel?.provider ?? "cloudflare";
+              const phpVersions = phpOverview?.versions ?? [];
+              const phpStatus = resolveDomainPHPStatus(project.phpVersion, phpOverview);
+              const globalPHPInfo =
+                phpVersions.find((v) => v.isGlobal) ??
+                phpVersions.find((v) => v.id === phpOverview?.globalVersionId) ??
+                phpVersions[0];
 
               return (
                 <div className="row-item project-item" key={project.id}>
@@ -919,6 +968,31 @@ export const ProjectsView = memo(function ProjectsView({
                           {project.sslEnabled ? "HTTPS" : "HTTP"}
                         </span>
                         <span className="pill pill-muted">{project.framework}</span>
+                        {phpVersions.length > 0 && (
+                          <span
+                            className={`pill mono ${
+                              phpStatus.missingOverride
+                                ? "pill-warn"
+                                : phpStatus.running
+                                  ? "pill-ok"
+                                  : "pill-muted"
+                            }`}
+                            title={
+                              phpStatus.missingOverride
+                                ? `Versi PHP override ${phpStatus.selection} tidak ditemukan`
+                                : `${phpStatus.effectiveLabel} · FastCGI ${phpStatus.endpoint} (${
+                                    phpStatus.mode === "global" ? "mengikuti Global" : "override domain"
+                                  })`
+                            }
+                          >
+                            <span
+                              className={`dot ${
+                                phpStatus.running && !phpStatus.missingOverride ? "dot-ok" : "dot-off"
+                              }`}
+                            />
+                            {phpStatus.effectiveLabel} · {phpStatus.endpoint}
+                          </span>
+                        )}
                       </div>
 
                       <div
@@ -941,6 +1015,34 @@ export const ProjectsView = memo(function ProjectsView({
                     </div>
 
                     <div className="btn-row project-item-actions">
+                      {phpVersions.length > 0 && (
+                        <select
+                          className="input-select input-select-sm mono project-php-select"
+                          aria-label={`Versi PHP untuk ${project.domain}`}
+                          title="Pilih versi PHP untuk domain ini"
+                          value={phpStatus.selection}
+                          disabled={isBusy}
+                          onChange={(e) =>
+                            void handleChangeProjectPHPVersion(project, e.target.value)
+                          }
+                        >
+                          <option value={PHP_VERSION_GLOBAL}>
+                            Global (
+                            {globalPHPInfo ? formatPHPVersionLabel(globalPHPInfo) : "Default"})
+                          </option>
+                          {phpVersions.map((v) => (
+                            <option key={v.id} value={v.id}>
+                              {formatPHPVersionLabel(v)} ({formatFastCGIEndpoint(v.port)})
+                            </option>
+                          ))}
+                          {phpStatus.missingOverride && (
+                            <option value={phpStatus.selection}>
+                              {phpStatus.selection} (Tidak ada)
+                            </option>
+                          )}
+                        </select>
+                      )}
+                      {changingPHP && <span className="diag-spinner" aria-hidden="true" />}
                       <button
                         type="button"
                         className="btn btn-sm btn-primary"
