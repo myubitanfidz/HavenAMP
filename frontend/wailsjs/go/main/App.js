@@ -190,6 +190,14 @@ export function ResetDefaultSettings() {
   return window['go']['main']['App']['ResetDefaultSettings']();
 }
 
+export function RunDiagnosticSelfHeal(arg1) {
+  return window['go']['main']['App']['RunDiagnosticSelfHeal'](arg1);
+}
+
+export function RunDiagnostics() {
+  return window['go']['main']['App']['RunDiagnostics']();
+}
+
 export function RunFirstTimeSetup() {
   return window['go']['main']['App']['RunFirstTimeSetup']();
 }

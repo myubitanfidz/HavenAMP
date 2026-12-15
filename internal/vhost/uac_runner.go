@@ -105,6 +105,24 @@ func RunTrustCAElevated(ctx context.Context, helperExePath string, certPath stri
     return runHelperElevated(ctx, helperExePath, []string{"-action", "trust-ca", "-cert-file", absCert})
 }
 
+// RunHardenACLElevated mengunci ACL direktori sensitif runtime HavenAMP via helper berelevasi UAC.
+func RunHardenACLElevated(ctx context.Context, helperExePath string, runtimeRoot string) error {
+    trimmed := strings.TrimSpace(runtimeRoot)
+    if trimmed == "" {
+        return errors.New("path runtimeRoot tidak boleh kosong")
+    }
+    absRoot, err := filepath.Abs(trimmed)
+    if err != nil {
+        return fmt.Errorf("gagal menyelesaikan path absolut runtimeRoot: %w", err)
+    }
+    info, statErr := os.Stat(absRoot)
+    if statErr != nil || !info.IsDir() {
+        return fmt.Errorf("direktori runtime tidak ditemukan di %s", absRoot)
+    }
+
+    return runHelperElevated(ctx, helperExePath, []string{"-action", "harden-acl", "-runtime-root", absRoot})
+}
+
 func runHelperElevated(ctx context.Context, helperExePath string, args []string) error {
     if !fileExists(helperExePath) {
         return fmt.Errorf("binary helper hosts tidak ditemukan di %s", helperExePath)

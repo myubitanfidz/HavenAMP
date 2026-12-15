@@ -17,8 +17,9 @@ import (
 
     "golang.org/x/sys/windows"
 
-    "havenamp/internal/ssl"
-    "havenamp/internal/vhost"
+	"havenamp/internal/ssl"
+	"havenamp/internal/sys"
+	"havenamp/internal/vhost"
 )
 
 const (
@@ -31,21 +32,22 @@ var isProcessElevated = func() bool {
 }
 
 func main() {
-    action := flag.String("action", "sync", "aksi yang dijalankan (sync | trust-ca | untrust-ca)")
+    action := flag.String("action", "sync", "aksi yang dijalankan (sync | trust-ca | untrust-ca | harden-acl)")
     domainsFile := flag.String("domains-file", "", "path file teks berisi daftar domain (satu per baris)")
     hostsFile := flag.String("hosts-file", vhost.DefaultWindowsHostsPath, "path target file hosts Windows")
     certFile := flag.String("cert-file", "", "path file sertifikat Root CA (.crt) untuk dipasang ke Windows Root Store")
     caName := flag.String("ca-name", ssl.RootCACommonName, "CommonName Root CA untuk penghapusan dari Windows Root Store")
+    runtimeRoot := flag.String("runtime-root", "", "path direktori runtime HavenAMP untuk hardening ACL")
     skipFlush := flag.Bool("skip-flush", false, "lewati pembersihan cache DNS (untuk pengujian)")
     flag.Parse()
 
-    if err := run(*action, *domainsFile, *hostsFile, *certFile, *caName, *skipFlush); err != nil {
+    if err := run(*action, *domainsFile, *hostsFile, *certFile, *caName, *runtimeRoot, *skipFlush); err != nil {
         fmt.Fprintf(os.Stderr, "havenamp-hosts error: %v\n", err)
         os.Exit(1)
     }
 }
 
-func run(action, domainsFile, hostsFile, certFile, caName string, skipFlush bool) error {
+func run(action, domainsFile, hostsFile, certFile, caName, runtimeRoot string, skipFlush bool) error {
     switch action {
     case "sync":
         if strings.TrimSpace(domainsFile) == "" {
@@ -77,9 +79,58 @@ func run(action, domainsFile, hostsFile, certFile, caName string, skipFlush bool
     case "untrust-ca":
         return ssl.UntrustCertInWindowsStore(caName)
 
+    case "harden-acl":
+        validatedRoot, err := validateHardenACLRuntimeRoot(runtimeRoot)
+        if err != nil {
+            return err
+        }
+        return sys.HardenSensitiveRuntimePaths(validatedRoot)
+
     default:
         return fmt.Errorf("aksi %q tidak dikenali", action)
     }
+}
+
+func validateHardenACLRuntimeRoot(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("flag -runtime-root wajib diisi untuk aksi harden-acl")
+	}
+	if strings.HasPrefix(trimmed, `\\`) || strings.HasPrefix(trimmed, `//`) {
+		return "", fmt.Errorf("path jaringan UNC tidak diizinkan untuk harden-acl: %s", trimmed)
+	}
+	cleaned := filepath.Clean(trimmed)
+	if !filepath.IsAbs(cleaned) {
+		return "", fmt.Errorf("flag -runtime-root harus berupa path absolut: %s", cleaned)
+	}
+	if filepath.Dir(cleaned) == cleaned {
+		return "", fmt.Errorf("flag -runtime-root tidak boleh berupa root drive: %s", cleaned)
+	}
+	if !strings.EqualFold(filepath.Base(cleaned), "runtime") {
+		return "", fmt.Errorf("flag -runtime-root harus menunjuk ke direktori bernama runtime: %s", cleaned)
+	}
+
+	sysRoot := strings.TrimSpace(os.Getenv("SystemRoot"))
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
+	}
+	cleanSysRoot := strings.ToLower(strings.TrimRight(filepath.Clean(sysRoot), `\/`))
+	lowerCleaned := strings.ToLower(cleaned)
+	if lowerCleaned == cleanSysRoot || strings.HasPrefix(lowerCleaned, cleanSysRoot+`\`) {
+		return "", fmt.Errorf("flag -runtime-root tidak boleh berada di dalam direktori sistem %s", sysRoot)
+	}
+
+	info, err := os.Lstat(cleaned)
+	if err != nil {
+		return "", fmt.Errorf("direktori runtime %s tidak dapat diakses: %w", cleaned, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("menolak harden-acl pada symlink %s", cleaned)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("target -runtime-root %s bukan direktori", cleaned)
+	}
+	return cleaned, nil
 }
 
 func readDomainsFile(path string) ([]string, error) {

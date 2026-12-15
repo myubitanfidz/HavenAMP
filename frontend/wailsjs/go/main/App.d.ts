@@ -10,6 +10,7 @@ import {ssl} from '../models';
 import {config} from '../models';
 import {installer} from '../models';
 import {db} from '../models';
+import {diagnostics} from '../models';
 import {vhost} from '../models';
 import {setup} from '../models';
 
@@ -106,6 +107,10 @@ export function RelocateProject(arg1:string,arg2:string):Promise<main.ProjectSyn
 export function RemoveProject(arg1:string):Promise<main.ProjectSyncResult>;
 
 export function ResetDefaultSettings():Promise<main.SettingsResult>;
+
+export function RunDiagnosticSelfHeal(arg1:string):Promise<diagnostics.HealResult>;
+
+export function RunDiagnostics():Promise<diagnostics.Report>;
 
 export function RunFirstTimeSetup():Promise<setup.Report>;
 

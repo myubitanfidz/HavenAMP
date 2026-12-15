@@ -19,6 +19,7 @@ import (
     "havenamp/internal/config"
     "havenamp/internal/core"
     "havenamp/internal/db"
+    "havenamp/internal/diagnostics"
     "havenamp/internal/drivers"
     "havenamp/internal/setup"
     "havenamp/internal/share"
@@ -58,6 +59,7 @@ type App struct {
     stateMu         sync.RWMutex // melindungi baca/tulis singkat state in-memory (cfg, ctx, tray, pointer driver/manager, initErr)
     opMu            sync.Mutex   // menserialisasi operasi mutasi berat (lifecycle layanan, konfigurasi, ZIP, PHP switch, vhost/hosts)
     updateMu        sync.Mutex   // mencegah dua proses unduh/staging pembaruan berjalan bersamaan tanpa memblokir opMu
+    diagHealMu      sync.Mutex   // menolak klik ganda atau perbaikan diagnostik serentak
     runtimeRoot     string
     trayIconData    []byte
     paths           drivers.RuntimePaths
@@ -79,6 +81,7 @@ type App struct {
     hostsHelperPath string
     runHostsHelper  func(ctx context.Context, helperExePath string, tmpDir string, domains []string) error
     updateClientFn  func() *updater.Client
+    diagEngineFn    func(s appSnapshot) *diagnostics.Engine
     createMu        sync.Mutex
     createCancel    context.CancelFunc
 }

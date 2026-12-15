@@ -1,4 +1,9 @@
 import type {
+  DiagnosticCheckID,
+  DiagnosticHealResult,
+  DiagnosticReport,
+} from "../types/diagnostics";
+import type {
   ActionResult,
   AppConfig,
   CreateProjectRequest,
@@ -34,6 +39,8 @@ interface WailsAppBindings {
   CheckForUpdates(): Promise<UpdateCheckResult>;
   ApplyUpdateAsset(assetName: string, downloadUrl: string): Promise<UpdateApplyResult>;
   RunFirstTimeSetup(): Promise<SetupReport>;
+  RunDiagnostics(): Promise<DiagnosticReport>;
+  RunDiagnosticSelfHeal(checkId: DiagnosticCheckID): Promise<DiagnosticHealResult>;
   StartAllServices(): Promise<ActionResult>;
   StopAllServices(): Promise<ActionResult>;
   StartService(serviceId: string): Promise<void>;
