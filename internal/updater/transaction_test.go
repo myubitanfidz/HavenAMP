@@ -500,3 +500,33 @@ func TestCheckLatest_PopulatesAssetSizeAndSanitizesReleaseURL(t *testing.T) {
 		t.Fatalf("unsafe ReleaseURL must be cleared, got %q", res.ReleaseURL)
 	}
 }
+
+func TestWriteUpdateHelperGuardsNullExitCode(t *testing.T) {
+	t.Parallel()
+
+	workDir := t.TempDir()
+	appDir := t.TempDir()
+	stageDir := t.TempDir()
+	exePath := filepath.Join(appDir, "HavenAMP.exe")
+
+	scriptPath, _, err := WriteUpdateHelper(workDir, appDir, exePath, stageDir, 12345)
+	if err != nil {
+		t.Fatalf("WriteUpdateHelper returned unexpected error: %v", err)
+	}
+
+	raw, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatalf("read generated helper script: %v", err)
+	}
+
+	script := string(raw)
+	requiredSnippets := []string{
+		"$exitCode = $launched.ExitCode",
+		"if ($null -ne $exitCode -and $exitCode -ne 0)",
+	}
+	for _, snippet := range requiredSnippets {
+		if !strings.Contains(script, snippet) {
+			t.Errorf("generated update-helper.ps1 missing null-safe exit code guard %q", snippet)
+		}
+	}
+}

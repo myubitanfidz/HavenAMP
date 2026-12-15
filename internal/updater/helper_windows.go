@@ -282,8 +282,9 @@ try {
         $elapsed = 0
         while ($elapsed -lt $probeMs) {
             if ($launched.HasExited) {
-                if ($launched.ExitCode -ne 0) {
-                    throw "Updated executable exited prematurely with code $($launched.ExitCode)"
+                $exitCode = $launched.ExitCode
+                if ($null -ne $exitCode -and $exitCode -ne 0) {
+                    throw "Updated executable exited prematurely with code $exitCode"
                 }
                 break
             }
