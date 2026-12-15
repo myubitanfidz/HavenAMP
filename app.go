@@ -28,7 +28,10 @@ import (
     "havenamp/internal/vhost"
 )
 
-const serviceStopTimeout = 6 * time.Second
+const (
+    serviceStopTimeout         = 6 * time.Second
+    defaultUpdaterCleanupDelay = 5 * time.Second
+)
 
 // DashboardState merangkum seluruh status inti untuk ditampilkan di menu Beranda.
 type DashboardState struct {
@@ -164,6 +167,47 @@ func (a *App) startup(ctx context.Context) {
     })
 
     go a.runPostStartupTasks(ctx, pm, paths)
+    go a.runUpdaterTempCleanup(ctx, paths.LogsDir, defaultUpdaterCleanupDelay)
+}
+
+func (a *App) runUpdaterTempCleanup(ctx context.Context, logsDir string, delay time.Duration) {
+    if a.quitting.Load() || (ctx != nil && ctx.Err() != nil) {
+        return
+    }
+    if delay > 0 {
+        timer := time.NewTimer(delay)
+        defer timer.Stop()
+        if ctx != nil {
+            select {
+            case <-ctx.Done():
+                return
+            case <-timer.C:
+            }
+        } else {
+            <-timer.C
+        }
+    }
+    if a.quitting.Load() || (ctx != nil && ctx.Err() != nil) {
+        return
+    }
+    if !a.updateMu.TryLock() {
+        return
+    }
+    defer a.updateMu.Unlock()
+
+    removed, err := updater.CleanupStaleStagingDirs(os.TempDir())
+    logPath := filepath.Join(logsDir, updater.UpdaterLogFileName)
+    if err != nil {
+        _ = updater.AppendTransactionLog(logPath, "error", "startup_cleanup", err.Error())
+    }
+    if len(removed) > 0 {
+        _ = updater.AppendTransactionLog(
+            logPath,
+            "info",
+            "startup_cleanup",
+            fmt.Sprintf("cleaned %d stale updater directories", len(removed)),
+        )
+    }
 }
 
 func (a *App) runPostStartupTasks(ctx context.Context, pm *core.ProcessManager, paths drivers.RuntimePaths) {

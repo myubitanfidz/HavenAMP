@@ -76,6 +76,7 @@ type UpdateCheckResult struct {
 	ReleaseURL      string         `json:"releaseUrl"`
 	ReleaseNotes    string         `json:"releaseNotes"`
 	PublishedAt     string         `json:"publishedAt"`
+	AssetSize       int64          `json:"assetSize"`
 	UpdateAvailable bool           `json:"updateAvailable"`
 	ChecksumsURL    string         `json:"checksumsUrl,omitempty"`
 	Assets          []ReleaseAsset `json:"assets"`
@@ -263,19 +264,42 @@ func (c *Client) CheckLatest(ctx context.Context) (UpdateCheckResult, error) {
 		return assets[i].Kind == PackageKindCore && assets[j].Kind != PackageKindCore
 	})
 
+	var assetSize int64
+	if len(assets) > 0 {
+		assetSize = assets[0].Size
+	}
+
 	latestVersion := trimVersionPrefix(rel.TagName)
 	return UpdateCheckResult{
 		CurrentVersion:  c.CurrentVersion,
 		LatestVersion:   latestVersion,
 		TagName:         rel.TagName,
 		ReleaseName:     rel.Name,
-		ReleaseURL:      rel.HTMLURL,
+		ReleaseURL:      ValidateReleaseURL(rel.HTMLURL),
 		ReleaseNotes:    rel.Body,
 		PublishedAt:     rel.PublishedAt,
+		AssetSize:       assetSize,
 		UpdateAvailable: IsNewerVersion(c.CurrentVersion, rel.TagName),
 		ChecksumsURL:    checksumsURL,
 		Assets:          assets,
 	}, nil
+}
+
+// ValidateReleaseURL returns a normalized HTTPS release page URL without userinfo,
+// or an empty string if the URL is invalid or uses a disallowed scheme.
+func ValidateReleaseURL(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	if !strings.EqualFold(u.Scheme, "https") || u.User != nil || strings.TrimSpace(u.Hostname()) == "" {
+		return ""
+	}
+	return u.String()
 }
 
 // ParseChecksumsManifest parses a sha256sum manifest supporting "<hash>  <filename>"
@@ -325,6 +349,33 @@ func ParseChecksumsManifest(raw []byte) (map[string]string, error) {
 // FetchChecksums downloads and parses a release checksums.sha256 manifest with strict host,
 // redirect, and size limits (max 64 KiB).
 func (c *Client) FetchChecksums(ctx context.Context, checksumsURL string) (map[string]string, error) {
+	body, err := c.fetchChecksumsRaw(ctx, checksumsURL)
+	if err != nil {
+		return nil, err
+	}
+	return ParseChecksumsManifest(body)
+}
+
+// FetchChecksumsToFile downloads, validates, and atomically persists checksums.sha256 to destPath.
+func (c *Client) FetchChecksumsToFile(ctx context.Context, checksumsURL, destPath string) (map[string]string, error) {
+	if strings.TrimSpace(destPath) == "" {
+		return nil, errors.New("updater: checksums destination path is empty")
+	}
+	body, err := c.fetchChecksumsRaw(ctx, checksumsURL)
+	if err != nil {
+		return nil, err
+	}
+	parsed, err := ParseChecksumsManifest(body)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeFileAtomic(destPath, body, 0o644); err != nil {
+		return nil, fmt.Errorf("updater: persist checksums manifest: %w", err)
+	}
+	return parsed, nil
+}
+
+func (c *Client) fetchChecksumsRaw(ctx context.Context, checksumsURL string) ([]byte, error) {
 	if c == nil {
 		return nil, errors.New("updater client is nil")
 	}
@@ -361,8 +412,7 @@ func (c *Client) FetchChecksums(ctx context.Context, checksumsURL string) (map[s
 	if int64(len(body)) > DefaultMaxChecksumsBytes {
 		return nil, fmt.Errorf("checksums manifest exceeds %d bytes", DefaultMaxChecksumsBytes)
 	}
-
-	return ParseChecksumsManifest(body)
+	return body, nil
 }
 
 // LookupChecksum resolves the expected SHA256 hex digest for assetName from a parsed manifest.

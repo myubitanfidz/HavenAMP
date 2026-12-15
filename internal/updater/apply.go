@@ -45,6 +45,7 @@ type StagedPackage struct {
 	ZipPath      string
 	StageDir     string
 	CoreStageDir string
+	CoreHashes   map[string]string
 	Kind         PackageKind
 	Component    ComponentKind
 	Components   []ComponentKind
@@ -102,7 +103,7 @@ func StageAndValidateZip(zipPath, workDir string, onProgress func(ProgressEvent)
 			return nil, fmt.Errorf("non-directory zip entry ends with slash: %q", entry.Name)
 		}
 		isDir := entry.FileInfo().IsDir() || endsWithSlash
-		norm, err := validateZipEntryPath(entry.Name, isDir)
+		norm, err := ValidateZipEntryPath(entry.Name, isDir)
 		if err != nil {
 			return nil, err
 		}
@@ -167,6 +168,7 @@ func StageAndValidateZip(zipPath, workDir string, onProgress func(ProgressEvent)
 		WorkDir:    workDir,
 		ZipPath:    zipPath,
 		StageDir:   stageDir,
+		CoreHashes: make(map[string]string),
 		PHPVersion: phpVer,
 		Files:      make([]StagedFile, 0, len(candidates)),
 	}
@@ -211,6 +213,11 @@ func StageAndValidateZip(zipPath, workDir string, onProgress func(ProgressEvent)
 			if err := copyFileAtomic(stagedPath, coreCopyPath); err != nil {
 				return nil, fmt.Errorf("stage core binary %s: %w", cand.relTarget, err)
 			}
+			coreHash, err := FileSHA256(coreCopyPath)
+			if err != nil {
+				return nil, fmt.Errorf("hash staged core binary %s: %w", cand.relTarget, err)
+			}
+			pkg.CoreHashes[filepath.Base(cand.relTarget)] = coreHash
 		}
 
 		if cand.component != ComponentNone {
@@ -400,7 +407,9 @@ func verifyAdminerPHP(path string) error {
 	return nil
 }
 
-func validateZipEntryPath(raw string, isDir bool) (string, error) {
+// ValidateZipEntryPath normalizes a ZIP entry name and rejects traversal, absolute/UNC,
+// drive-prefixed, NUL-containing, or Windows-reserved path segments.
+func ValidateZipEntryPath(raw string, isDir bool) (string, error) {
 	if raw == "" {
 		return "", errors.New("empty zip entry name")
 	}
@@ -682,6 +691,10 @@ func extractAndVerifyEntry(entry *zip.File, destPath string, totalExtracted *int
 	}
 
 	if strings.EqualFold(filepath.Ext(destPath), ".exe") {
+		if written == 0 {
+			_ = os.Remove(destPath)
+			return 0, fmt.Errorf("executable %s is empty", entry.Name)
+		}
 		if err := verifyPEHeader(destPath); err != nil {
 			_ = os.Remove(destPath)
 			return 0, fmt.Errorf("invalid executable %s: %w", entry.Name, err)
@@ -689,6 +702,17 @@ func extractAndVerifyEntry(entry *zip.File, destPath string, totalExtracted *int
 	}
 
 	return written, nil
+}
+
+// ValidatePEHeader verifies that header has at least 64 bytes and starts with the DOS MZ signature.
+func ValidatePEHeader(header []byte) error {
+	if len(header) < peMinHeaderBytes {
+		return fmt.Errorf("PE header too short (%d bytes, need %d)", len(header), peMinHeaderBytes)
+	}
+	if header[0] != 'M' || header[1] != 'Z' {
+		return errors.New("missing MZ PE signature")
+	}
+	return nil
 }
 
 func verifyPEHeader(path string) error {
@@ -700,15 +724,20 @@ func verifyPEHeader(path string) error {
 		_ = f.Close()
 	}()
 
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() == 0 {
+		return errors.New("executable file is empty")
+	}
+
 	header := make([]byte, peMinHeaderBytes)
 	n, err := io.ReadFull(f, header)
 	if err != nil {
 		return fmt.Errorf("read PE header (%d bytes): %w", n, err)
 	}
-	if header[0] != 'M' || header[1] != 'Z' {
-		return errors.New("missing MZ PE signature")
-	}
-	return nil
+	return ValidatePEHeader(header)
 }
 
 func copyFileAtomic(srcPath, dstPath string) error {

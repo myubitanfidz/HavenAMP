@@ -63,7 +63,7 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
 	if err != nil {
 		return updater.ApplyResult{}, err
 	}
-	ctx, tmpDir := s.ctx, s.paths.TmpDir
+	ctx := s.ctx
 
 	emitProgress := func(ev updater.ProgressEvent) {
 		if ctx != nil {
@@ -78,11 +78,17 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
 		})
 	}
 
-	workDir := filepath.Join(tmpDir, "update", fmt.Sprintf("run-%d", time.Now().UnixNano()))
+	var workDir string
+	var backupDir string
 	keepWorkDir := false
 	defer func() {
 		if !keepWorkDir {
-			_ = os.RemoveAll(workDir)
+			if workDir != "" {
+				_ = os.RemoveAll(workDir)
+			}
+			if backupDir != "" {
+				_ = os.RemoveAll(backupDir)
+			}
 		}
 	}()
 	fail := func(err error) (updater.ApplyResult, error) {
@@ -109,7 +115,13 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
 	if strings.TrimSpace(latest.ChecksumsURL) == "" {
 		return fail(errors.New("rilis tidak menyertakan manifest checksums.sha256"))
 	}
-	checksums, err := client.FetchChecksums(dlCtx, latest.ChecksumsURL)
+
+	workDir, backupDir, err = updater.CreateIsolatedWorkDirs(os.TempDir(), latest.LatestVersion)
+	if err != nil {
+		return fail(fmt.Errorf("gagal menyiapkan direktori staging pembaruan: %w", err))
+	}
+
+	checksums, err := client.FetchChecksumsToFile(dlCtx, latest.ChecksumsURL, filepath.Join(workDir, updater.ChecksumsAssetName))
 	if err != nil {
 		return fail(fmt.Errorf("gagal mengunduh manifest checksums.sha256: %w", err))
 	}
@@ -276,8 +288,20 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
 	}
 	appDir := filepath.Dir(exePath)
 
+	updaterLogPath := filepath.Join(paths.LogsDir, updater.UpdaterLogFileName)
+	plan, err := updater.BuildSwapPlan(appDir, exePath, staged.CoreStageDir, backupDir, updaterLogPath, updater.DefaultCoreBinaries())
+	if err != nil {
+		return fail(err)
+	}
+	backupPaths, err := updater.BackupCoreBinaries(plan)
+	if err != nil {
+		_ = updater.AppendTransactionLog(updaterLogPath, "error", "backup", err.Error())
+		return fail(err)
+	}
+	_ = updater.AppendTransactionLog(updaterLogPath, "info", "backup", fmt.Sprintf("mencadangkan %d biner inti sebelum swap", len(backupPaths)))
+
 	pid := os.Getpid()
-	scriptPath, manifestPath, err := updater.WriteUpdateHelper(workDir, appDir, exePath, staged.CoreStageDir, pid)
+	scriptPath, manifestPath, err := updater.WriteUpdateHelperWithPlan(workDir, plan, pid)
 	if err != nil {
 		return fail(err)
 	}
@@ -299,6 +323,7 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
 		Kind:             staged.Kind,
 		Component:        staged.Component,
 		AppliedFiles:     applied,
+		BackupPaths:      backupPaths,
 		HelperScriptPath: scriptPath,
 		Message:          "Pembaruan siap diterapkan. Aplikasi akan dimulai ulang...",
 	}, nil
