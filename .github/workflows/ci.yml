@@ -32,7 +32,7 @@ jobs:
 
       - name: Run frontend unit tests
         working-directory: frontend
-        run: node --test tests
+        run: node --test "tests/*.test.mjs"
 
       - name: Build frontend
         shell: pwsh
