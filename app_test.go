@@ -15,6 +15,7 @@ import (
     "os"
     "path/filepath"
     "strings"
+    "sync"
     "testing"
     "time"
 
@@ -656,4 +657,156 @@ func TestApplyUpdateAssetLockSplitCanonicalURLAndCachedHelper(t *testing.T) {
     if !syncRes.HostsSynced || gotHelperPath != cachedFakeHelper {
         t.Fatalf("syncVHostsAndHosts tidak memakai cachedHostsHelperPath: got=%q synced=%v", gotHelperPath, syncRes.HostsSynced)
     }
+}
+
+func TestAppWindowVisibilityAndSessionLockMatrix(t *testing.T) {
+    type visEvent struct {
+        name    string
+        visible bool
+    }
+
+    var mu sync.Mutex
+    var emitted []visEvent
+
+    app := &App{
+        ctx: context.Background(),
+        emitEventFn: func(_ context.Context, eventName string, data ...any) {
+            mu.Lock()
+            defer mu.Unlock()
+            var vis bool
+            if len(data) > 0 {
+                if payload, ok := data[0].(map[string]bool); ok {
+                    vis = payload["visible"]
+                }
+            }
+            emitted = append(emitted, visEvent{name: eventName, visible: vis})
+        },
+    }
+
+    takeEvents := func() []visEvent {
+        mu.Lock()
+        defer mu.Unlock()
+        out := make([]visEvent, len(emitted))
+        copy(out, emitted)
+        emitted = nil
+        return out
+    }
+
+    assertEvents := func(step string, want ...bool) {
+        t.Helper()
+        got := takeEvents()
+        if len(got) != len(want) {
+            t.Fatalf("%s: jumlah event=%d (%+v), harap %d (%v)", step, len(got), got, len(want), want)
+        }
+        for i, ev := range got {
+            if ev.name != "havenamp:window-visibility" || ev.visible != want[i] {
+                t.Fatalf("%s: event[%d]=%+v, harap visible=%v", step, i, ev, want[i])
+            }
+        }
+    }
+
+    // 1. Visible -> lock -> duplicate lock -> unlock -> duplicate unlock
+    app.setSessionLocked(true)
+    assertEvents("lock", false)
+    app.setSessionLocked(true)
+    assertEvents("duplicate lock")
+    app.setSessionLocked(false)
+    assertEvents("unlock", true)
+    app.setSessionLocked(false)
+    assertEvents("duplicate unlock")
+
+    // 2. Visible -> hide to tray -> lock -> unlock while hidden (must stay visible=false) -> show
+    app.stateMu.Lock()
+    app.windowHidden = true
+    app.stateMu.Unlock()
+    app.syncWindowVisibility()
+    assertEvents("hide to tray", false)
+
+    app.setSessionLocked(true)
+    assertEvents("lock while hidden")
+    app.setSessionLocked(false)
+    assertEvents("unlock while hidden must not emit")
+
+    app.stateMu.Lock()
+    app.windowHidden = false
+    app.stateMu.Unlock()
+    app.syncWindowVisibility()
+    assertEvents("show after unlock", true)
+
+    // 3. Visible -> lock -> hide to tray -> unlock while hidden -> show
+    app.setSessionLocked(true)
+    assertEvents("lock before hide", false)
+    app.stateMu.Lock()
+    app.windowHidden = true
+    app.stateMu.Unlock()
+    app.syncWindowVisibility()
+    assertEvents("hide while locked")
+    app.setSessionLocked(false)
+    assertEvents("unlock while hidden after lock-then-hide")
+    app.stateMu.Lock()
+    app.windowHidden = false
+    app.stateMu.Unlock()
+    app.syncWindowVisibility()
+    assertEvents("show after unlock-while-hidden", true)
+
+    // 4. Hidden & locked -> show while still locked -> unlock
+    app.setSessionLocked(true)
+    assertEvents("lock for show-while-locked", false)
+    app.stateMu.Lock()
+    app.windowHidden = true
+    app.stateMu.Unlock()
+    app.syncWindowVisibility()
+    assertEvents("hide while locked 2")
+    app.stateMu.Lock()
+    app.windowHidden = false
+    app.stateMu.Unlock()
+    app.syncWindowVisibility()
+    assertEvents("show while still locked must not emit")
+    app.setSessionLocked(false)
+    assertEvents("unlock after show-while-locked", true)
+
+    // 5. Nil ctx does not emit or panic; emits once ctx is set while hidden/locked
+    nilCtxApp := &App{
+        emitEventFn: func(_ context.Context, eventName string, data ...any) {
+            mu.Lock()
+            defer mu.Unlock()
+            var vis bool
+            if len(data) > 0 {
+                if payload, ok := data[0].(map[string]bool); ok {
+                    vis = payload["visible"]
+                }
+            }
+            emitted = append(emitted, visEvent{name: eventName, visible: vis})
+        },
+    }
+    nilCtxApp.setSessionLocked(true)
+    nilCtxApp.stateMu.Lock()
+    nilCtxApp.windowHidden = true
+    nilCtxApp.stateMu.Unlock()
+    nilCtxApp.syncWindowVisibility()
+    assertEvents("nil ctx emits nothing")
+
+    nilCtxApp.stateMu.Lock()
+    nilCtxApp.ctx = context.Background()
+    nilCtxApp.stateMu.Unlock()
+    nilCtxApp.syncWindowVisibility()
+    assertEvents("after ctx set while hidden+locked", false)
+
+    // 6. Concurrent access check (-race)
+    var wg sync.WaitGroup
+    for g := 0; g < 6; g++ {
+        wg.Add(1)
+        go func(id int) {
+            defer wg.Done()
+            for i := 0; i < 40; i++ {
+                app.setSessionLocked((i+id)%2 == 0)
+                app.stateMu.Lock()
+                app.windowHidden = (i % 3) == 0
+                app.stateMu.Unlock()
+                app.syncWindowVisibility()
+            }
+        }(g)
+    }
+    wg.Wait()
+    _ = takeEvents()
 }

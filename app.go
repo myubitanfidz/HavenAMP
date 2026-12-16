@@ -83,9 +83,13 @@ type App struct {
     sslMgr          *ssl.Manager
     shareMgr        *share.Manager
     appearanceMgr   *appearance.Manager
-    tray            *sys.Tray
-    quitting        atomic.Bool
-    initErr         error
+    tray                *sys.Tray
+    windowHidden        bool
+    sessionLocked       bool
+    lastVisibilityHidden bool
+    quitting            atomic.Bool
+    initErr             error
+    emitEventFn         func(ctx context.Context, eventName string, data ...any)
     versionCache     *drivers.BinaryVersionCache
     versionWarmMu    sync.Mutex
     globalPHPVersion string
@@ -261,12 +265,18 @@ func (a *App) beforeClose(ctx context.Context) bool {
         return false
     }
 
-    a.stateMu.RLock()
+    a.stateMu.Lock()
     shouldHide := a.cfg.MinimizeToTray && a.tray != nil
-    a.stateMu.RUnlock()
+    if shouldHide {
+        if a.ctx == nil {
+            a.ctx = ctx
+        }
+        a.windowHidden = true
+    }
+    a.stateMu.Unlock()
 
     if shouldHide {
-        wailsRuntime.EventsEmit(ctx, "havenamp:window-visibility", map[string]bool{"visible": false})
+        a.syncWindowVisibility()
         wailsRuntime.WindowHide(ctx)
         return true
     }
@@ -291,16 +301,44 @@ func (a *App) shutdown(ctx context.Context) {
 
 // ShowWindow memunculkan kembali jendela utama HavenAMP dari System Tray atau kondisi minimize.
 func (a *App) ShowWindow() {
-    a.stateMu.RLock()
+    a.stateMu.Lock()
     ctx := a.ctx
-    a.stateMu.RUnlock()
+    a.windowHidden = false
+    a.stateMu.Unlock()
 
     if ctx == nil {
         return
     }
     wailsRuntime.WindowUnminimise(ctx)
     wailsRuntime.WindowShow(ctx)
-    wailsRuntime.EventsEmit(ctx, "havenamp:window-visibility", map[string]bool{"visible": true})
+    a.syncWindowVisibility()
+}
+
+func (a *App) syncWindowVisibility() {
+    a.stateMu.Lock()
+    visible := !a.windowHidden && !a.sessionLocked
+    hidden := !visible
+    ctx := a.ctx
+    emitFn := a.emitEventFn
+    if ctx == nil || hidden == a.lastVisibilityHidden {
+        a.stateMu.Unlock()
+        return
+    }
+    a.lastVisibilityHidden = hidden
+    a.stateMu.Unlock()
+
+    if emitFn != nil {
+        emitFn(ctx, "havenamp:window-visibility", map[string]bool{"visible": visible})
+        return
+    }
+    wailsRuntime.EventsEmit(ctx, "havenamp:window-visibility", map[string]bool{"visible": visible})
+}
+
+func (a *App) setSessionLocked(locked bool) {
+    a.stateMu.Lock()
+    a.sessionLocked = locked
+    a.stateMu.Unlock()
+    a.syncWindowVisibility()
 }
 
 // QuitApp mengakhiri aplikasi sepenuhnya (melewati MinimizeToTray) dan memicu shutdown layanan.
@@ -549,7 +587,8 @@ func (a *App) startSystemTray() {
         OnOpenRuntime: func() {
             _ = a.OpenRuntimeFolder()
         },
-        OnQuit: a.QuitApp,
+        OnQuit:              a.QuitApp,
+        OnSessionLockChange: a.setSessionLocked,
     })
     if err != nil {
         return

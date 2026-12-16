@@ -25,16 +25,21 @@ const (
     nifIcon    = 0x00000002
     nifTip     = 0x00000004
 
-    wmNull          = 0x0000
-    wmDestroy       = 0x0002
-    wmClose         = 0x0010
-    wmCancelMode    = 0x001F
-    wmContextMenu   = 0x007B
-    wmLButtonUp     = 0x0202
-    wmLButtonDblClk = 0x0203
-    wmRButtonUp     = 0x0205
-    wmApp           = 0x8000
-    wmTrayCallback  = wmApp + 1
+    wmNull             = 0x0000
+    wmDestroy          = 0x0002
+    wmClose            = 0x0010
+    wmCancelMode       = 0x001F
+    wmContextMenu      = 0x007B
+    wmLButtonUp        = 0x0202
+    wmLButtonDblClk    = 0x0203
+    wmRButtonUp        = 0x0205
+    wmWTSSessionChange = 0x02B1
+    wmApp              = 0x8000
+    wmTrayCallback     = wmApp + 1
+
+    wtsSessionLock       = 0x7
+    wtsSessionUnlock     = 0x8
+    notifyForThisSession = 0
 
     mfString    = 0x00000000
     mfSeparator = 0x00000800
@@ -67,6 +72,7 @@ var (
     kernel32DLL         = windows.NewLazySystemDLL("kernel32.dll")
     user32DLL           = windows.NewLazySystemDLL("user32.dll")
     shell32DLL          = windows.NewLazySystemDLL("shell32.dll")
+    wtsapi32DLL         = windows.NewLazySystemDLL("wtsapi32.dll")
     procGetModuleHandle = kernel32DLL.NewProc("GetModuleHandleW")
 
     procRegisterClassEx        = user32DLL.NewProc("RegisterClassExW")
@@ -90,8 +96,10 @@ var (
     procSetForegroundWindow    = user32DLL.NewProc("SetForegroundWindow")
     procGetCursorPos           = user32DLL.NewProc("GetCursorPos")
     procTrackPopupMenu         = user32DLL.NewProc("TrackPopupMenu")
-    procRegisterWindowMessage  = user32DLL.NewProc("RegisterWindowMessageW")
-    procShellNotifyIcon        = shell32DLL.NewProc("Shell_NotifyIconW")
+    procRegisterWindowMessage            = user32DLL.NewProc("RegisterWindowMessageW")
+    procShellNotifyIcon                  = shell32DLL.NewProc("Shell_NotifyIconW")
+    procWTSRegisterSessionNotification   = wtsapi32DLL.NewProc("WTSRegisterSessionNotification")
+    procWTSUnRegisterSessionNotification = wtsapi32DLL.NewProc("WTSUnRegisterSessionNotification")
 
     trayCallbackOnce sync.Once
     trayCallbackPtr  uintptr
@@ -157,15 +165,16 @@ type notifyIconDataW struct {
 
 // TrayConfig mendefinisikan tooltip awal, data/path ikon opsional, dan callback menu klik kanan.
 type TrayConfig struct {
-    Tooltip        string
-    IconData       []byte
-    IconPath       string
-    OnShowWindow   func()
-    OnStartAll     func()
-    OnStopAll      func()
-    OnOpenTerminal func()
-    OnOpenRuntime  func()
-    OnQuit         func()
+    Tooltip             string
+    IconData            []byte
+    IconPath            string
+    OnShowWindow        func()
+    OnStartAll          func()
+    OnStopAll           func()
+    OnOpenTerminal      func()
+    OnOpenRuntime       func()
+    OnQuit              func()
+    OnSessionLockChange func(locked bool)
 }
 
 // Tray mengelola ikon System Tray Windows di thread pesan Win32 terpisah
@@ -180,6 +189,7 @@ type Tray struct {
     nid               notifyIconDataW
     taskbarCreatedMsg uint32
     className         string
+    sessionRegistered bool
     closed            bool
     closeOnce         sync.Once
     done              chan struct{}
@@ -341,6 +351,14 @@ func (t *Tray) runMessageLoop(readyCh chan<- error) {
         return
     }
 
+    if procWTSRegisterSessionNotification.Find() == nil {
+        if regRet, _, _ := procWTSRegisterSessionNotification.Call(uintptr(hwnd), notifyForThisSession); regRet != 0 {
+            t.mu.Lock()
+            t.sessionRegistered = true
+            t.mu.Unlock()
+        }
+    }
+
     readyCh <- nil
 
     var msg winMsg
@@ -354,6 +372,7 @@ func (t *Tray) runMessageLoop(readyCh chan<- error) {
         _, _, _ = procDispatchMessage.Call(uintptr(unsafe.Pointer(&msg)))
     }
 
+    t.unregisterSessionNotification(hwnd)
     unregisterTrayInstance(hwnd)
     if ownsIcon && hIcon != 0 {
         _, _, _ = procDestroyIcon.Call(uintptr(hIcon))
@@ -376,6 +395,17 @@ func (t *Tray) handleMessage(hwnd syscall.Handle, msg uint32, wParam, lParam uin
         }
         return 0
 
+    case wmWTSSessionChange:
+        if fn := t.cfg.OnSessionLockChange; fn != nil {
+            switch wParam {
+            case wtsSessionLock:
+                go fn(true)
+            case wtsSessionUnlock:
+                go fn(false)
+            }
+        }
+        return 0
+
     case wmClose:
         t.removeIcon()
         _, _, _ = procDestroyWindow.Call(uintptr(hwnd))
@@ -383,6 +413,7 @@ func (t *Tray) handleMessage(hwnd syscall.Handle, msg uint32, wParam, lParam uin
 
     case wmDestroy:
         t.removeIcon()
+        t.unregisterSessionNotification(hwnd)
         _, _, _ = procPostQuitMessage.Call(0)
         return 0
     }
@@ -476,6 +507,17 @@ func (t *Tray) removeIcon() {
 
     if hwnd != 0 {
         _, _, _ = procShellNotifyIcon.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+    }
+}
+
+func (t *Tray) unregisterSessionNotification(hwnd syscall.Handle) {
+    t.mu.Lock()
+    registered := t.sessionRegistered
+    t.sessionRegistered = false
+    t.mu.Unlock()
+
+    if registered && hwnd != 0 && procWTSUnRegisterSessionNotification.Find() == nil {
+        _, _, _ = procWTSUnRegisterSessionNotification.Call(uintptr(hwnd))
     }
 }
 
