@@ -1,10 +1,10 @@
 ; Skrip Inno Setup 6 untuk HavenAMP (mendukung mode Core dan Full lewat /DFullBuild)
 ; Cara kompilasi:
-;   Core: ISCC.exe /DAppVersion="1.4.1" installer\havenamp.iss
-;   Full: ISCC.exe /DAppVersion="1.4.1" /DFullBuild installer\havenamp.iss
+;   Core: ISCC.exe /DAppVersion="1.8.1" installer\havenamp.iss
+;   Full: ISCC.exe /DAppVersion="1.8.1" /DFullBuild installer\havenamp.iss
 
 #ifndef AppVersion
-  #define AppVersion "1.4.1"
+  #define AppVersion "1.8.1"
 #endif
 
 #define AppName "HavenAMP"

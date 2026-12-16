@@ -2,7 +2,9 @@ package config
 
 import (
     "encoding/json"
+    "os"
     "path/filepath"
+    "regexp"
     "strings"
     "testing"
 )
@@ -151,5 +153,51 @@ func TestValidateAndRoundTripPHPVersionPorts(t *testing.T) {
     }
     if loaded.PHPVersionDirs["php-8.3"] != `D:\php-8.3` {
         t.Fatalf("PHPVersionDirs setelah Load tidak cocok: %+v", loaded.PHPVersionDirs)
+    }
+}
+
+func TestAppVersionSyncedAcrossBuildFiles(t *testing.T) {
+    rootDir := filepath.Join("..", "..")
+
+    wailsRaw, err := os.ReadFile(filepath.Join(rootDir, "wails.json"))
+    if err != nil {
+        t.Fatalf("gagal membaca wails.json: %v", err)
+    }
+    var wailsCfg struct {
+        Info struct {
+            ProductVersion string `json:"productVersion"`
+        } `json:"info"`
+    }
+    if err := json.Unmarshal(wailsRaw, &wailsCfg); err != nil {
+        t.Fatalf("gagal parse wails.json: %v", err)
+    }
+    if wailsCfg.Info.ProductVersion != AppVersion {
+        t.Fatalf("wails.json info.productVersion = %q, harap %q", wailsCfg.Info.ProductVersion, AppVersion)
+    }
+
+    buildRaw, err := os.ReadFile(filepath.Join(rootDir, "build.ps1"))
+    if err != nil {
+        t.Fatalf("gagal membaca build.ps1: %v", err)
+    }
+    psRe := regexp.MustCompile(`\[string\]\$Version\s*=\s*"([^"]+)"`)
+    psMatch := psRe.FindStringSubmatch(string(buildRaw))
+    if len(psMatch) < 2 {
+        t.Fatalf("tidak menemukan parameter default $Version di build.ps1")
+    }
+    if psMatch[1] != AppVersion {
+        t.Fatalf("build.ps1 default $Version = %q, harap %q", psMatch[1], AppVersion)
+    }
+
+    issRaw, err := os.ReadFile(filepath.Join(rootDir, "installer", "havenamp.iss"))
+    if err != nil {
+        t.Fatalf("gagal membaca installer/havenamp.iss: %v", err)
+    }
+    issRe := regexp.MustCompile(`#define\s+AppVersion\s+"([^"]+)"`)
+    issMatch := issRe.FindStringSubmatch(string(issRaw))
+    if len(issMatch) < 2 {
+        t.Fatalf("tidak menemukan #define AppVersion di installer/havenamp.iss")
+    }
+    if issMatch[1] != AppVersion {
+        t.Fatalf("installer/havenamp.iss AppVersion = %q, harap %q", issMatch[1], AppVersion)
     }
 }
