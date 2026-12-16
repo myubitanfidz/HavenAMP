@@ -20,6 +20,7 @@ import (
     "havenamp/internal/config"
     "havenamp/internal/core"
     "havenamp/internal/db"
+    "havenamp/internal/dbbackup"
     "havenamp/internal/diagnostics"
     "havenamp/internal/drivers"
     "havenamp/internal/runtimecontrol"
@@ -63,8 +64,9 @@ type App struct {
     updateMu        sync.Mutex   // mencegah dua proses unduh/staging pembaruan berjalan bersamaan tanpa memblokir opMu
     diagHealMu      sync.Mutex   // menolak klik ganda atau perbaikan diagnostik serentak
     phpExtMu        sync.Mutex   // menolak mutasi ekstensi php.ini serentak
-    appearanceMu    sync.Mutex   // menserialisasi mutasi berkas latar dan settings tampilan
-    bgDialogOpen    atomic.Bool
+    appearanceMu        sync.Mutex   // menserialisasi mutasi berkas latar dan settings tampilan
+    bgDialogOpen        atomic.Bool
+    dbRestoreDialogOpen atomic.Bool
     runtimeRoot     string
     trayIconData    []byte
     paths           drivers.RuntimePaths
@@ -73,9 +75,10 @@ type App struct {
     nginx           *drivers.NginxDriver
     php             *drivers.PHPDriver
     phpPools        *drivers.PHPPoolManager
-    mysql           *drivers.MySQLDriver
-    dbMgr           *db.MySQLManager
-    registry        *vhost.Registry
+    mysql               *drivers.MySQLDriver
+    dbMgr               *db.MySQLManager
+    dbBackupMgr         *dbbackup.Manager
+    registry            *vhost.Registry
     vhostGen        *vhost.NginxGenerator
     sslMgr          *ssl.Manager
     shareMgr        *share.Manager
@@ -90,10 +93,12 @@ type App struct {
     updateClientFn  func() *updater.Client
     diagEngineFn    func(s appSnapshot) *diagnostics.Engine
     nginxValidateFn func(ctx context.Context, s appSnapshot) (runtimecontrol.NginxValidationResult, error)
-    phpExtMgrFn     func(s appSnapshot) *runtimecontrol.PHPExtensionManager
-    pickBgMediaFn   func(ctx context.Context) (string, error)
-    createMu        sync.Mutex
-    createCancel    context.CancelFunc
+    phpExtMgrFn         func(s appSnapshot) *runtimecontrol.PHPExtensionManager
+    pickBgMediaFn       func(ctx context.Context) (string, error)
+    pickDBRestoreFileFn func(ctx context.Context, targetDB string) (string, error)
+    dbBackupRunningFn   func() bool
+    createMu            sync.Mutex
+    createCancel        context.CancelFunc
 }
 
 // NewApp membuat instance App dengan deteksi otomatis direktori runtime portabel.
@@ -111,6 +116,7 @@ type appSnapshot struct {
     phpPools     *drivers.PHPPoolManager
     mysql        *drivers.MySQLDriver
     dbMgr        *db.MySQLManager
+    dbBackupMgr  *dbbackup.Manager
     registry     *vhost.Registry
     vhostGen     *vhost.NginxGenerator
     sslMgr       *ssl.Manager
@@ -135,6 +141,7 @@ func (a *App) snapshot() (appSnapshot, error) {
         phpPools:     a.phpPools,
         mysql:        a.mysql,
         dbMgr:        a.dbMgr,
+        dbBackupMgr:  a.dbBackupMgr,
         registry:     a.registry,
         vhostGen:     a.vhostGen,
         sslMgr:       a.sslMgr,
@@ -460,6 +467,17 @@ func (a *App) rebuildDriversWithVersionsLocked(versions []runtimecontrol.PHPVers
         Host:        "127.0.0.1",
         Port:        a.cfg.Ports.MySQL,
         User:        "root",
+    })
+    a.dbBackupMgr = dbbackup.NewManager(dbbackup.Config{
+        BinDirs: []string{
+            filepath.Join(a.paths.MySQLDir(), "bin"),
+            filepath.Join(a.paths.BinDir, "mariadb", "bin"),
+        },
+        SnapshotsDir: filepath.Join(a.paths.DataDir, "snapshots"),
+        TempDir:      filepath.Join(a.paths.TmpDir, "dbbackup"),
+        Host:         "127.0.0.1",
+        Port:         a.cfg.Ports.MySQL,
+        User:         "root",
     })
     if a.versionCache != nil {
         a.versionCache.Reset()
