@@ -3,6 +3,10 @@ import type {
   AppearanceSettingsInput,
 } from "../types/appearance";
 import type {
+  DatabaseRestoreResult,
+  DatabaseSnapshotInfo,
+} from "../types/dbbackup";
+import type {
   DiagnosticCheckID,
   DiagnosticHealResult,
   DiagnosticReport,
@@ -136,6 +140,15 @@ interface WailsAppBindings {
   SelectBackgroundMedia(): Promise<AppearanceSettings>;
   UpdateAppearanceSettings(input: AppearanceSettingsInput): Promise<AppearanceSettings>;
   ResetAppearanceSettings(): Promise<AppearanceSettings>;
+  ListUserDatabases(): Promise<string[]>;
+  ListDatabaseSnapshots(): Promise<DatabaseSnapshotInfo[]>;
+  CreateDatabaseSnapshot(dbName: string): Promise<DatabaseSnapshotInfo>;
+  RestoreDatabaseFromSnapshot(
+    snapshotFileName: string,
+    targetDB: string
+  ): Promise<DatabaseRestoreResult>;
+  SelectAndRestoreDatabaseFile(targetDB: string): Promise<DatabaseRestoreResult>;
+  DeleteDatabaseSnapshot(snapshotFileName: string): Promise<void>;
 }
 
 interface WailsRuntime {
@@ -495,6 +508,108 @@ export async function resetAppearanceSettings(): Promise<AppearanceSettings> {
   }
   try {
     return await fn();
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Lists active non-system user databases via Wails IPC. */
+export async function listUserDatabases(): Promise<string[]> {
+  const fn = typeof window !== "undefined" ? window.go?.main?.App?.ListUserDatabases : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk membaca daftar database aktif. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    const res = await fn();
+    return Array.isArray(res) ? res : [];
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Lists stored .sql.gz database snapshots under runtime/data/snapshots. */
+export async function listDatabaseSnapshots(): Promise<DatabaseSnapshotInfo[]> {
+  const fn =
+    typeof window !== "undefined" ? window.go?.main?.App?.ListDatabaseSnapshots : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk membaca riwayat snapshot database. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    const res = await fn();
+    return Array.isArray(res) ? res : [];
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Creates an atomic .sql.gz snapshot for the selected database. */
+export async function createDatabaseSnapshot(dbName: string): Promise<DatabaseSnapshotInfo> {
+  const fn =
+    typeof window !== "undefined" ? window.go?.main?.App?.CreateDatabaseSnapshot : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk membuat snapshot database. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(dbName);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Restores a stored snapshot into targetDB with mandatory pre-restore backup protection. */
+export async function restoreDatabaseFromSnapshot(
+  snapshotFileName: string,
+  targetDB: string
+): Promise<DatabaseRestoreResult> {
+  const fn =
+    typeof window !== "undefined" ? window.go?.main?.App?.RestoreDatabaseFromSnapshot : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk merestore snapshot database. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(snapshotFileName, targetDB);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Opens native file picker (.sql / .sql.gz) and restores safely into targetDB. */
+export async function selectAndRestoreDatabaseFile(
+  targetDB: string
+): Promise<DatabaseRestoreResult> {
+  const fn =
+    typeof window !== "undefined" ? window.go?.main?.App?.SelectAndRestoreDatabaseFile : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk memilih file restore database. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(targetDB);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Deletes a stored .sql.gz snapshot file. */
+export async function deleteDatabaseSnapshot(snapshotFileName: string): Promise<void> {
+  const fn =
+    typeof window !== "undefined" ? window.go?.main?.App?.DeleteDatabaseSnapshot : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk menghapus snapshot database. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    await fn(snapshotFileName);
   } catch (err) {
     throw new Error(formatError(err));
   }

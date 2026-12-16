@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useState } from "react";
+import { DatabaseSnapshotCard } from "../components/DatabaseSnapshotCard";
 import { formatError, havenampApi } from "../lib/wailsBridge";
 import type { DatabaseInfo, DatabaseOverview } from "../types/havenamp";
 
@@ -24,6 +25,7 @@ export const DatabaseView = memo(function DatabaseView({
   const [importTargetDB, setImportTargetDB] = useState("");
   const [confirmDropDB, setConfirmDropDB] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [snapshotRefreshToken, setSnapshotRefreshToken] = useState(0);
 
   const loadData = useCallback(async () => {
     try {
@@ -52,6 +54,7 @@ export const DatabaseView = memo(function DatabaseView({
       } else {
         setDatabases([]);
       }
+      setSnapshotRefreshToken((t) => t + 1);
     } catch (err) {
       onNotify("err", formatError(err));
     }
@@ -447,6 +450,13 @@ export const DatabaseView = memo(function DatabaseView({
           </div>
         )}
       </div>
+
+      <DatabaseSnapshotCard
+        mysqlRunning={mysqlRunning}
+        refreshToken={snapshotRefreshToken}
+        onDatabaseMutated={loadData}
+        onNotify={onNotify}
+      />
     </div>
   );
 });
