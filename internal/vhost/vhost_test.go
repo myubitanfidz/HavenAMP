@@ -149,6 +149,32 @@ func TestSyncHostsFileHandlesReadOnlyAndHasManagedDomain(t *testing.T) {
     }
 }
 
+func TestHasManagedDomainRequiresIPv4Loopback(t *testing.T) {
+    hostsPath := filepath.Join(t.TempDir(), "hosts")
+    content := strings.Join([]string{
+        "::1   ipv6only.test",
+        "192.168.1.10   lanonly.test",
+        "# 127.0.0.1   commented.test",
+        "127.0.0.1   alias.test valid.test # inline comment",
+    }, "\r\n") + "\r\n"
+    if err := os.WriteFile(hostsPath, []byte(content), 0o644); err != nil {
+        t.Fatalf("gagal menulis hosts uji: %v", err)
+    }
+
+    if HasManagedDomain(hostsPath, "ipv6only.test") {
+        t.Fatalf("HasManagedDomain seharusnya mengembalikan false untuk entri ::1")
+    }
+    if HasManagedDomain(hostsPath, "lanonly.test") {
+        t.Fatalf("HasManagedDomain seharusnya mengembalikan false untuk entri IP non-127.0.0.1")
+    }
+    if HasManagedDomain(hostsPath, "commented.test") {
+        t.Fatalf("HasManagedDomain seharusnya mengabaikan baris komentar")
+    }
+    if !HasManagedDomain(hostsPath, "valid.test") {
+        t.Fatalf("HasManagedDomain seharusnya mengembalikan true untuk entri 127.0.0.1 valid.test")
+    }
+}
+
 func TestRegistryAddDetectLaravelAndRelocate(t *testing.T) {
     baseDir := t.TempDir()
     registryPath := filepath.Join(baseDir, "config", "projects.json")

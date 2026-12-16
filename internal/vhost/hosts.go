@@ -94,7 +94,7 @@ func IsReservedDomain(domain string) bool {
     return strings.HasSuffix(d, ".localhost")
 }
 
-// HasManagedDomain memeriksa secara read-only apakah domain sudah terdaftar di file hosts Windows.
+// HasManagedDomain memeriksa secara read-only apakah domain sudah terdaftar ke IPv4 loopback 127.0.0.1 di file hosts Windows.
 func HasManagedDomain(hostsPath string, domain string) bool {
     target := strings.ToLower(strings.TrimSpace(domain))
     if target == "" || strings.TrimSpace(hostsPath) == "" {
@@ -109,17 +109,17 @@ func HasManagedDomain(hostsPath string, domain string) bool {
     lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
     for _, line := range lines {
         trimmed := strings.TrimSpace(line)
-        if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+        if idx := strings.IndexByte(trimmed, '#'); idx >= 0 {
+            trimmed = strings.TrimSpace(trimmed[:idx])
+        }
+        if trimmed == "" {
             continue
         }
         fields := strings.Fields(trimmed)
-        if len(fields) < 2 {
+        if len(fields) < 2 || fields[0] != "127.0.0.1" {
             continue
         }
         for _, host := range fields[1:] {
-            if strings.HasPrefix(host, "#") {
-                break
-            }
             if strings.EqualFold(host, target) {
                 return true
             }

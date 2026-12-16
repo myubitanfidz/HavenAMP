@@ -138,19 +138,19 @@ func EvaluateHostsAndHelper(snap HostsHelperSnapshot) CheckItem {
 			continue
 		}
 
-		hasLoopback := false
-		hasNonLoopback := false
+		hasIPv4Loopback := false
+		hasNonIPv4 := false
 		for _, ip := range ips {
-			if ip == "127.0.0.1" || ip == "::1" {
-				hasLoopback = true
+			if ip == "127.0.0.1" {
+				hasIPv4Loopback = true
 			} else {
-				hasNonLoopback = true
+				hasNonIPv4 = true
 			}
 		}
 
-		if hasNonLoopback {
+		if !hasIPv4Loopback || hasNonIPv4 {
 			conflicted = append(conflicted, fmt.Sprintf("%s (%s)", domain, strings.Join(ips, ", ")))
-		} else if len(ips) > 1 && hasLoopback {
+		} else if len(ips) > 1 {
 			duplicated = append(duplicated, fmt.Sprintf("%s (%dx)", domain, len(ips)))
 		}
 	}
@@ -159,7 +159,7 @@ func EvaluateHostsAndHelper(snap HostsHelperSnapshot) CheckItem {
 		item.Details = append(item.Details, fmt.Sprintf("Domain belum tercatat di hosts: %s", d))
 	}
 	for _, d := range conflicted {
-		item.Details = append(item.Details, fmt.Sprintf("Entri hosts bertentangan untuk %s", d))
+		item.Details = append(item.Details, fmt.Sprintf("Entri hosts untuk %s memerlukan pemetaan IPv4 127.0.0.1", d))
 	}
 	for _, d := range duplicated {
 		item.Details = append(item.Details, fmt.Sprintf("Entri hosts duplikat untuk %s", d))

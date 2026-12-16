@@ -66,6 +66,33 @@ func TestEvaluateHostsAndHelper(t *testing.T) {
 			wantAdmin:       true,
 		},
 		{
+			name: "domain hanya terpetakan ke IPv6 ::1 tanpa IPv4 127.0.0.1",
+			snap: HostsHelperSnapshot{
+				HelperPath:      `C:\HavenAMP\havenamp-hosts.exe`,
+				HelperValid:     true,
+				HostsPath:       `C:\Windows\System32\drivers\etc\hosts`,
+				HostsContent:    "::1\tapp-satu.test\n",
+				ExpectedDomains: []string{"app-satu.test"},
+			},
+			wantStatus:      StatusWarning,
+			wantCanSelfHeal: true,
+			wantAdmin:       true,
+		},
+		{
+			name: "domain campuran IPv4 127.0.0.1 dan IPv6 ::1",
+			snap: HostsHelperSnapshot{
+				HelperPath:  `C:\HavenAMP\havenamp-hosts.exe`,
+				HelperValid: true,
+				HostsPath:   `C:\Windows\System32\drivers\etc\hosts`,
+				HostsContent: "127.0.0.1\tapp-satu.test\n" +
+					"::1\tapp-satu.test\n",
+				ExpectedDomains: []string{"app-satu.test"},
+			},
+			wantStatus:      StatusWarning,
+			wantCanSelfHeal: true,
+			wantAdmin:       true,
+		},
+		{
 			name: "helper hilang atau korup tidak bisa self-heal",
 			snap: HostsHelperSnapshot{
 				HelperPath:      `C:\HavenAMP\havenamp-hosts.exe`,
@@ -98,6 +125,9 @@ func TestEvaluateHostsAndHelper(t *testing.T) {
 			}
 			if got.Details == nil {
 				t.Errorf("Details must never be nil")
+			}
+			if strings.Contains(tc.name, "::1") && !strings.Contains(strings.Join(got.Details, "\n"), "127.0.0.1") {
+				t.Errorf("Details seharusnya menyebut 127.0.0.1, dapat: %v", got.Details)
 			}
 		})
 	}
@@ -218,5 +248,84 @@ func TestHostsHelperSelfHealDeduplicatesUnmanagedEntries(t *testing.T) {
 		if len(ips) != 1 || ips[0] != "127.0.0.1" {
 			t.Fatalf("entri %s tidak terjaga: %v", preserved, ips)
 		}
+	}
+}
+
+func TestHostsHelperSelfHealFixesIPv6OnlyAndPreservesLocalhost(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	helperPath := filepath.Join(tmp, "havenamp-hosts.exe")
+	if err := os.WriteFile(helperPath, []byte("MZ\x90\x00stub-pe"), 0o644); err != nil {
+		t.Fatalf("WriteFile helper: %v", err)
+	}
+
+	hostsPath := filepath.Join(tmp, "hosts")
+	initialHosts := strings.Join([]string{
+		"127.0.0.1\tlocalhost",
+		"::1\tlocalhost",
+		"::1\tipv6only.test",
+		"::1\tmixed.test",
+		"127.0.0.1\tmixed.test",
+	}, "\r\n") + "\r\n"
+	if err := os.WriteFile(hostsPath, []byte(initialHosts), 0o644); err != nil {
+		t.Fatalf("WriteFile hosts: %v", err)
+	}
+
+	expectedDomains := []string{"ipv6only.test", "mixed.test"}
+	engine := NewEngine(Deps{
+		Probes: map[CheckID]ProbeFunc{
+			CheckIDHostsHelper: func(ctx context.Context) (CheckItem, error) {
+				return ProbeHostsAndHelper(helperPath, hostsPath, expectedDomains), nil
+			},
+		},
+		Healers: map[CheckID]HealFunc{
+			CheckIDHostsHelper: func(ctx context.Context) (string, error) {
+				if err := vhost.SyncHostsFile(hostsPath, expectedDomains); err != nil {
+					return "", err
+				}
+				return "File hosts disinkronkan", nil
+			},
+		},
+	})
+
+	ctx := context.Background()
+	initial, err := engine.RunOne(ctx, CheckIDHostsHelper)
+	if err != nil {
+		t.Fatalf("RunOne awal gagal: %v", err)
+	}
+	if initial.Status != StatusWarning || !initial.CanSelfHeal {
+		t.Fatalf("status awal = (%q, canSelfHeal=%v), want (%q, true)", initial.Status, initial.CanSelfHeal, StatusWarning)
+	}
+	joinedDetails := strings.Join(initial.Details, "\n")
+	if !strings.Contains(joinedDetails, "127.0.0.1") {
+		t.Fatalf("detail awal seharusnya menyebut 127.0.0.1, dapat: %v", initial.Details)
+	}
+
+	res, err := engine.SelfHeal(ctx, CheckIDHostsHelper)
+	if err != nil {
+		t.Fatalf("SelfHeal gagal: %v", err)
+	}
+	if !res.Healed {
+		t.Fatalf("SelfHeal.Healed = false, want true (msg=%q recheck=%+v)", res.Message, res.Recheck)
+	}
+	if res.Recheck.Status != StatusHealthy || res.Recheck.CanSelfHeal {
+		t.Fatalf("recheck setelah heal = (%q, canSelfHeal=%v), want (%q, false) details=%v", res.Recheck.Status, res.Recheck.CanSelfHeal, StatusHealthy, res.Recheck.Details)
+	}
+
+	rawAfter, err := os.ReadFile(hostsPath)
+	if err != nil {
+		t.Fatalf("ReadFile hosts setelah heal: %v", err)
+	}
+	parsed := ParseHostsContent(string(rawAfter))
+	for _, domain := range expectedDomains {
+		ips := parsed[domain]
+		if len(ips) != 1 || ips[0] != "127.0.0.1" {
+			t.Fatalf("entri %s setelah heal = %v, want [127.0.0.1]", domain, ips)
+		}
+	}
+	localhostIPs := parsed["localhost"]
+	if len(localhostIPs) != 2 || localhostIPs[0] != "127.0.0.1" || localhostIPs[1] != "::1" {
+		t.Fatalf("entri localhost (termasuk ::1) tidak terjaga: %v", localhostIPs)
 	}
 }
