@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"havenamp/internal/sys"
 )
 
 func setupTestPHPEnv(t *testing.T, iniContent string, dllFiles []string) (string, string, string) {
@@ -153,8 +155,8 @@ func TestPHPExtensionManagerToggleAndPreserveFormat(t *testing.T) {
 				IsPHPRunning: func() bool { return tc.running },
 				Runner: func(ctx context.Context, workDir, binary string, args ...string) (string, error) {
 					raw, _ := os.ReadFile(iniPath)
-					lines, _ := splitLinesPreserveEnding(string(raw))
-					active := parseActiveExtensions(lines)
+					lines, _ := sys.SplitLinesPreserveEnding(string(raw))
+					active := sys.ParseActivePHPExtensions(lines)
 					var mods []string
 					mods = append(mods, "[PHP Modules]")
 					for k := range active {
@@ -247,8 +249,8 @@ func TestPHPExtensionManagerResetToDefault(t *testing.T) {
 		IsPHPRunning: func() bool { return true },
 		Runner: func(ctx context.Context, workDir, binary string, args ...string) (string, error) {
 			raw, _ := os.ReadFile(iniPath)
-			lines, _ := splitLinesPreserveEnding(string(raw))
-			active := parseActiveExtensions(lines)
+			lines, _ := sys.SplitLinesPreserveEnding(string(raw))
+			active := sys.ParseActivePHPExtensions(lines)
 			mods := []string{"[PHP Modules]"}
 			for k := range active {
 				mods = append(mods, k)
@@ -354,6 +356,155 @@ func TestPHPExtensionManagerRollbackOnVerifyFailure(t *testing.T) {
 		gotBytes, _ := os.ReadFile(iniPath)
 		if !bytes.Equal(gotBytes, []byte(orig)) {
 			t.Fatalf("php.ini not restored after failed reset:\ngot:  %q\nwant: %q", string(gotBytes), orig)
+		}
+	})
+}
+
+func TestPHPExtensionManagerCopyExtensionsFrom(t *testing.T) {
+	t.Parallel()
+
+	t.Run("additive copy with zend_extension skipped missing DLL and idempotent repeat", func(t *testing.T) {
+		t.Parallel()
+		srcIni := filepath.Join(t.TempDir(), "source-php.ini")
+		srcContent := strings.Join([]string{
+			"extension=curl",
+			"extension=intl",
+			"extension=imagick",
+			"zend_extension=opcache",
+			"zend_extension=xdebug",
+			";extension=soap",
+		}, "\r\n")
+		if err := os.WriteFile(srcIni, []byte(srcContent), 0o644); err != nil {
+			t.Fatalf("WriteFile srcIni: %v", err)
+		}
+
+		targetIniContent := strings.Join([]string{
+			"; Target header",
+			";extension_dir = \"ext\"",
+			"extension=curl",
+			"extension=mbstring",
+			";extension=opcache",
+			"",
+			"[Session]",
+			"session.gc_maxlifetime = 1440",
+		}, "\r\n")
+		exePath, targetIniPath, extDir := setupTestPHPEnv(t, targetIniContent, []string{
+			"php_curl.dll",
+			"php_intl.dll",
+			"php_mbstring.dll",
+			"php_opcache.dll",
+			"php_xdebug.dll",
+		})
+
+		phpMCalls := 0
+		mgr := &PHPExtensionManager{
+			PHPExePath:   exePath,
+			PHPIniPath:   targetIniPath,
+			ExtDir:       extDir,
+			IsPHPRunning: func() bool { return true },
+			Runner: func(ctx context.Context, workDir, binary string, args ...string) (string, error) {
+				phpMCalls++
+				raw, _ := os.ReadFile(targetIniPath)
+				lines, _ := sys.SplitLinesPreserveEnding(string(raw))
+				active := sys.ParseActivePHPExtensions(lines)
+				mods := []string{"[PHP Modules]"}
+				for k := range active {
+					if k == "opcache" {
+						mods = append(mods, "Zend OPcache")
+					} else {
+						mods = append(mods, k)
+					}
+				}
+				return strings.Join(mods, "\n"), nil
+			},
+		}
+
+		res, err := mgr.CopyExtensionsFrom(context.Background(), srcIni)
+		if err != nil {
+			t.Fatalf("CopyExtensionsFrom failed: %v", err)
+		}
+		if !res.Verified || !res.RestartRequired {
+			t.Fatalf("unexpected flags: %+v", res)
+		}
+		if phpMCalls != 1 {
+			t.Fatalf("expected 1 php -m call, got %d", phpMCalls)
+		}
+		if !reflect.DeepEqual(res.CopiedExtensions, []string{"intl", "opcache", "xdebug"}) {
+			t.Fatalf("CopiedExtensions = %v", res.CopiedExtensions)
+		}
+		if !reflect.DeepEqual(res.SkippedExtensions, []string{"imagick"}) {
+			t.Fatalf("SkippedExtensions = %v", res.SkippedExtensions)
+		}
+		if !reflect.DeepEqual(res.AlreadyEnabled, []string{"curl"}) {
+			t.Fatalf("AlreadyEnabled = %v", res.AlreadyEnabled)
+		}
+
+		afterBytes, _ := os.ReadFile(targetIniPath)
+		after := string(afterBytes)
+		if !strings.Contains(after, "\r\n") {
+			t.Errorf("expected CRLF preserved")
+		}
+		for _, want := range []string{
+			`extension_dir = "ext"`,
+			"extension=mbstring",
+			"extension=curl",
+			"extension=intl",
+			"zend_extension=opcache",
+			"zend_extension=xdebug",
+		} {
+			if !strings.Contains(after, want) {
+				t.Errorf("target php.ini missing %q:\n%s", want, after)
+			}
+		}
+
+		// Idempotent repeat: 0 new extensions copied, no php -m spawned, non-nil empty slice.
+		res2, err := mgr.CopyExtensionsFrom(context.Background(), srcIni)
+		if err != nil {
+			t.Fatalf("second CopyExtensionsFrom failed: %v", err)
+		}
+		if !res2.Verified || res2.RestartRequired || phpMCalls != 1 {
+			t.Fatalf("second CopyExtensionsFrom unexpected: res=%+v calls=%d", res2, phpMCalls)
+		}
+		if res2.CopiedExtensions == nil || len(res2.CopiedExtensions) != 0 {
+			t.Fatalf("expected non-nil empty CopiedExtensions, got %#v", res2.CopiedExtensions)
+		}
+		if !reflect.DeepEqual(res2.AlreadyEnabled, []string{"curl", "intl", "opcache", "xdebug"}) {
+			t.Fatalf("second AlreadyEnabled = %v", res2.AlreadyEnabled)
+		}
+	})
+
+	t.Run("atomic rollback on php -m failure", func(t *testing.T) {
+		t.Parallel()
+		srcIni := filepath.Join(t.TempDir(), "src.ini")
+		if err := os.WriteFile(srcIni, []byte("extension=intl\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile srcIni: %v", err)
+		}
+		orig := "; keep intact\r\n;extension=intl\r\n"
+		exePath, targetIniPath, extDir := setupTestPHPEnv(t, orig, []string{"php_intl.dll"})
+
+		mgr := &PHPExtensionManager{
+			PHPExePath:   exePath,
+			PHPIniPath:   targetIniPath,
+			ExtDir:       extDir,
+			IsPHPRunning: func() bool { return true },
+			Runner: func(ctx context.Context, workDir, binary string, args ...string) (string, error) {
+				return "[PHP Modules]\nCore\n", nil
+			},
+		}
+
+		res, err := mgr.CopyExtensionsFrom(context.Background(), srcIni)
+		if err != nil {
+			t.Fatalf("CopyExtensionsFrom returned hard error: %v", err)
+		}
+		if res.Verified || res.RestartRequired || res.CopiedExtensions == nil || len(res.CopiedExtensions) != 0 {
+			t.Fatalf("expected rollback result, got %+v", res)
+		}
+		gotBytes, _ := os.ReadFile(targetIniPath)
+		if !bytes.Equal(gotBytes, []byte(orig)) {
+			t.Fatalf("target php.ini not rolled back:\ngot:  %q\nwant: %q", string(gotBytes), orig)
+		}
+		if _, statErr := os.Stat(targetIniPath + ".bak"); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("php.ini.bak should be removed after rollback")
 		}
 	})
 }

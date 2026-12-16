@@ -431,6 +431,11 @@ func (a *App) SwitchPHPVersion(versionName string) error {
 
 // TogglePHPExtension mengaktifkan atau menonaktifkan ekstensi pada php.ini versi aktif.
 func (a *App) TogglePHPExtension(extName string, enabled bool) error {
+	if !a.phpExtMu.TryLock() {
+		return errors.New("operasi ekstensi PHP sedang berjalan; tunggu hingga selesai")
+	}
+	defer a.phpExtMu.Unlock()
+
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
 

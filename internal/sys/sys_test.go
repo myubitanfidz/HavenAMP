@@ -6,6 +6,7 @@ import (
     "errors"
     "os"
     "path/filepath"
+    "reflect"
     "strings"
     "testing"
     "time"
@@ -379,5 +380,78 @@ func TestValidateVersionFolderNameAndJunctionSecurity(t *testing.T) {
     }
     if !strings.EqualFold(filepath.Clean(restored), filepath.Clean(v1)) {
         t.Fatalf("target rollback salah: dapat %q, ingin %q", restored, v1)
+    }
+}
+
+func TestPHPIniUnifiedHelpers(t *testing.T) {
+    safeCases := []struct {
+        input string
+        want  bool
+    }{
+        {"curl", true},
+        {"pdo_mysql", true},
+        {"zend-opcache", true},
+        {"", false},
+        {"2gd", false},
+        {"-bad", false},
+        {"curl.dll", false},
+        {"../evil", false},
+        {"curl;evil", false},
+        {strings.Repeat("a", MaxPHPExtensionNameLen), true},
+        {strings.Repeat("a", MaxPHPExtensionNameLen+1), false},
+    }
+    for _, tc := range safeCases {
+        if got := IsSafePHPExtensionName(tc.input); got != tc.want {
+            t.Fatalf("IsSafePHPExtensionName(%q) = %v, want %v", tc.input, got, tc.want)
+        }
+    }
+
+    normCases := []struct {
+        raw    string
+        want   string
+        wantOK bool
+    }{
+        {"php_curl.dll", "curl", true},
+        {"  PHP_PDO_MYSQL.DLL ", "pdo_mysql", true},
+        {"modulename", "", false},
+        {"msql.so", "", false},
+        {"../evil.dll", "", false},
+    }
+    for _, tc := range normCases {
+        got, ok := NormalizePHPExtensionToken(tc.raw)
+        if ok != tc.wantOK || got != tc.want {
+            t.Fatalf("NormalizePHPExtensionToken(%q) = (%q, %v), want (%q, %v)", tc.raw, got, ok, tc.want, tc.wantOK)
+        }
+    }
+
+    lines, sep := SplitLinesPreserveEnding("; header\r\nextension=php_curl.dll\r\n;extension=intl\r\n[Session]\r\n")
+    if sep != "\r\n" {
+        t.Fatalf("sep = %q, want CRLF", sep)
+    }
+
+    lines, _ = EnsurePHPExtensionDirLines(lines)
+    lines, _ = MutatePHPExtensionLine(lines, "mbstring", true)
+    lines, _ = MutatePHPExtensionLine(lines, "opcache", true)
+    joined := strings.Join(lines, sep)
+    wantOrder := "extension=php_curl.dll\r\n;extension=intl\r\nextension=mbstring\r\nzend_extension=opcache\r\n[Session]"
+    if !strings.Contains(joined, wantOrder) {
+        t.Fatalf("new extensions must be inserted right after lastExtLineIdx before [Session]:\n%s", joined)
+    }
+
+    // Even when commented as ;extension=opcache or ;extension=xdebug, enabling forces zend_extension=.
+    wrongCommented := []string{";extension=opcache", ";extension=xdebug", "extension=opcache"}
+    wrongCommented, changed := MutatePHPExtensionLine(wrongCommented, "opcache", true)
+    if !changed || wrongCommented[2] != "zend_extension=opcache" {
+        t.Fatalf("active extension=opcache must be upgraded to zend_extension=opcache, got %v (changed=%v)", wrongCommented, changed)
+    }
+    wrongCommented, changed = MutatePHPExtensionLine(wrongCommented, "xdebug", true)
+    if !changed || wrongCommented[1] != "zend_extension=xdebug" {
+        t.Fatalf("commented ;extension=xdebug must enable as zend_extension=xdebug, got %v (changed=%v)", wrongCommented, changed)
+    }
+
+    active := ParseActivePHPExtensions(wrongCommented)
+    wantActive := map[string]bool{"opcache": true, "xdebug": true}
+    if !reflect.DeepEqual(active, wantActive) {
+        t.Fatalf("ParseActivePHPExtensions = %v, want %v", active, wantActive)
     }
 }

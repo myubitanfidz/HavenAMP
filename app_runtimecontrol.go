@@ -130,6 +130,89 @@ func (a *App) ResetPHPExtensionsToDefaultForVersion(versionID string) (runtimeco
 	return mgr.ResetToDefault(ctx)
 }
 
+// CopyPHPExtensions menyalin ekstensi aktif dari versi PHP sumber ke versi PHP target secara aditif dan terverifikasi.
+func (a *App) CopyPHPExtensions(sourceVersionID, targetVersionID string) (runtimecontrol.PHPExtensionsCopyResult, error) {
+	srcID := strings.TrimSpace(sourceVersionID)
+	tgtID := strings.TrimSpace(targetVersionID)
+	if !isValidPHPVersionSelector(srcID) {
+		return runtimecontrol.PHPExtensionsCopyResult{}, fmt.Errorf("runtimecontrol: ID versi PHP sumber %q tidak valid", sourceVersionID)
+	}
+	if !isValidPHPVersionSelector(tgtID) {
+		return runtimecontrol.PHPExtensionsCopyResult{}, fmt.Errorf("runtimecontrol: ID versi PHP target %q tidak valid", targetVersionID)
+	}
+	if strings.EqualFold(srcID, tgtID) {
+		return runtimecontrol.PHPExtensionsCopyResult{}, errors.New("versi PHP sumber dan target tidak boleh sama")
+	}
+
+	if !a.phpExtMu.TryLock() {
+		return runtimecontrol.PHPExtensionsCopyResult{}, errors.New("operasi ekstensi PHP sedang berjalan; tunggu hingga selesai")
+	}
+	defer a.phpExtMu.Unlock()
+
+	s, err := a.snapshot()
+	if err != nil {
+		return runtimecontrol.PHPExtensionsCopyResult{}, err
+	}
+
+	versions, _ := discoverPHPVersionsForSnapshot(s)
+	sourceVer, err := runtimecontrol.ResolvePHPVersion(versions, srcID)
+	if err != nil {
+		return runtimecontrol.PHPExtensionsCopyResult{}, fmt.Errorf("versi PHP sumber tidak valid: %w", err)
+	}
+	targetVer, err := runtimecontrol.ResolvePHPVersion(versions, tgtID)
+	if err != nil {
+		return runtimecontrol.PHPExtensionsCopyResult{}, fmt.Errorf("versi PHP target tidak valid: %w", err)
+	}
+	if strings.EqualFold(sourceVer.ID, targetVer.ID) ||
+		strings.EqualFold(filepath.Clean(sourceVer.Dir), filepath.Clean(targetVer.Dir)) ||
+		strings.EqualFold(filepath.Clean(sourceVer.IniPath), filepath.Clean(targetVer.IniPath)) {
+		return runtimecontrol.PHPExtensionsCopyResult{}, errors.New("versi PHP sumber dan target merujuk ke direktori PHP yang sama")
+	}
+
+	if err := ensureTargetPHPIniReady(s, targetVer.Dir); err != nil {
+		return runtimecontrol.PHPExtensionsCopyResult{}, err
+	}
+
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	targetMgr := buildPHPExtensionManager(s, targetVer, a.phpExtRunner)
+	res, err := targetMgr.CopyExtensionsFrom(ctx, sourceVer.IniPath)
+	if err != nil {
+		return runtimecontrol.PHPExtensionsCopyResult{}, err
+	}
+	res.SourceVersionID = sourceVer.ID
+	res.TargetVersionID = targetVer.ID
+	return res, nil
+}
+
+func isValidPHPVersionSelector(id string) bool {
+	if id == "" {
+		return false
+	}
+	if strings.EqualFold(id, runtimecontrol.PHPVersionGlobal) {
+		return true
+	}
+	return runtimecontrol.IsSafePHPVersionID(id)
+}
+
+func buildPHPExtensionManager(s appSnapshot, target runtimecontrol.PHPVersionInfo, runner runtimecontrol.CommandRunner) *runtimecontrol.PHPExtensionManager {
+	return &runtimecontrol.PHPExtensionManager{
+		PHPExePath: target.PHPExePath,
+		PHPIniPath: target.IniPath,
+		ExtDir:     target.ExtDir,
+		Runner:     runner,
+		IsPHPRunning: func() bool {
+			if s.phpPools != nil {
+				return s.phpPools.RunningVersions()[target.ID]
+			}
+			return s.php != nil && s.php.Status().Running
+		},
+	}
+}
+
 func (a *App) phpExtensionManager(s appSnapshot) *runtimecontrol.PHPExtensionManager {
 	mgr, _, _ := a.phpExtensionManagerForVersion(s, "")
 	return mgr
@@ -147,17 +230,7 @@ func (a *App) phpExtensionManagerForVersion(s appSnapshot, versionID string) (*r
 		if err != nil {
 			return nil, "", err
 		}
-		return &runtimecontrol.PHPExtensionManager{
-			PHPExePath: target.PHPExePath,
-			PHPIniPath: target.IniPath,
-			ExtDir:     target.ExtDir,
-			IsPHPRunning: func() bool {
-				if s.phpPools != nil {
-					return s.phpPools.RunningVersions()[target.ID]
-				}
-				return s.php != nil && s.php.Status().Running
-			},
-		}, target.Dir, nil
+		return buildPHPExtensionManager(s, target, a.phpExtRunner), target.Dir, nil
 	}
 
 	if trimmed != "" && !strings.EqualFold(trimmed, runtimecontrol.PHPVersionGlobal) {
@@ -175,6 +248,7 @@ func (a *App) phpExtensionManagerForVersion(s appSnapshot, versionID string) (*r
 		PHPExePath: filepath.Join(phpDir, "php.exe"),
 		PHPIniPath: filepath.Join(phpDir, "php.ini"),
 		ExtDir:     filepath.Join(phpDir, "ext"),
+		Runner:     a.phpExtRunner,
 		IsPHPRunning: func() bool {
 			return s.php != nil && s.php.Status().Running
 		},

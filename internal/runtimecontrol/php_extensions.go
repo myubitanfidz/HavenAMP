@@ -6,10 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
+
+	"havenamp/internal/sys"
 )
 
 var (
@@ -21,12 +22,6 @@ var (
 
 	recommendedExtSet = sliceToSet(RecommendedPHPExtensions)
 	defaultPresetSet  = sliceToSet(DefaultPHPExtensionsPreset)
-	zendExtSet        = map[string]struct{}{
-		"opcache": {},
-		"xdebug":  {},
-	}
-
-	phpIniExtPattern = regexp.MustCompile(`(?i)^(\s*)(;?)(\s*)(zend_)?extension\s*=\s*"?([a-zA-Z0-9_.-]+)"?(\s*(?:;.*)?)$`)
 )
 
 // PHPExtensionManager discovers ext/*.dll, edits php.ini atomically with backup/rollback, and verifies via `php -m`.
@@ -60,8 +55,8 @@ func (m *PHPExtensionManager) List(ctx context.Context) ([]PHPExtensionInfo, err
 
 	enabledSet := make(map[string]bool)
 	if rawIni, readErr := os.ReadFile(m.PHPIniPath); readErr == nil {
-		lines, _ := splitLinesPreserveEnding(string(rawIni))
-		enabledSet = parseActiveExtensions(lines)
+		lines, _ := sys.SplitLinesPreserveEnding(string(rawIni))
+		enabledSet = sys.ParseActivePHPExtensions(lines)
 	} else if !errors.Is(readErr, os.ErrNotExist) {
 		return nil, fmt.Errorf("gagal membaca php.ini %s: %w", m.PHPIniPath, readErr)
 	}
@@ -108,11 +103,11 @@ func (m *PHPExtensionManager) SetEnabled(ctx context.Context, name string, enabl
 		return PHPExtensionToggleResult{}, fmt.Errorf("gagal membaca php.ini %s: %w", m.PHPIniPath, err)
 	}
 
-	lines, sep := splitLinesPreserveEnding(string(origBytes))
-	activeBefore := parseActiveExtensions(lines)
+	lines, sep := sys.SplitLinesPreserveEnding(string(origBytes))
+	activeBefore := sys.ParseActivePHPExtensions(lines)
 	prevEnabled := activeBefore[normalized]
 
-	updatedLines, changed := mutateExtensionLine(lines, normalized, enabled)
+	updatedLines, changed := sys.MutatePHPExtensionLine(lines, normalized, enabled)
 	if changed {
 		nextContent := strings.Join(updatedLines, sep)
 		verifyReason, err := m.applyWithBackupAndVerify(ctx, origBytes, []byte(nextContent), func(loaded map[string]bool) error {
@@ -192,8 +187,8 @@ func (m *PHPExtensionManager) ResetToDefault(ctx context.Context) (PHPExtensions
 	}
 	sort.Strings(targetEnabled)
 
-	lines, sep := splitLinesPreserveEnding(string(origBytes))
-	activeBefore := parseActiveExtensions(lines)
+	lines, sep := sys.SplitLinesPreserveEnding(string(origBytes))
+	activeBefore := sys.ParseActivePHPExtensions(lines)
 
 	disabledSet := make(map[string]struct{})
 	for extName := range activeBefore {
@@ -210,14 +205,14 @@ func (m *PHPExtensionManager) ResetToDefault(ctx context.Context) (PHPExtensions
 	changed := false
 	for _, extName := range disabledList {
 		var c bool
-		lines, c = mutateExtensionLine(lines, extName, false)
+		lines, c = sys.MutatePHPExtensionLine(lines, extName, false)
 		if c {
 			changed = true
 		}
 	}
 	for _, extName := range targetEnabled {
 		var c bool
-		lines, c = mutateExtensionLine(lines, extName, true)
+		lines, c = sys.MutatePHPExtensionLine(lines, extName, true)
 		if c {
 			changed = true
 		}
@@ -270,6 +265,114 @@ func (m *PHPExtensionManager) ResetToDefault(ctx context.Context) (PHPExtensions
 		Verified:           true,
 		RestartRequired:    m.isPHPRunning(),
 		Message:            fmt.Sprintf("Ekstensi php.ini dikembalikan ke default (%d aktif, %d dinonaktifkan).", len(targetEnabled), len(disabledList)),
+	}, nil
+}
+
+// CopyExtensionsFrom additively enables active extensions from sourceIniPath available in ExtDir,
+// with atomic backup/rollback and a single `php -m` verification pass.
+func (m *PHPExtensionManager) CopyExtensionsFrom(ctx context.Context, sourceIniPath string) (PHPExtensionsCopyResult, error) {
+	srcIni := strings.TrimSpace(sourceIniPath)
+	if srcIni == "" {
+		return PHPExtensionsCopyResult{}, errors.New("runtimecontrol: path php.ini sumber kosong")
+	}
+	if strings.TrimSpace(m.ExtDir) == "" {
+		return PHPExtensionsCopyResult{}, errors.New("runtimecontrol: direktori ext PHP target kosong")
+	}
+	if strings.TrimSpace(m.PHPIniPath) == "" {
+		return PHPExtensionsCopyResult{}, errors.New("runtimecontrol: path php.ini target kosong")
+	}
+	if strings.EqualFold(filepath.Clean(srcIni), filepath.Clean(m.PHPIniPath)) {
+		return PHPExtensionsCopyResult{}, errors.New("runtimecontrol: php.ini sumber dan target tidak boleh sama")
+	}
+
+	srcBytes, err := os.ReadFile(srcIni)
+	if err != nil {
+		return PHPExtensionsCopyResult{}, fmt.Errorf("gagal membaca php.ini sumber %s: %w", srcIni, err)
+	}
+	srcLines, _ := sys.SplitLinesPreserveEnding(string(srcBytes))
+	srcActive := sys.ParseActivePHPExtensions(srcLines)
+
+	sourceNames := make([]string, 0, len(srcActive))
+	for extName := range srcActive {
+		sourceNames = append(sourceNames, extName)
+	}
+	sort.Strings(sourceNames)
+
+	targetDLLs, err := scanExtDLLs(m.ExtDir)
+	if err != nil {
+		return PHPExtensionsCopyResult{}, err
+	}
+
+	origBytes, err := os.ReadFile(m.PHPIniPath)
+	if err != nil {
+		return PHPExtensionsCopyResult{}, fmt.Errorf("gagal membaca php.ini target %s: %w", m.PHPIniPath, err)
+	}
+	lines, sep := sys.SplitLinesPreserveEnding(string(origBytes))
+	targetActive := sys.ParseActivePHPExtensions(lines)
+
+	copied := make([]string, 0, len(sourceNames))
+	skipped := make([]string, 0)
+	alreadyEnabled := make([]string, 0, len(sourceNames))
+	for _, extName := range sourceNames {
+		if _, ok := targetDLLs[extName]; !ok {
+			skipped = append(skipped, extName)
+			continue
+		}
+		if targetActive[extName] {
+			alreadyEnabled = append(alreadyEnabled, extName)
+			continue
+		}
+		copied = append(copied, extName)
+	}
+
+	if len(copied) == 0 {
+		return PHPExtensionsCopyResult{
+			CopiedExtensions:  copied,
+			SkippedExtensions: skipped,
+			AlreadyEnabled:    alreadyEnabled,
+			Verified:          true,
+			RestartRequired:   false,
+			Message:           fmt.Sprintf("Tidak ada ekstensi baru untuk disalin (%d sudah aktif, %d tidak tersedia di target).", len(alreadyEnabled), len(skipped)),
+		}, nil
+	}
+
+	lines, _ = sys.EnsurePHPExtensionDirLines(lines)
+	for _, extName := range copied {
+		lines, _ = sys.MutatePHPExtensionLine(lines, extName, true)
+	}
+
+	verifyCopied := func(loaded map[string]bool) error {
+		for _, extName := range copied {
+			if !loaded[extName] {
+				return fmt.Errorf("modul salinan %s tidak termuat pada keluaran php -m", extName)
+			}
+		}
+		return nil
+	}
+
+	nextContent := strings.Join(updatedOrSame(lines), sep)
+	verifyReason, err := m.applyWithBackupAndVerify(ctx, origBytes, []byte(nextContent), verifyCopied)
+	if err != nil {
+		return PHPExtensionsCopyResult{}, err
+	}
+	if verifyReason != "" {
+		return PHPExtensionsCopyResult{
+			CopiedExtensions:  []string{},
+			SkippedExtensions: skipped,
+			AlreadyEnabled:    alreadyEnabled,
+			Verified:          false,
+			RestartRequired:   false,
+			Message:           fmt.Sprintf("Verifikasi php -m gagal saat menyalin ekstensi; php.ini target dipulihkan otomatis: %s", verifyReason),
+		}, nil
+	}
+
+	return PHPExtensionsCopyResult{
+		CopiedExtensions:  copied,
+		SkippedExtensions: skipped,
+		AlreadyEnabled:    alreadyEnabled,
+		Verified:          true,
+		RestartRequired:   m.isPHPRunning(),
+		Message:           fmt.Sprintf("Berhasil menyalin %d ekstensi terverifikasi (%d dilewati, %d sudah aktif).", len(copied), len(skipped), len(alreadyEnabled)),
 	}, nil
 }
 
@@ -372,7 +475,7 @@ func scanExtDLLs(extDir string) (map[string]dllEntry, error) {
 		if !strings.HasSuffix(lower, ".dll") {
 			continue
 		}
-		norm, ok := normalizeExtensionToken(fileName)
+		norm, ok := sys.NormalizePHPExtensionToken(fileName)
 		if !ok {
 			continue
 		}
@@ -382,22 +485,6 @@ func scanExtDLLs(extDir string) (map[string]dllEntry, error) {
 		}
 	}
 	return result, nil
-}
-
-func parseActiveExtensions(lines []string) map[string]bool {
-	active := make(map[string]bool)
-	for _, line := range lines {
-		match := phpIniExtPattern.FindStringSubmatch(line)
-		if match == nil || match[2] == ";" {
-			continue
-		}
-		name, ok := normalizeExtensionToken(match[5])
-		if !ok {
-			continue
-		}
-		active[name] = true
-	}
-	return active
 }
 
 func parseLoadedModules(output string) map[string]bool {
@@ -420,95 +507,6 @@ func parseLoadedModules(output string) map[string]bool {
 		}
 	}
 	return loaded
-}
-
-func mutateExtensionLine(lines []string, normalized string, enabled bool) ([]string, bool) {
-	matchedIndices := make([]int, 0, 2)
-	alreadyActive := false
-	lastExtLineIdx := -1
-
-	for i, line := range lines {
-		match := phpIniExtPattern.FindStringSubmatch(line)
-		if match == nil {
-			continue
-		}
-		lastExtLineIdx = i
-		name, ok := normalizeExtensionToken(match[5])
-		if !ok || name != normalized {
-			continue
-		}
-		matchedIndices = append(matchedIndices, i)
-		if match[2] == "" {
-			alreadyActive = true
-		}
-	}
-
-	if enabled {
-		if alreadyActive {
-			return lines, false
-		}
-		if len(matchedIndices) > 0 {
-			idx := matchedIndices[0]
-			match := phpIniExtPattern.FindStringSubmatch(lines[idx])
-			directive := "extension"
-			if strings.EqualFold(match[4], "zend_") {
-				directive = "zend_extension"
-			}
-			lines[idx] = fmt.Sprintf("%s%s=%s%s", match[1], directive, match[5], match[6])
-			return lines, true
-		}
-
-		directive := "extension"
-		if _, isZend := zendExtSet[normalized]; isZend {
-			directive = "zend_extension"
-		}
-		newLine := fmt.Sprintf("%s=%s", directive, normalized)
-		if lastExtLineIdx >= 0 {
-			out := make([]string, 0, len(lines)+1)
-			out = append(out, lines[:lastExtLineIdx+1]...)
-			out = append(out, newLine)
-			out = append(out, lines[lastExtLineIdx+1:]...)
-			return out, true
-		}
-		return append(lines, newLine), true
-	}
-
-	changed := false
-	for _, idx := range matchedIndices {
-		match := phpIniExtPattern.FindStringSubmatch(lines[idx])
-		if match[2] == ";" {
-			continue
-		}
-		directive := "extension"
-		if strings.EqualFold(match[4], "zend_") {
-			directive = "zend_extension"
-		}
-		lines[idx] = fmt.Sprintf("%s;%s=%s%s", match[1], directive, match[5], match[6])
-		changed = true
-	}
-	return lines, changed
-}
-
-func normalizeExtensionToken(raw string) (string, bool) {
-	lower := strings.ToLower(strings.TrimSpace(raw))
-	if lower == "" || lower == "modulename" || strings.HasSuffix(lower, ".so") {
-		return "", false
-	}
-	lower = strings.TrimSuffix(lower, ".dll")
-	lower = strings.TrimPrefix(lower, "php_")
-	if !IsSafeExtensionName(lower) {
-		return "", false
-	}
-	return lower, true
-}
-
-func splitLinesPreserveEnding(content string) ([]string, string) {
-	sep := "\n"
-	if strings.Contains(content, "\r\n") {
-		sep = "\r\n"
-	}
-	normalized := strings.ReplaceAll(content, "\r\n", "\n")
-	return strings.Split(normalized, "\n"), sep
 }
 
 func writeFileAtomic(targetPath string, data []byte) error {

@@ -19,13 +19,38 @@ type PHPExtension struct {
     LineNumber int    `json:"lineNumber,omitempty"`
 }
 
+const MaxPHPExtensionNameLen = 64
+
 var (
     iniExtensionPattern       = regexp.MustCompile(`(?i)^(\s*)(;?)(\s*)(zend_)?extension\s*=\s*"?([a-zA-Z0-9_.-]+)"?(\s*(?:;.*)?)$`)
     iniDirectivePattern       = regexp.MustCompile(`(?i)^(\s*)(;?)(\s*)([a-zA-Z0-9_.]+)\s*=\s*([^;\r\n]*?)(\s*(?:;.*)?)$`)
     activeExtDirPattern       = regexp.MustCompile(`(?i)^\s*extension_dir\s*=\s*\S+`)
     commentedWinExtDirPattern = regexp.MustCompile(`(?i)^(\s*);(\s*extension_dir\s*=\s*"?ext"?\s*)$`)
-    validExtNamePattern       = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 )
+
+// IsSafePHPExtensionName validates a canonical PHP extension identifier.
+func IsSafePHPExtensionName(name string) bool {
+    if len(name) == 0 || len(name) > MaxPHPExtensionNameLen {
+        return false
+    }
+    for i := 0; i < len(name); i++ {
+        c := name[i]
+        isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        isDigit := c >= '0' && c <= '9'
+        isSeparator := c == '_' || c == '-'
+        if i == 0 && !isLetter {
+            return false
+        }
+        if !isLetter && !isDigit && !isSeparator {
+            return false
+        }
+    }
+    return true
+}
+
+func isZendPHPExtension(name string) bool {
+    return name == "opcache" || name == "xdebug"
+}
 
 // ParsePHPExtensions membaca daftar ekstensi dari php.ini sekaligus memindai
 // folder ext/ untuk mengetahui ketersediaan file php_<nama>.dll pada Windows.
@@ -40,7 +65,7 @@ func ParsePHPExtensions(iniPath string, phpDir string) ([]PHPExtension, error) {
     }
 
     availableDLLs := scanAvailableDLLs(phpDir)
-    lines, _ := splitLinesPreserveEnding(string(raw))
+    lines, _ := SplitLinesPreserveEnding(string(raw))
 
     byName := make(map[string]PHPExtension)
     for idx, line := range lines {
@@ -53,7 +78,7 @@ func ParsePHPExtensions(iniPath string, phpDir string) ([]PHPExtension, error) {
         isZend := strings.EqualFold(match[4], "zend_")
         rawToken := match[5]
 
-        name, ok := normalizeExtensionToken(rawToken)
+        name, ok := NormalizePHPExtensionToken(rawToken)
         if !ok {
             continue
         }
@@ -90,7 +115,7 @@ func ParsePHPExtensions(iniPath string, phpDir string) ([]PHPExtension, error) {
             byName[name] = PHPExtension{
                 Name:      name,
                 Enabled:   false,
-                Zend:      name == "opcache" || name == "xdebug",
+                Zend:      isZendPHPExtension(name),
                 Available: true,
             }
         }
@@ -115,8 +140,8 @@ func EnsurePHPDevDefaults(iniPath string) (bool, error) {
         return false, fmt.Errorf("gagal membaca php.ini %s: %w", iniPath, err)
     }
 
-    lines, sep := splitLinesPreserveEnding(string(raw))
-    lines, changed := ensureExtensionDirLines(lines)
+    lines, sep := SplitLinesPreserveEnding(string(raw))
+    lines, changed := EnsurePHPExtensionDirLines(lines)
 
     defaults := []struct {
         key          string
@@ -146,7 +171,8 @@ func EnsurePHPDevDefaults(iniPath string) (bool, error) {
     return true, nil
 }
 
-func ensureExtensionDirLines(lines []string) ([]string, bool) {
+// EnsurePHPExtensionDirLines ensures an active extension_dir directive exists in php.ini lines.
+func EnsurePHPExtensionDirLines(lines []string) ([]string, bool) {
     for _, line := range lines {
         if activeExtDirPattern.MatchString(line) {
             return lines, false
@@ -161,6 +187,23 @@ func ensureExtensionDirLines(lines []string) ([]string, bool) {
     }
 
     return append(lines, `extension_dir = "ext"`), true
+}
+
+// ParseActivePHPExtensions returns the set of active extension names in php.ini lines.
+func ParseActivePHPExtensions(lines []string) map[string]bool {
+    active := make(map[string]bool)
+    for _, line := range lines {
+        match := iniExtensionPattern.FindStringSubmatch(line)
+        if match == nil || match[2] == ";" {
+            continue
+        }
+        name, ok := NormalizePHPExtensionToken(match[5])
+        if !ok {
+            continue
+        }
+        active[name] = true
+    }
+    return active
 }
 
 func ensureINIDefaultDirective(lines []string, key, stockDefault, targetValue string) ([]string, bool) {
@@ -213,13 +256,13 @@ func SetPHPExtension(iniPath string, extName string, enabled bool) error {
         return fmt.Errorf("gagal membaca php.ini %s: %w", iniPath, err)
     }
 
-    lines, sep := splitLinesPreserveEnding(string(raw))
+    lines, sep := SplitLinesPreserveEnding(string(raw))
     changed := false
     if enabled {
-        lines, changed = ensureExtensionDirLines(lines)
+        lines, changed = EnsurePHPExtensionDirLines(lines)
     }
 
-    lines, extChanged := applyPHPExtensionLines(lines, normalized, enabled)
+    lines, extChanged := MutatePHPExtensionLine(lines, normalized, enabled)
     if extChanged {
         changed = true
     }
@@ -242,8 +285,8 @@ func EnableAvailableExtensions(iniPath string, phpDir string, names []string) ([
         return nil, fmt.Errorf("gagal membaca php.ini %s: %w", iniPath, err)
     }
 
-    lines, sep := splitLinesPreserveEnding(string(raw))
-    lines, changed := ensureExtensionDirLines(lines)
+    lines, sep := SplitLinesPreserveEnding(string(raw))
+    lines, changed := EnsurePHPExtensionDirLines(lines)
 
     available := scanAvailableDLLs(phpDir)
     enabledList := make([]string, 0, len(names))
@@ -257,7 +300,7 @@ func EnableAvailableExtensions(iniPath string, phpDir string, names []string) ([
             return enabledList, err
         }
         var extChanged bool
-        lines, extChanged = applyPHPExtensionLines(lines, validName, true)
+        lines, extChanged = MutatePHPExtensionLine(lines, validName, true)
         if extChanged {
             changed = true
         }
@@ -274,61 +317,82 @@ func EnableAvailableExtensions(iniPath string, phpDir string, names []string) ([
     return enabledList, nil
 }
 
-func applyPHPExtensionLines(lines []string, normalized string, enabled bool) ([]string, bool) {
-    matchedIndices := make([]int, 0)
-    alreadyActive := false
+// MutatePHPExtensionLine enables or disables one normalized PHP extension directive in lines,
+// inserting new directives after the last extension line and forcing zend_extension for opcache/xdebug.
+func MutatePHPExtensionLine(lines []string, normalized string, enabled bool) ([]string, bool) {
+    matchedIndices := make([]int, 0, 2)
+    hasValidActive := false
+    firstWrongDirectiveActiveIdx := -1
+    lastExtLineIdx := -1
 
     for i, line := range lines {
         match := iniExtensionPattern.FindStringSubmatch(line)
         if match == nil {
             continue
         }
-        name, ok := normalizeExtensionToken(match[5])
+        lastExtLineIdx = i
+        name, ok := NormalizePHPExtensionToken(match[5])
         if !ok || name != normalized {
             continue
         }
         matchedIndices = append(matchedIndices, i)
         if match[2] == "" {
-            alreadyActive = true
+            if !isZendPHPExtension(normalized) || strings.EqualFold(match[4], "zend_") {
+                hasValidActive = true
+            } else if firstWrongDirectiveActiveIdx == -1 {
+                firstWrongDirectiveActiveIdx = i
+            }
         }
+    }
+
+    if enabled {
+        if hasValidActive {
+            return lines, false
+        }
+        if firstWrongDirectiveActiveIdx >= 0 {
+            match := iniExtensionPattern.FindStringSubmatch(lines[firstWrongDirectiveActiveIdx])
+            lines[firstWrongDirectiveActiveIdx] = fmt.Sprintf("%s%s=%s%s", match[1], "zend_extension", match[5], match[6])
+            return lines, true
+        }
+        if len(matchedIndices) > 0 {
+            idx := matchedIndices[0]
+            match := iniExtensionPattern.FindStringSubmatch(lines[idx])
+            directive := "extension"
+            if strings.EqualFold(match[4], "zend_") || isZendPHPExtension(normalized) {
+                directive = "zend_extension"
+            }
+            lines[idx] = fmt.Sprintf("%s%s=%s%s", match[1], directive, match[5], match[6])
+            return lines, true
+        }
+
+        directive := "extension"
+        if isZendPHPExtension(normalized) {
+            directive = "zend_extension"
+        }
+        newLine := fmt.Sprintf("%s=%s", directive, normalized)
+        if lastExtLineIdx >= 0 {
+            out := make([]string, 0, len(lines)+1)
+            out = append(out, lines[:lastExtLineIdx+1]...)
+            out = append(out, newLine)
+            out = append(out, lines[lastExtLineIdx+1:]...)
+            return out, true
+        }
+        return append(lines, newLine), true
     }
 
     changed := false
-    if enabled {
-        if !alreadyActive {
-            if len(matchedIndices) > 0 {
-                idx := matchedIndices[0]
-                match := iniExtensionPattern.FindStringSubmatch(lines[idx])
-                directive := "extension"
-                if strings.EqualFold(match[4], "zend_") {
-                    directive = "zend_extension"
-                }
-                lines[idx] = fmt.Sprintf("%s%s=%s%s", match[1], directive, match[5], match[6])
-                changed = true
-            } else {
-                directive := "extension"
-                if normalized == "opcache" || normalized == "xdebug" {
-                    directive = "zend_extension"
-                }
-                lines = append(lines, fmt.Sprintf("%s=%s", directive, normalized))
-                changed = true
-            }
+    for _, idx := range matchedIndices {
+        match := iniExtensionPattern.FindStringSubmatch(lines[idx])
+        if match[2] == ";" {
+            continue
         }
-    } else {
-        for _, idx := range matchedIndices {
-            match := iniExtensionPattern.FindStringSubmatch(lines[idx])
-            if match[2] == ";" {
-                continue
-            }
-            directive := "extension"
-            if strings.EqualFold(match[4], "zend_") {
-                directive = "zend_extension"
-            }
-            lines[idx] = fmt.Sprintf("%s;%s=%s%s", match[1], directive, match[5], match[6])
-            changed = true
+        directive := "extension"
+        if strings.EqualFold(match[4], "zend_") {
+            directive = "zend_extension"
         }
+        lines[idx] = fmt.Sprintf("%s;%s=%s%s", match[1], directive, match[5], match[6])
+        changed = true
     }
-
     return lines, changed
 }
 
@@ -351,37 +415,38 @@ func scanAvailableDLLs(phpDir string) map[string]struct{} {
         if !strings.HasSuffix(lower, ".dll") {
             continue
         }
-        name := strings.TrimSuffix(lower, ".dll")
-        name = strings.TrimPrefix(name, "php_")
-        if validExtNamePattern.MatchString(name) {
+        name, ok := NormalizePHPExtensionToken(lower)
+        if ok {
             available[name] = struct{}{}
         }
     }
     return available
 }
 
-func normalizeExtensionToken(raw string) (string, bool) {
+// NormalizePHPExtensionToken normalizes an extension token or DLL filename and validates it.
+func NormalizePHPExtensionToken(raw string) (string, bool) {
     lower := strings.ToLower(strings.TrimSpace(raw))
     if lower == "" || lower == "modulename" || strings.HasSuffix(lower, ".so") {
         return "", false
     }
     lower = strings.TrimSuffix(lower, ".dll")
     lower = strings.TrimPrefix(lower, "php_")
-    if !validExtNamePattern.MatchString(lower) {
+    if !IsSafePHPExtensionName(lower) {
         return "", false
     }
     return lower, true
 }
 
 func validateExtensionName(name string) (string, error) {
-    normalized, ok := normalizeExtensionToken(name)
+    normalized, ok := NormalizePHPExtensionToken(name)
     if !ok {
         return "", fmt.Errorf("nama ekstensi PHP %q tidak valid", name)
     }
     return normalized, nil
 }
 
-func splitLinesPreserveEnding(content string) ([]string, string) {
+// SplitLinesPreserveEnding splits text into lines while detecting CRLF vs LF endings.
+func SplitLinesPreserveEnding(content string) ([]string, string) {
     sep := "\n"
     if strings.Contains(content, "\r\n") {
         sep = "\r\n"

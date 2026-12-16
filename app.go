@@ -96,6 +96,7 @@ type App struct {
     diagEngineFn    func(s appSnapshot) *diagnostics.Engine
     nginxValidateFn func(ctx context.Context, s appSnapshot) (runtimecontrol.NginxValidationResult, error)
     phpExtMgrFn         func(s appSnapshot) *runtimecontrol.PHPExtensionManager
+    phpExtRunner        runtimecontrol.CommandRunner
     pickBgMediaFn       func(ctx context.Context) (string, error)
     pickDBRestoreFileFn func(ctx context.Context, targetDB string) (string, error)
     dbBackupRunningFn   func() bool

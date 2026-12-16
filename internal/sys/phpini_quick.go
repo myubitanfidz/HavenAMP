@@ -45,7 +45,7 @@ func ReadPHPQuickConfig(iniPath string) (PHPQuickConfig, error) {
 
     cfg := DefaultPHPQuickConfig()
 
-    lines, _ := splitLinesPreserveEnding(string(raw))
+    lines, _ := SplitLinesPreserveEnding(string(raw))
     for _, line := range lines {
         match := iniDirectivePattern.FindStringSubmatch(line)
         if match == nil || match[2] != "" {
@@ -102,7 +102,7 @@ func UpdatePHPQuickConfig(iniPath string, cfg PHPQuickConfig) (PHPQuickConfig, e
         return PHPQuickConfig{}, fmt.Errorf("gagal membaca php.ini %s: %w", iniPath, err)
     }
 
-    lines, sep := splitLinesPreserveEnding(string(raw))
+    lines, sep := SplitLinesPreserveEnding(string(raw))
     changed := false
 
     updates := []struct {

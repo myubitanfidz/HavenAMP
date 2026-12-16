@@ -98,4 +98,33 @@ func TestRuntimeControlJSONContract(t *testing.T) {
 			t.Errorf("PHPExtensionsResetResult JSON missing %s; got %s", token, string(rawReset))
 		}
 	}
+
+	copyRes := PHPExtensionsCopyResult{
+		SourceVersionID:   "php-8.2",
+		TargetVersionID:   "php-8.3",
+		CopiedExtensions:  []string{"curl", "opcache"},
+		SkippedExtensions: []string{},
+		AlreadyEnabled:    []string{"mbstring"},
+		Verified:          true,
+		RestartRequired:   false,
+		Message:           "ok",
+	}
+	rawCopy, err := json.Marshal(copyRes)
+	if err != nil {
+		t.Fatalf("json.Marshal(PHPExtensionsCopyResult) failed: %v", err)
+	}
+	for _, token := range []string{
+		`"sourceVersionId":"php-8.2"`,
+		`"targetVersionId":"php-8.3"`,
+		`"copiedExtensions":["curl","opcache"]`,
+		`"skippedExtensions":[]`,
+		`"alreadyEnabled":["mbstring"]`,
+		`"verified":true`,
+		`"restartRequired":false`,
+		`"message":"ok"`,
+	} {
+		if !strings.Contains(string(rawCopy), token) {
+			t.Errorf("PHPExtensionsCopyResult JSON missing %s; got %s", token, string(rawCopy))
+		}
+	}
 }

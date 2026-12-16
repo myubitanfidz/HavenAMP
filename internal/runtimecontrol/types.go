@@ -1,7 +1,9 @@
 // Package runtimecontrol defines contracts and validation helpers for safe Nginx config checks and PHP extension toggles.
 package runtimecontrol
 
-const maxPHPExtensionNameLen = 64
+import "havenamp/internal/sys"
+
+const maxPHPExtensionNameLen = sys.MaxPHPExtensionNameLen
 
 // NginxValidationResult captures the outcome of running `nginx -t` before reloading or restarting Nginx.
 type NginxValidationResult struct {
@@ -39,25 +41,20 @@ type PHPExtensionsResetResult struct {
 	Message            string   `json:"message"`
 }
 
+// PHPExtensionsCopyResult reports the outcome of copying active extensions from another PHP version.
+type PHPExtensionsCopyResult struct {
+	SourceVersionID   string   `json:"sourceVersionId"`
+	TargetVersionID   string   `json:"targetVersionId"`
+	CopiedExtensions  []string `json:"copiedExtensions"`
+	SkippedExtensions []string `json:"skippedExtensions"`
+	AlreadyEnabled    []string `json:"alreadyEnabled"`
+	Verified          bool     `json:"verified"`
+	RestartRequired   bool     `json:"restartRequired"`
+	Message           string   `json:"message"`
+}
+
 // IsSafeExtensionName validates a canonical PHP extension identifier before matching it against ext/*.dll or php.ini.
 // It rejects empty values, path separators, whitespace, and INI control characters.
 func IsSafeExtensionName(name string) bool {
-	if len(name) == 0 || len(name) > maxPHPExtensionNameLen {
-		return false
-	}
-
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-		isDigit := c >= '0' && c <= '9'
-		isSeparator := c == '_' || c == '-'
-
-		if i == 0 && !isLetter {
-			return false
-		}
-		if !isLetter && !isDigit && !isSeparator {
-			return false
-		}
-	}
-	return true
+	return sys.IsSafePHPExtensionName(name)
 }
