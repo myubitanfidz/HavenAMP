@@ -18,6 +18,40 @@ export const MIN_BACKDROP_BLUR = 0;
 export const MAX_BACKDROP_BLUR = 24;
 export const DEFAULT_BACKDROP_BLUR = 8;
 
+export type AppearanceContrastPresetId = "subtle" | "balanced" | "high-contrast";
+
+export interface AppearanceContrastPreset {
+  readonly id: AppearanceContrastPresetId;
+  readonly label: string;
+  readonly panelOpacity: number;
+  readonly overlayDim: number;
+  readonly backdropBlur: number;
+}
+
+export const APPEARANCE_CONTRAST_PRESETS: readonly AppearanceContrastPreset[] = [
+  {
+    id: "subtle",
+    label: "Subtle",
+    panelOpacity: 0.78,
+    overlayDim: 0.2,
+    backdropBlur: 4,
+  },
+  {
+    id: "balanced",
+    label: "Balanced",
+    panelOpacity: 0.92,
+    overlayDim: 0.35,
+    backdropBlur: 8,
+  },
+  {
+    id: "high-contrast",
+    label: "High Contrast",
+    panelOpacity: 0.96,
+    overlayDim: 0.6,
+    backdropBlur: 14,
+  },
+] as const;
+
 export const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettings = {
   mode: "default",
   fileName: "",
@@ -139,4 +173,39 @@ export function buildAppearanceCssVars(
   return {
     "--haven-panel-opacity": String(opacity),
   };
+}
+
+export function applyContrastPreset(
+  settings: AppearanceSettings,
+  presetId: AppearanceContrastPresetId
+): AppearanceSettings {
+  const preset = APPEARANCE_CONTRAST_PRESETS.find((item) => item.id === presetId);
+  if (!preset) {
+    return settings;
+  }
+  return {
+    ...settings,
+    panelOpacity: clampPanelOpacity(preset.panelOpacity),
+    overlayDim: clampOverlayDim(preset.overlayDim),
+    backdropBlur: clampBackdropBlur(preset.backdropBlur),
+  };
+}
+
+export function getActiveContrastPresetId(
+  settings: AppearanceSettings
+): AppearanceContrastPresetId | null {
+  if (!isCustomBackgroundActive(settings)) {
+    return null;
+  }
+  const panelOpacity = clampPanelOpacity(settings.panelOpacity);
+  const overlayDim = clampOverlayDim(settings.overlayDim);
+  const backdropBlur = clampBackdropBlur(settings.backdropBlur);
+
+  const match = APPEARANCE_CONTRAST_PRESETS.find(
+    (preset) =>
+      preset.panelOpacity === panelOpacity &&
+      preset.overlayDim === overlayDim &&
+      preset.backdropBlur === backdropBlur
+  );
+  return match ? match.id : null;
 }

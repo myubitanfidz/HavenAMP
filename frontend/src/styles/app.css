@@ -2821,6 +2821,56 @@ dialog.project-modal {
   font-size: 12px;
 }
 
+.appearance-presets-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  min-height: 34px;
+}
+
+.appearance-presets-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.appearance-presets-group {
+  flex-shrink: 0;
+}
+
+.appearance-preset-btn {
+  height: 26px;
+  box-sizing: border-box;
+  transition:
+    background-color var(--dur-fast) ease-out,
+    color var(--dur-fast) ease-out,
+    border-color var(--dur-fast) ease-out,
+    transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.appearance-preset-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.appearance-preset-btn:disabled:hover {
+  color: var(--text-muted);
+}
+
+.appearance-preset-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .appearance-preset-btn:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+}
+
 .appearance-sliders {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  APPEARANCE_CONTRAST_PRESETS,
   DEFAULT_APPEARANCE_SETTINGS,
   DEFAULT_BACKDROP_BLUR,
   DEFAULT_OVERLAY_DIM,
@@ -12,10 +13,12 @@ import {
   MIN_BACKDROP_BLUR,
   MIN_OVERLAY_DIM,
   MIN_PANEL_OPACITY,
+  applyContrastPreset,
   buildAppearanceCssVars,
   clampBackdropBlur,
   clampOverlayDim,
   clampPanelOpacity,
+  getActiveContrastPresetId,
   isCustomBackgroundActive,
   normalizeAppearanceMode,
   normalizeAppearanceSettings,
@@ -111,4 +114,97 @@ test("normalizeAppearanceSettings preserves valid video settings, warning, and C
   assert.deepEqual(buildAppearanceCssVars(DEFAULT_APPEARANCE_SETTINGS), {
     "--haven-panel-opacity": String(DEFAULT_PANEL_OPACITY_SOLID),
   });
+});
+
+test("APPEARANCE_CONTRAST_PRESETS stay within clamp bounds and GPU blur budget", () => {
+  assert.deepEqual(
+    APPEARANCE_CONTRAST_PRESETS.map((p) => p.id),
+    ["subtle", "balanced", "high-contrast"]
+  );
+  for (const preset of APPEARANCE_CONTRAST_PRESETS) {
+    assert.ok(
+      preset.panelOpacity >= MIN_PANEL_OPACITY && preset.panelOpacity <= MAX_PANEL_OPACITY,
+      `${preset.id} panelOpacity out of bounds`
+    );
+    assert.ok(
+      preset.overlayDim >= MIN_OVERLAY_DIM && preset.overlayDim <= MAX_OVERLAY_DIM,
+      `${preset.id} overlayDim out of bounds`
+    );
+    assert.ok(
+      preset.backdropBlur >= MIN_BACKDROP_BLUR &&
+        preset.backdropBlur <= MAX_BACKDROP_BLUR &&
+        preset.backdropBlur < 20,
+      `${preset.id} backdropBlur out of bounds or >=20`
+    );
+    assert.equal(clampPanelOpacity(preset.panelOpacity), preset.panelOpacity);
+    assert.equal(clampOverlayDim(preset.overlayDim), preset.overlayDim);
+    assert.equal(clampBackdropBlur(preset.backdropBlur), preset.backdropBlur);
+  }
+});
+
+test("applyContrastPreset updates contrast sliders while preserving media metadata", () => {
+  const base = {
+    mode: "video",
+    fileName: "bg-loop.mp4",
+    mediaUrl: "/__havenamp_bg/bg-loop.mp4",
+    panelOpacity: 0.92,
+    overlayDim: 0.35,
+    backdropBlur: 8,
+    fitMode: "contain",
+    warning: "Video besar",
+  };
+
+  const high = applyContrastPreset(base, "high-contrast");
+  assert.deepEqual(high, {
+    mode: "video",
+    fileName: "bg-loop.mp4",
+    mediaUrl: "/__havenamp_bg/bg-loop.mp4",
+    panelOpacity: 0.96,
+    overlayDim: 0.6,
+    backdropBlur: 14,
+    fitMode: "contain",
+    warning: "Video besar",
+  });
+  assert.equal(base.panelOpacity, 0.92);
+
+  const subtle = applyContrastPreset(base, "subtle");
+  assert.equal(subtle.panelOpacity, 0.78);
+  assert.equal(subtle.overlayDim, 0.2);
+  assert.equal(subtle.backdropBlur, 4);
+});
+
+test("getActiveContrastPresetId matches active custom presets and returns null otherwise", () => {
+  const imageBase = {
+    mode: "image",
+    fileName: "wall.webp",
+    mediaUrl: "/__havenamp_bg/wall.webp",
+    panelOpacity: 0.92,
+    overlayDim: 0.35,
+    backdropBlur: 8,
+    fitMode: "cover",
+    warning: "",
+  };
+
+  assert.equal(getActiveContrastPresetId(imageBase), "balanced");
+  assert.equal(
+    getActiveContrastPresetId(applyContrastPreset(imageBase, "subtle")),
+    "subtle"
+  );
+  assert.equal(
+    getActiveContrastPresetId(applyContrastPreset(imageBase, "high-contrast")),
+    "high-contrast"
+  );
+  assert.equal(
+    getActiveContrastPresetId({ ...imageBase, overlayDim: 0.4 }),
+    null
+  );
+  assert.equal(
+    getActiveContrastPresetId({
+      ...DEFAULT_APPEARANCE_SETTINGS,
+      panelOpacity: 0.92,
+      overlayDim: 0.35,
+      backdropBlur: 8,
+    }),
+    null
+  );
 });

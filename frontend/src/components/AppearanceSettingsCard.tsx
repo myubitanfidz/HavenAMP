@@ -1,5 +1,6 @@
 import { memo, useEffect, useId, useRef, useState } from "react";
 import {
+  APPEARANCE_CONTRAST_PRESETS,
   DEFAULT_PANEL_OPACITY_SOLID,
   MAX_BACKDROP_BLUR,
   MAX_OVERLAY_DIM,
@@ -7,9 +8,12 @@ import {
   MIN_BACKDROP_BLUR,
   MIN_OVERLAY_DIM,
   MIN_PANEL_OPACITY,
+  applyContrastPreset,
+  getActiveContrastPresetId,
   isCustomBackgroundActive,
   normalizeAppearanceSettings,
   toAppearanceSettingsInput,
+  type AppearanceContrastPresetId,
 } from "../lib/appearanceHelpers";
 import {
   formatError,
@@ -161,6 +165,17 @@ export const AppearanceSettingsCard = memo(function AppearanceSettingsCard({
 
   const customActive = isCustomBackgroundActive(settings);
   const isBusy = busyAction !== null;
+  const activePresetId = getActiveContrastPresetId(settings);
+
+  const handleApplyContrastPreset = async (presetId: AppearanceContrastPresetId) => {
+    if (!customActive || busyAction !== null) {
+      return;
+    }
+    clearPendingSave();
+    const next = applyContrastPreset(latestSettingsRef.current, presetId);
+    onChange(next);
+    await persistUpdate(next);
+  };
 
   return (
     <section className="panel" aria-label="Tampilan dan Latar Belakang">
@@ -260,6 +275,31 @@ export const AppearanceSettingsCard = memo(function AppearanceSettingsCard({
             <span>{settings.warning}</span>
           </div>
         ) : null}
+
+        <div className="appearance-presets-row">
+          <span className="appearance-presets-label">Preset Kontras</span>
+          <div
+            className="provider-switch appearance-presets-group"
+            role="group"
+            aria-label="Preset kontras tampilan"
+          >
+            {APPEARANCE_CONTRAST_PRESETS.map((preset) => {
+              const active = activePresetId === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className={`provider-option appearance-preset-btn ${active ? "active" : ""}`}
+                  aria-pressed={active}
+                  disabled={!customActive || isBusy}
+                  onClick={() => void handleApplyContrastPreset(preset.id)}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
 
         <div className="appearance-sliders">
           <div className="appearance-slider-field">
