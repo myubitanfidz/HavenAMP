@@ -1,6 +1,7 @@
 package updater
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -24,7 +26,12 @@ const (
 	UpdaterLogFileName = "updater.log"
 	// BackupManifestFileName stores pre-swap binary hashes inside the isolated backup directory.
 	BackupManifestFileName = "backup-manifest.json"
+	// MaxUpdaterLogBytes caps updater.log at 512 KB before atomic tail-trimming triggers.
+	MaxUpdaterLogBytes int64 = 512 * 1024
+	updaterLogRetainBytes int64 = MaxUpdaterLogBytes / 2
 )
+
+var updaterLogMu sync.Mutex
 
 // DefaultCoreBinaries returns the allowlisted core binaries replaced via the external helper.
 func DefaultCoreBinaries() []string {
@@ -445,15 +452,16 @@ func ExecuteCoreSwap(plan *SwapPlan, hooks SwapHooks) error {
 	return nil
 }
 
-// AppendTransactionLog appends one concise JSON log line to logPath when logPath is non-empty.
+// AppendTransactionLog appends one concise JSON log line to logPath when logPath is non-empty,
+// atomically trimming older entries when the file would exceed MaxUpdaterLogBytes.
 func AppendTransactionLog(logPath, level, stage, message string) error {
-	cleanPath := strings.TrimSpace(logPath)
-	if cleanPath == "" {
+	trimmedPath := strings.TrimSpace(logPath)
+	if trimmedPath == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(cleanPath), 0o755); err != nil {
-		return fmt.Errorf("updater: create log dir: %w", err)
-	}
+	cleanPath := filepath.Clean(trimmedPath)
+	dir := filepath.Dir(cleanPath)
+
 	entry := transactionLogEntry{
 		Time:    time.Now().UTC().Format(time.RFC3339),
 		Level:   level,
@@ -464,15 +472,108 @@ func AppendTransactionLog(logPath, level, stage, message string) error {
 	if err != nil {
 		return fmt.Errorf("updater: marshal log entry: %w", err)
 	}
-	f, err := os.OpenFile(cleanPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return fmt.Errorf("updater: open updater log: %w", err)
+	record := append(line, '\n')
+
+	updaterLogMu.Lock()
+	defer updaterLogMu.Unlock()
+
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("updater: create log dir: %w", err)
 	}
-	defer func() {
-		_ = f.Close()
-	}()
-	if _, err := f.Write(append(line, '\n')); err != nil {
-		return fmt.Errorf("updater: write updater log: %w", err)
+
+	info, statErr := os.Lstat(cleanPath)
+	if statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("updater: log target %s must not be a symlink", cleanPath)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("updater: log target %s is a directory", cleanPath)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("updater: stat updater log: %w", statErr)
+	}
+
+	if statErr != nil || info.Size()+int64(len(record)) <= MaxUpdaterLogBytes {
+		f, openErr := os.OpenFile(cleanPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if openErr != nil {
+			return fmt.Errorf("updater: open updater log: %w", openErr)
+		}
+		_, writeErr := f.Write(record)
+		closeErr := f.Close()
+		if writeErr != nil {
+			return fmt.Errorf("updater: write updater log: %w", writeErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("updater: close updater log: %w", closeErr)
+		}
+		return nil
+	}
+
+	var tail []byte
+	tailBudget := updaterLogRetainBytes - int64(len(record))
+	if tailBudget > 0 {
+		offset := info.Size() - tailBudget
+		if offset < 0 {
+			offset = 0
+		}
+		rf, openErr := os.Open(cleanPath)
+		if openErr != nil {
+			return fmt.Errorf("updater: open updater log for trim: %w", openErr)
+		}
+		if offset > 0 {
+			if _, seekErr := rf.Seek(offset, io.SeekStart); seekErr != nil {
+				_ = rf.Close()
+				return fmt.Errorf("updater: seek updater log for trim: %w", seekErr)
+			}
+		}
+		tail, err = io.ReadAll(io.LimitReader(rf, tailBudget))
+		closeErr := rf.Close()
+		if err != nil {
+			return fmt.Errorf("updater: read updater log tail: %w", err)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("updater: close updater log after trim read: %w", closeErr)
+		}
+		if offset > 0 {
+			if idx := bytes.IndexByte(tail, '\n'); idx >= 0 {
+				tail = tail[idx+1:]
+			} else {
+				tail = nil
+			}
+		}
+		if len(tail) > 0 && tail[len(tail)-1] != '\n' {
+			tail = append(tail, '\n')
+		}
+	}
+
+	tmpFile, err := os.CreateTemp(dir, "updater-log-*.tmp")
+	if err != nil {
+		return fmt.Errorf("updater: create temp log file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := func() {
+		_ = os.Remove(tmpPath)
+	}
+
+	if len(tail) > 0 {
+		if _, err := tmpFile.Write(tail); err != nil {
+			_ = tmpFile.Close()
+			cleanupTmp()
+			return fmt.Errorf("updater: write trimmed tail: %w", err)
+		}
+	}
+	if _, err := tmpFile.Write(record); err != nil {
+		_ = tmpFile.Close()
+		cleanupTmp()
+		return fmt.Errorf("updater: write trimmed entry: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		cleanupTmp()
+		return fmt.Errorf("updater: close temp log file: %w", err)
+	}
+	if err := os.Rename(tmpPath, cleanPath); err != nil {
+		cleanupTmp()
+		return fmt.Errorf("updater: rename temp log file: %w", err)
 	}
 	return nil
 }

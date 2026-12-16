@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -529,4 +530,176 @@ func TestWriteUpdateHelperGuardsNullExitCode(t *testing.T) {
 			t.Errorf("generated update-helper.ps1 missing null-safe exit code guard %q", snippet)
 		}
 	}
+}
+
+func assertValidUpdaterJSONL(t *testing.T, logPath, expectedLastMessage string) {
+	t.Helper()
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("ReadFile %s: %v", logPath, err)
+	}
+	if int64(len(raw)) > MaxUpdaterLogBytes {
+		t.Fatalf("log size %d exceeds MaxUpdaterLogBytes %d", len(raw), MaxUpdaterLogBytes)
+	}
+	trimmed := strings.TrimSuffix(string(raw), "\n")
+	if trimmed == "" {
+		t.Fatalf("log %s is unexpectedly empty", logPath)
+	}
+	lines := strings.Split(trimmed, "\n")
+	var last transactionLogEntry
+	for i, line := range lines {
+		var entry transactionLogEntry
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("line %d is invalid JSON (%q): %v", i, line, err)
+		}
+		last = entry
+	}
+	if expectedLastMessage != "" && last.Message != expectedLastMessage {
+		t.Fatalf("last entry message = %q, want %q", last.Message, expectedLastMessage)
+	}
+}
+
+func assertNoTempUpdaterLogFiles(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir %s: %v", dir, err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "updater-log-") && strings.HasSuffix(entry.Name(), ".tmp") {
+			t.Fatalf("leftover temp log file found: %s", entry.Name())
+		}
+	}
+}
+
+func seedUpdaterLogToSize(t *testing.T, logPath string, minBytes int64) {
+	t.Helper()
+	sample, err := json.Marshal(transactionLogEntry{
+		Time:    "2026-12-16T00:00:00Z",
+		Level:   "info",
+		Stage:   "seed",
+		Message: strings.Repeat("x", 120),
+	})
+	if err != nil {
+		t.Fatalf("marshal seed: %v", err)
+	}
+	line := append(sample, '\n')
+	var buf bytes.Buffer
+	buf.Grow(int(minBytes) + len(line))
+	for int64(buf.Len()) < minBytes {
+		buf.Write(line)
+	}
+	if err := os.WriteFile(logPath, buf.Bytes(), 0o644); err != nil {
+		t.Fatalf("WriteFile seed: %v", err)
+	}
+}
+
+func TestAppendTransactionLog_BoundsTrimAtomicAndTargetChecks(t *testing.T) {
+	t.Run("normal append under limit leaves file removable", func(t *testing.T) {
+		dir := t.TempDir()
+		logPath := filepath.Join(dir, UpdaterLogFileName)
+		if err := AppendTransactionLog(logPath, "info", "init", "first entry"); err != nil {
+			t.Fatalf("AppendTransactionLog: %v", err)
+		}
+		assertValidUpdaterJSONL(t, logPath, "first entry")
+		assertNoTempUpdaterLogFiles(t, dir)
+		if err := os.Remove(logPath); err != nil {
+			t.Fatalf("expected immediate os.Remove to succeed: %v", err)
+		}
+	})
+
+	t.Run("trims atomically when crossing 512 KB", func(t *testing.T) {
+		dir := t.TempDir()
+		logPath := filepath.Join(dir, UpdaterLogFileName)
+		seedUpdaterLogToSize(t, logPath, MaxUpdaterLogBytes-120)
+
+		latestMsg := "latest-after-512kb-" + strings.Repeat("a", 64)
+		if err := AppendTransactionLog(logPath, "info", "rotate", latestMsg); err != nil {
+			t.Fatalf("AppendTransactionLog trim: %v", err)
+		}
+		assertValidUpdaterJSONL(t, logPath, latestMsg)
+		assertNoTempUpdaterLogFiles(t, dir)
+
+		info, err := os.Stat(logPath)
+		if err != nil {
+			t.Fatalf("Stat %s: %v", logPath, err)
+		}
+		if info.Size() > updaterLogRetainBytes {
+			t.Fatalf("trimmed log size %d exceeds retain target %d", info.Size(), updaterLogRetainBytes)
+		}
+		if err := os.Remove(logPath); err != nil {
+			t.Fatalf("expected immediate os.Remove after trim to succeed (no handle leak): %v", err)
+		}
+	})
+
+	t.Run("trims oversized 1.2 MB initial log", func(t *testing.T) {
+		dir := t.TempDir()
+		logPath := filepath.Join(dir, UpdaterLogFileName)
+		seedUpdaterLogToSize(t, logPath, 1200*1024)
+
+		if err := AppendTransactionLog(logPath, "warn", "oversized", "latest-from-1.2mb"); err != nil {
+			t.Fatalf("AppendTransactionLog oversized: %v", err)
+		}
+		assertValidUpdaterJSONL(t, logPath, "latest-from-1.2mb")
+		assertNoTempUpdaterLogFiles(t, dir)
+		if err := os.Remove(logPath); err != nil {
+			t.Fatalf("expected immediate os.Remove after oversized trim to succeed: %v", err)
+		}
+	})
+
+	t.Run("rejects directory target", func(t *testing.T) {
+		dirTarget := filepath.Join(t.TempDir(), UpdaterLogFileName)
+		if err := os.MkdirAll(dirTarget, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := AppendTransactionLog(dirTarget, "info", "test", "msg"); err == nil {
+			t.Fatal("expected directory target to be rejected")
+		}
+	})
+
+	t.Run("rejects symlink target", func(t *testing.T) {
+		dir := t.TempDir()
+		realFile := filepath.Join(dir, "real.log")
+		if err := os.WriteFile(realFile, []byte("original\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile realFile: %v", err)
+		}
+		linkPath := filepath.Join(dir, UpdaterLogFileName)
+		if err := os.Symlink(realFile, linkPath); err != nil {
+			t.Skipf("symlinks unavailable without privilege on this Windows host: %v", err)
+		}
+		if err := AppendTransactionLog(linkPath, "info", "test", "msg"); err == nil {
+			t.Fatal("expected symlink target to be rejected")
+		}
+		got, err := os.ReadFile(realFile)
+		if err != nil || string(got) != "original\n" {
+			t.Fatalf("realFile must remain untouched, got %q (%v)", string(got), err)
+		}
+	})
+
+	t.Run("concurrent appends across trim threshold stay valid", func(t *testing.T) {
+		dir := t.TempDir()
+		logPath := filepath.Join(dir, UpdaterLogFileName)
+		seedUpdaterLogToSize(t, logPath, MaxUpdaterLogBytes-64)
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 16)
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < 4; i++ {
+					if err := AppendTransactionLog(logPath, "info", "concurrent", "g"+strconv.Itoa(id)+"-"+strconv.Itoa(i)); err != nil {
+						errCh <- err
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent AppendTransactionLog error: %v", err)
+		}
+		assertValidUpdaterJSONL(t, logPath, "")
+		assertNoTempUpdaterLogFiles(t, dir)
+	})
 }
