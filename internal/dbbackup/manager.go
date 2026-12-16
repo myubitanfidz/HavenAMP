@@ -40,15 +40,29 @@ const (
 )
 
 var (
-	validDBNamePattern     = regexp.MustCompile(`^[a-zA-Z0-9_$-]{1,64}$`)
-	preRestoreFilePattern  = regexp.MustCompile(`^([a-zA-Z0-9_$-]+)-pre-restore-(\d{8}-\d{6})\.sql\.gz$`)
-	manualSnapshotPattern  = regexp.MustCompile(`^([a-zA-Z0-9_$-]+)-(\d{8}-\d{6})\.sql\.gz$`)
-	systemDatabases        = map[string]struct{}{
+	validDBNamePattern    = regexp.MustCompile(`^[a-zA-Z0-9_$-]{1,64}$`)
+	preRestoreFilePattern = regexp.MustCompile(`^([a-zA-Z0-9_$-]+)-pre-restore-(\d{8}-\d{6})\.sql\.gz$`)
+	manualSnapshotPattern = regexp.MustCompile(`^([a-zA-Z0-9_$-]+)-(\d{8}-\d{6})\.sql\.gz$`)
+	systemDatabases       = map[string]struct{}{
 		"information_schema": {},
 		"performance_schema": {},
 		"mysql":              {},
 		"sys":                {},
 	}
+	emptyReader     = bytes.NewReader(nil)
+	bufioWriterPool = sync.Pool{
+		New: func() any { return bufio.NewWriterSize(io.Discard, ioBufferSize) },
+	}
+	bufioReaderPool = sync.Pool{
+		New: func() any { return bufio.NewReaderSize(emptyReader, ioBufferSize) },
+	}
+	gzipWriterPool = sync.Pool{
+		New: func() any {
+			w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+			return w
+		},
+	}
+	gzipReaderPool sync.Pool
 )
 
 // SnapshotInfo summarizes one stored .sql.gz database snapshot.
@@ -311,7 +325,11 @@ func (m *Manager) ListSnapshots() ([]SnapshotInfo, error) {
 		return nil, fmt.Errorf("gagal membaca direktori snapshot %s: %w", dir, err)
 	}
 
-	items := make([]SnapshotInfo, 0, len(entries))
+	type snapshotEntry struct {
+		info SnapshotInfo
+		ts   time.Time
+	}
+	collected := make([]snapshotEntry, 0, len(entries))
 	for _, entry := range entries {
 		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			continue
@@ -335,24 +353,29 @@ func (m *Manager) ListSnapshots() ([]SnapshotInfo, error) {
 			kind = KindManual
 			ts = info.ModTime()
 		}
-		items = append(items, SnapshotInfo{
-			FileName:  name,
-			DBName:    dbName,
-			Kind:      kind,
-			CreatedAt: ts.Format(time.RFC3339),
-			SizeBytes: info.Size(),
+		collected = append(collected, snapshotEntry{
+			info: SnapshotInfo{
+				FileName:  name,
+				DBName:    dbName,
+				Kind:      kind,
+				CreatedAt: ts.Format(time.RFC3339),
+				SizeBytes: info.Size(),
+			},
+			ts: ts,
 		})
 	}
 
-	sort.Slice(items, func(i, j int) bool {
-		ti, errI := time.Parse(time.RFC3339, items[i].CreatedAt)
-		tj, errJ := time.Parse(time.RFC3339, items[j].CreatedAt)
-		if errI == nil && errJ == nil && !ti.Equal(tj) {
-			return ti.After(tj)
+	sort.Slice(collected, func(i, j int) bool {
+		if !collected[i].ts.Equal(collected[j].ts) {
+			return collected[i].ts.After(collected[j].ts)
 		}
-		return items[i].FileName > items[j].FileName
+		return collected[i].info.FileName > collected[j].info.FileName
 	})
 
+	items := make([]SnapshotInfo, len(collected))
+	for i := range collected {
+		items[i] = collected[i].info
+	}
 	return items, nil
 }
 
@@ -360,10 +383,10 @@ func (m *Manager) ListSnapshots() ([]SnapshotInfo, error) {
 func (m *Manager) CreateSnapshot(ctx context.Context, dbName string) (SnapshotInfo, error) {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
-	return m.createSnapshotLocked(ctx, dbName, KindManual)
+	return m.createSnapshotWithDefaultsLocked(ctx, dbName, KindManual, "")
 }
 
-func (m *Manager) createSnapshotLocked(ctx context.Context, dbName string, kind string) (SnapshotInfo, error) {
+func (m *Manager) createSnapshotWithDefaultsLocked(ctx context.Context, dbName string, kind string, existingCnfPath string) (SnapshotInfo, error) {
 	if err := ValidateDatabaseName(dbName); err != nil {
 		return SnapshotInfo{}, err
 	}
@@ -396,15 +419,21 @@ func (m *Manager) createSnapshotLocked(ctx context.Context, dbName string, kind 
 		}
 	}()
 
-	cnfPath, cleanup, err := m.writeTempDefaultsFile()
-	if err != nil {
-		_ = tmpFile.Close()
-		return SnapshotInfo{}, err
+	cnfPath := existingCnfPath
+	if cnfPath == "" {
+		var cleanup func()
+		cnfPath, cleanup, err = m.writeTempDefaultsFile()
+		if err != nil {
+			_ = tmpFile.Close()
+			return SnapshotInfo{}, err
+		}
+		defer cleanup()
 	}
-	defer cleanup()
 
-	bufW := bufio.NewWriterSize(tmpFile, ioBufferSize)
-	gzW := gzip.NewWriter(bufW)
+	bufW := bufioWriterPool.Get().(*bufio.Writer)
+	bufW.Reset(tmpFile)
+	gzW := gzipWriterPool.Get().(*gzip.Writer)
+	gzW.Reset(bufW)
 
 	runCtx, cancel := ensureTimeout(ctx, m.cfg.DumpTimeout)
 	defer cancel()
@@ -430,7 +459,11 @@ func (m *Manager) createSnapshotLocked(ctx context.Context, dbName string, kind 
 		Stderr: &stderrBuf,
 	})
 	gzErr := gzW.Close()
+	gzW.Reset(io.Discard)
+	gzipWriterPool.Put(gzW)
 	flushErr := bufW.Flush()
+	bufW.Reset(io.Discard)
+	bufioWriterPool.Put(bufW)
 	closeErr := tmpFile.Close()
 
 	if runErr != nil {
@@ -549,21 +582,27 @@ func (m *Manager) restoreFromPathLocked(ctx context.Context, sourcePath string, 
 		return RestoreResult{}, err
 	}
 
-	exists, err := m.databaseExistsLocked(ctx, clientBin, targetDB)
+	cnfPath, cleanup, err := m.writeTempDefaultsFile()
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	defer cleanup()
+
+	exists, err := m.databaseExistsWithDefaultsLocked(ctx, clientBin, cnfPath, targetDB)
 	if err != nil {
 		return RestoreResult{}, err
 	}
 
 	var preRestoreBackup *SnapshotInfo
 	if exists {
-		backupInfo, backupErr := m.createSnapshotLocked(ctx, targetDB, KindPreRestore)
+		backupInfo, backupErr := m.createSnapshotWithDefaultsLocked(ctx, targetDB, KindPreRestore, cnfPath)
 		if backupErr != nil {
 			return RestoreResult{}, fmt.Errorf("restore dibatalkan karena backup otomatis pre-restore untuk %q gagal: %w", targetDB, backupErr)
 		}
 		preRestoreBackup = &backupInfo
 	}
 
-	if err := m.ensureDatabaseExistsLocked(ctx, clientBin, targetDB); err != nil {
+	if err := m.ensureDatabaseExistsWithDefaultsLocked(ctx, clientBin, cnfPath, targetDB); err != nil {
 		return RestoreResult{}, err
 	}
 
@@ -575,23 +614,34 @@ func (m *Manager) restoreFromPathLocked(ctx context.Context, sourcePath string, 
 		_ = srcFile.Close()
 	}()
 
-	var sqlReader io.Reader = bufio.NewReaderSize(srcFile, ioBufferSize)
+	bufR := bufioReaderPool.Get().(*bufio.Reader)
+	bufR.Reset(srcFile)
+	defer func() {
+		bufR.Reset(emptyReader)
+		bufioReaderPool.Put(bufR)
+	}()
+
+	var sqlReader io.Reader = bufR
 	if isGzip {
-		gzReader, gzErr := gzip.NewReader(sqlReader)
-		if gzErr != nil {
-			return RestoreResult{}, fmt.Errorf("header gzip pada %s tidak valid: %w", displaySource, gzErr)
+		var gzReader *gzip.Reader
+		if pooled := gzipReaderPool.Get(); pooled != nil {
+			gzReader = pooled.(*gzip.Reader)
+			if gzErr := gzReader.Reset(bufR); gzErr != nil {
+				return RestoreResult{}, fmt.Errorf("header gzip pada %s tidak valid: %w", displaySource, gzErr)
+			}
+		} else {
+			var gzErr error
+			gzReader, gzErr = gzip.NewReader(bufR)
+			if gzErr != nil {
+				return RestoreResult{}, fmt.Errorf("header gzip pada %s tidak valid: %w", displaySource, gzErr)
+			}
 		}
 		defer func() {
 			_ = gzReader.Close()
+			gzipReaderPool.Put(gzReader)
 		}()
 		sqlReader = gzReader
 	}
-
-	cnfPath, cleanup, err := m.writeTempDefaultsFile()
-	if err != nil {
-		return RestoreResult{}, err
-	}
-	defer cleanup()
 
 	runCtx, cancel := ensureTimeout(ctx, m.cfg.RestoreTimeout)
 	defer cancel()
@@ -655,13 +705,7 @@ func (m *Manager) DeleteSnapshot(snapshotFileName string) error {
 	return nil
 }
 
-func (m *Manager) databaseExistsLocked(ctx context.Context, clientBin string, dbName string) (bool, error) {
-	cnfPath, cleanup, err := m.writeTempDefaultsFile()
-	if err != nil {
-		return false, err
-	}
-	defer cleanup()
-
+func (m *Manager) databaseExistsWithDefaultsLocked(ctx context.Context, clientBin string, cnfPath string, dbName string) (bool, error) {
 	runCtx, cancel := ensureTimeout(ctx, m.cfg.QueryTimeout)
 	defer cancel()
 
@@ -688,13 +732,7 @@ func (m *Manager) databaseExistsLocked(ctx context.Context, clientBin string, db
 	return false, nil
 }
 
-func (m *Manager) ensureDatabaseExistsLocked(ctx context.Context, clientBin string, dbName string) error {
-	cnfPath, cleanup, err := m.writeTempDefaultsFile()
-	if err != nil {
-		return err
-	}
-	defer cleanup()
-
+func (m *Manager) ensureDatabaseExistsWithDefaultsLocked(ctx context.Context, clientBin string, cnfPath string, dbName string) error {
 	runCtx, cancel := ensureTimeout(ctx, m.cfg.QueryTimeout)
 	defer cancel()
 

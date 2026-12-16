@@ -599,3 +599,173 @@ func TestListAndDeleteSnapshots(t *testing.T) {
 		t.Fatalf("len(after) = %d, want 2", len(after))
 	}
 }
+
+type benchRunner struct {
+	handler func(req CommandRequest) error
+}
+
+func (r benchRunner) Run(_ context.Context, req CommandRequest) error {
+	return r.handler(req)
+}
+
+func build4MBSQLPayload() []byte {
+	line := []byte("INSERT INTO items (id, name, payload) VALUES (1, 'havenamp-benchmark', '0123456789abcdef0123456789abcdef0123456789abcdef');\n")
+	target := 4 * 1024 * 1024
+	buf := make([]byte, 0, target+len(line))
+	for len(buf) < target {
+		buf = append(buf, line...)
+	}
+	return buf[:target]
+}
+
+func BenchmarkCreateSnapshot4MB(b *testing.B) {
+	binDir := filepath.Join(b.TempDir(), "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		b.Fatalf("MkdirAll: %v", err)
+	}
+	for _, name := range []string{"mysqldump.exe", "mysql.exe"} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte("stub"), 0o755); err != nil {
+			b.Fatalf("WriteFile: %v", err)
+		}
+	}
+	snapshotsDir := filepath.Join(b.TempDir(), "snapshots")
+	tempDir := filepath.Join(b.TempDir(), "tmp")
+	sqlPayload := build4MBSQLPayload()
+	fixedNow := time.Date(2026, 12, 16, 11, 14, 15, 0, time.Local)
+
+	mgr := NewManager(Config{
+		BinDirs:      []string{binDir},
+		SnapshotsDir: snapshotsDir,
+		TempDir:      tempDir,
+		Password:     "bench-secret",
+		Now:          func() time.Time { return fixedNow },
+		Runner: benchRunner{
+			handler: func(req CommandRequest) error {
+				_, err := req.Stdout.Write(sqlPayload)
+				return err
+			},
+		},
+	})
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(sqlPayload)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		info, err := mgr.CreateSnapshot(context.Background(), "app_db")
+		if err != nil {
+			b.Fatalf("CreateSnapshot: %v", err)
+		}
+		b.StopTimer()
+		_ = os.Remove(filepath.Join(snapshotsDir, info.FileName))
+		b.StartTimer()
+	}
+}
+
+func BenchmarkRestoreFromSnapshot4MB(b *testing.B) {
+	binDir := filepath.Join(b.TempDir(), "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		b.Fatalf("MkdirAll: %v", err)
+	}
+	for _, name := range []string{"mariadb.exe", "mariadb-dump.exe"} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte("stub"), 0o755); err != nil {
+			b.Fatalf("WriteFile: %v", err)
+		}
+	}
+	snapshotsDir := filepath.Join(b.TempDir(), "snapshots")
+	tempDir := filepath.Join(b.TempDir(), "tmp")
+	if err := os.MkdirAll(snapshotsDir, 0o755); err != nil {
+		b.Fatalf("MkdirAll: %v", err)
+	}
+
+	sqlPayload := build4MBSQLPayload()
+	preRestorePayload := sqlPayload[:512*1024]
+	srcName := "app_db-20261216-100000.sql.gz"
+	srcPath := filepath.Join(snapshotsDir, srcName)
+	var gzBuf bytes.Buffer
+	gzW := gzip.NewWriter(&gzBuf)
+	if _, err := gzW.Write(sqlPayload); err != nil {
+		b.Fatalf("gzip Write: %v", err)
+	}
+	if err := gzW.Close(); err != nil {
+		b.Fatalf("gzip Close: %v", err)
+	}
+	if err := os.WriteFile(srcPath, gzBuf.Bytes(), 0o644); err != nil {
+		b.Fatalf("WriteFile src: %v", err)
+	}
+
+	fixedNow := time.Date(2026, 12, 16, 11, 25, 0, 0, time.Local)
+	mgr := NewManager(Config{
+		BinDirs:      []string{binDir},
+		SnapshotsDir: snapshotsDir,
+		TempDir:      tempDir,
+		Password:     "bench-secret",
+		Now:          func() time.Time { return fixedNow },
+		Runner: benchRunner{
+			handler: func(req CommandRequest) error {
+				base := filepath.Base(req.Binary)
+				if base == "mariadb-dump.exe" {
+					_, err := req.Stdout.Write(preRestorePayload)
+					return err
+				}
+				for _, a := range req.Args {
+					if strings.Contains(a, "information_schema.SCHEMATA") {
+						_, err := io.WriteString(req.Stdout, "app_db\n")
+						return err
+					}
+					if strings.Contains(a, "CREATE DATABASE") {
+						return nil
+					}
+				}
+				if req.Stdin != nil {
+					_, err := io.Copy(io.Discard, req.Stdin)
+					return err
+				}
+				return nil
+			},
+		},
+	})
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(sqlPayload)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := mgr.RestoreFromSnapshot(context.Background(), srcName, "app_db")
+		if err != nil {
+			b.Fatalf("RestoreFromSnapshot: %v", err)
+		}
+		b.StopTimer()
+		if res.PreRestoreBackup != nil {
+			_ = os.Remove(filepath.Join(snapshotsDir, res.PreRestoreBackup.FileName))
+		}
+		b.StartTimer()
+	}
+}
+
+func BenchmarkListSnapshots100(b *testing.B) {
+	snapshotsDir := filepath.Join(b.TempDir(), "snapshots")
+	if err := os.MkdirAll(snapshotsDir, 0o755); err != nil {
+		b.Fatalf("MkdirAll: %v", err)
+	}
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.Local)
+	for i := 0; i < 100; i++ {
+		ts := base.Add(time.Duration(i) * time.Minute).Format("20060102-150405")
+		name := "app_db-" + ts + ".sql.gz"
+		if err := os.WriteFile(filepath.Join(snapshotsDir, name), []byte("gz"), 0o644); err != nil {
+			b.Fatalf("WriteFile: %v", err)
+		}
+	}
+
+	mgr := NewManager(Config{
+		BinDirs:      []string{b.TempDir()},
+		SnapshotsDir: snapshotsDir,
+	})
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		items, err := mgr.ListSnapshots()
+		if err != nil || len(items) != 100 {
+			b.Fatalf("ListSnapshots = (%d, %v)", len(items), err)
+		}
+	}
+}
