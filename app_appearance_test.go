@@ -132,3 +132,59 @@ func TestAppAppearanceBindingsLifecycle(t *testing.T) {
 		t.Fatalf("expected 0 files after ResetAppearanceSettings, got %d", len(entries))
 	}
 }
+
+func BenchmarkAppBackgroundMediaHandlerPassthrough(b *testing.B) {
+	runtimeRoot := filepath.Join(b.TempDir(), "runtime")
+	app := newAppWithRuntimeRoot(runtimeRoot)
+	nextHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	handler := app.backgroundMediaHandler(nextHandler)
+	req := httptest.NewRequest(http.MethodGet, "/assets/index.js", nil)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("status = %d, want 200", rec.Code)
+		}
+	}
+}
+
+func BenchmarkAppBackgroundMediaHandlerRange(b *testing.B) {
+	runtimeRoot := filepath.Join(b.TempDir(), "runtime")
+	app := newAppWithRuntimeRoot(runtimeRoot)
+
+	srcDir := filepath.Join(b.TempDir(), "media")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		b.Fatalf("MkdirAll: %v", err)
+	}
+	payload := make([]byte, 256*1024)
+	copy(payload, []byte{0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'})
+	videoPath := filepath.Join(srcDir, "loop.mp4")
+	if err := os.WriteFile(videoPath, payload, 0o644); err != nil {
+		b.Fatalf("WriteFile: %v", err)
+	}
+	app.pickBgMediaFn = func(context.Context) (string, error) { return videoPath, nil }
+	st, err := app.SelectBackgroundMedia()
+	if err != nil {
+		b.Fatalf("SelectBackgroundMedia: %v", err)
+	}
+
+	handler := app.backgroundMediaHandler(http.NotFoundHandler())
+	req := httptest.NewRequest(http.MethodGet, st.MediaURL, nil)
+	req.RequestURI = st.MediaURL
+	req.Header.Set("Range", "bytes=0-65535")
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusPartialContent {
+			b.Fatalf("status = %d, want 206", rec.Code)
+		}
+	}
+}

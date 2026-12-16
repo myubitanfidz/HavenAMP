@@ -28,6 +28,10 @@ type Manager struct {
 	removeRetryDelay      time.Duration
 	videoWarningThreshold int64
 	removeFileFn          func(string) error
+	cachedValid           bool
+	cachedSettings        Settings
+	cachedConfigMod       int64
+	cachedConfigSize      int64
 }
 
 // NewManager membuat Manager yang menyimpan data tampilan di bawah <dataDir>/appearance/.
@@ -62,9 +66,34 @@ func (m *Manager) ConfigPath() string {
 // Get membaca konfigurasi tampilan aktif atau mengembalikan default solid bila belum ada/hilang.
 func (m *Manager) Get() (Settings, error) {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
+	if m.cachedValid {
+		info, err := os.Stat(m.configPath)
+		if err == nil && info.ModTime().UnixNano() == m.cachedConfigMod && info.Size() == m.cachedConfigSize {
+			s := m.cachedSettings
+			m.mu.RUnlock()
+			if s.Mode == ModeDefault || m.bgFileExists(s.FileName) {
+				return s, nil
+			}
+		} else if errors.Is(err, os.ErrNotExist) && m.cachedConfigSize == -1 {
+			s := m.cachedSettings
+			m.mu.RUnlock()
+			return s, nil
+		} else {
+			m.mu.RUnlock()
+		}
+	} else {
+		m.mu.RUnlock()
+	}
 
-	return m.loadVerifiedLocked()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	s, err := m.loadVerifiedLocked()
+	if err != nil {
+		return Settings{}, err
+	}
+	m.updateCacheFromStatLocked(s)
+	return s, nil
 }
 
 // SetBackgroundFromFile memvalidasi berkas sumber, menyalinnya ke slot baru, menyimpan config,
@@ -223,12 +252,28 @@ func (m *Manager) ResolveActiveFile(name string) (string, string, bool) {
 	}
 
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	cur, err := m.loadVerifiedLocked()
-	if err != nil {
-		return "", "", false
+	if m.cachedValid {
+		cur := m.cachedSettings
+		m.mu.RUnlock()
+		return m.resolveForSettings(cur, name)
 	}
+	m.mu.RUnlock()
+
+	m.mu.Lock()
+	if !m.cachedValid {
+		cur, err := m.loadVerifiedLocked()
+		if err != nil {
+			m.mu.Unlock()
+			return "", "", false
+		}
+		m.updateCacheFromStatLocked(cur)
+	}
+	cur := m.cachedSettings
+	m.mu.Unlock()
+	return m.resolveForSettings(cur, name)
+}
+
+func (m *Manager) resolveForSettings(cur Settings, name string) (string, string, bool) {
 	if cur.Mode == ModeDefault || cur.FileName == "" || cur.FileName != name {
 		return "", "", false
 	}
@@ -239,6 +284,25 @@ func (m *Manager) ResolveActiveFile(name string) (string, string, bool) {
 		return "", "", false
 	}
 	return fullPath, ContentTypeForFileName(name), true
+}
+
+func (m *Manager) updateCacheFromStatLocked(s Settings) {
+	info, err := os.Stat(m.configPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			m.cachedValid = true
+			m.cachedSettings = s
+			m.cachedConfigMod = 0
+			m.cachedConfigSize = -1
+			return
+		}
+		m.cachedValid = false
+		return
+	}
+	m.cachedValid = true
+	m.cachedSettings = s
+	m.cachedConfigMod = info.ModTime().UnixNano()
+	m.cachedConfigSize = info.Size()
 }
 
 func (m *Manager) loadVerifiedLocked() (Settings, error) {
@@ -297,6 +361,7 @@ func (m *Manager) saveLocked(s Settings) error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("gagal menyimpan konfigurasi tampilan secara atomik: %w", err)
 	}
+	m.updateCacheFromStatLocked(s)
 	return nil
 }
 

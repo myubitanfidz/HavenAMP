@@ -70,26 +70,37 @@ func NewMediaHandler(mgr *Manager, next http.Handler) http.Handler {
 }
 
 func hasSuspiciousRawPath(r *http.Request) bool {
-	candidates := []string{r.URL.RawPath}
-	if r.RequestURI != "" {
-		rawURI := r.RequestURI
+	if containsSuspiciousPathToken(r.URL.RawPath) {
+		return true
+	}
+	if rawURI := r.RequestURI; rawURI != "" {
 		if q := strings.IndexByte(rawURI, '?'); q >= 0 {
 			rawURI = rawURI[:q]
 		}
-		candidates = append(candidates, rawURI)
-	}
-	for _, raw := range candidates {
-		if raw == "" {
-			continue
-		}
-		lower := strings.ToLower(raw)
-		if strings.Contains(lower, "..") ||
-			strings.Contains(lower, `\`) ||
-			strings.Contains(lower, "%2e") ||
-			strings.Contains(lower, "%2f") ||
-			strings.Contains(lower, "%5c") ||
-			strings.Contains(lower, "%00") {
+		if containsSuspiciousPathToken(rawURI) {
 			return true
+		}
+	}
+	return false
+}
+
+func containsSuspiciousPathToken(raw string) bool {
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == '\\' {
+			return true
+		}
+		if c == '.' && i+1 < len(raw) && raw[i+1] == '.' {
+			return true
+		}
+		if c == '%' && i+2 < len(raw) {
+			h1 := raw[i+1]
+			h2 := raw[i+2] | 0x20
+			if (h1 == '2' && (h2 == 'e' || h2 == 'f')) ||
+				(h1 == '5' && h2 == 'c') ||
+				(h1 == '0' && raw[i+2] == '0') {
+				return true
+			}
 		}
 	}
 	return false

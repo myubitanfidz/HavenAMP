@@ -354,3 +354,27 @@ func TestManagerSwitchToDefaultResetAndOrphanSweep(t *testing.T) {
 		t.Fatalf("expected 0 files after Reset, got %v", files)
 	}
 }
+
+func BenchmarkSweepOrphans(b *testing.B) {
+	dataDir := filepath.Join(b.TempDir(), "data")
+	srcDir := filepath.Join(b.TempDir(), "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		b.Fatalf("MkdirAll: %v", err)
+	}
+	srcImg := filepath.Join(srcDir, "bg.png")
+	if err := os.WriteFile(srcImg, samplePNG(), 0o644); err != nil {
+		b.Fatalf("WriteFile: %v", err)
+	}
+	mgr := NewManager(dataDir)
+	if _, err := mgr.SetBackgroundFromFile(srcImg); err != nil {
+		b.Fatalf("SetBackgroundFromFile: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := mgr.SweepOrphans(); err != nil {
+			b.Fatalf("SweepOrphans: %v", err)
+		}
+	}
+}

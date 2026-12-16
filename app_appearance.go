@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
+	"sync"
 
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
@@ -28,12 +30,38 @@ func (a *App) appearanceManager() (*appearance.Manager, error) {
 }
 
 func (a *App) backgroundMediaHandler(next http.Handler) http.Handler {
+	var (
+		cachedMu      sync.RWMutex
+		cachedMgr     *appearance.Manager
+		cachedHandler http.Handler
+	)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, appearance.MediaURLPrefix) {
+			if next != nil {
+				next.ServeHTTP(w, r)
+				return
+			}
+			http.NotFound(w, r)
+			return
+		}
+
 		mgr, err := a.appearanceManager()
 		if err != nil {
 			mgr = nil
 		}
-		appearance.NewMediaHandler(mgr, next).ServeHTTP(w, r)
+
+		cachedMu.RLock()
+		h := cachedHandler
+		same := cachedMgr == mgr && h != nil
+		cachedMu.RUnlock()
+		if !same {
+			h = appearance.NewMediaHandler(mgr, next)
+			cachedMu.Lock()
+			cachedMgr = mgr
+			cachedHandler = h
+			cachedMu.Unlock()
+		}
+		h.ServeHTTP(w, r)
 	})
 }
 

@@ -135,3 +135,38 @@ func TestMediaHandlerSecurityAndRangeStreaming(t *testing.T) {
 		}
 	})
 }
+
+func BenchmarkMediaHandlerRangeRequest(b *testing.B) {
+	dataDir := filepath.Join(b.TempDir(), "data")
+	srcDir := filepath.Join(b.TempDir(), "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		b.Fatalf("MkdirAll: %v", err)
+	}
+
+	payload := append(sampleMP4("isom"), make([]byte, 256*1024-28)...)
+	srcVideo := filepath.Join(srcDir, "bench.mp4")
+	if err := os.WriteFile(srcVideo, payload, 0o644); err != nil {
+		b.Fatalf("WriteFile: %v", err)
+	}
+
+	mgr := NewManager(dataDir)
+	st, err := mgr.SetBackgroundFromFile(srcVideo)
+	if err != nil {
+		b.Fatalf("SetBackgroundFromFile: %v", err)
+	}
+
+	handler := NewMediaHandler(mgr, nil)
+	req := httptest.NewRequest(http.MethodGet, st.MediaURL, nil)
+	req.RequestURI = st.MediaURL
+	req.Header.Set("Range", "bytes=0-65535")
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusPartialContent {
+			b.Fatalf("status = %d, want 206", rec.Code)
+		}
+	}
+}
