@@ -86,9 +86,11 @@ type App struct {
     tray            *sys.Tray
     quitting        atomic.Bool
     initErr         error
-    versionCache    *drivers.BinaryVersionCache
-    versionWarmMu   sync.Mutex
-    hostsHelperPath string
+    versionCache     *drivers.BinaryVersionCache
+    versionWarmMu    sync.Mutex
+    globalPHPVersion string
+    globalPHPPort    int
+    hostsHelperPath  string
     runHostsHelper  func(ctx context.Context, helperExePath string, tmpDir string, domains []string) error
     updateClientFn  func() *updater.Client
     diagEngineFn    func(s appSnapshot) *diagnostics.Engine
@@ -120,9 +122,11 @@ type appSnapshot struct {
     registry     *vhost.Registry
     vhostGen     *vhost.NginxGenerator
     sslMgr       *ssl.Manager
-    shareMgr     *share.Manager
-    versionCache *drivers.BinaryVersionCache
-    runHosts     func(ctx context.Context, helperExePath string, tmpDir string, domains []string) error
+    shareMgr         *share.Manager
+    versionCache     *drivers.BinaryVersionCache
+    globalPHPVersion string
+    globalPHPPort    int
+    runHosts         func(ctx context.Context, helperExePath string, tmpDir string, domains []string) error
 }
 
 func (a *App) snapshot() (appSnapshot, error) {
@@ -132,22 +136,24 @@ func (a *App) snapshot() (appSnapshot, error) {
         return appSnapshot{}, a.initErr
     }
     return appSnapshot{
-        ctx:          a.ctx,
-        paths:        a.paths,
-        cfg:          a.cfg,
-        pm:           a.pm,
-        nginx:        a.nginx,
-        php:          a.php,
-        phpPools:     a.phpPools,
-        mysql:        a.mysql,
-        dbMgr:        a.dbMgr,
-        dbBackupMgr:  a.dbBackupMgr,
-        registry:     a.registry,
-        vhostGen:     a.vhostGen,
-        sslMgr:       a.sslMgr,
-        shareMgr:     a.shareMgr,
-        versionCache: a.versionCache,
-        runHosts:     a.runHostsHelper,
+        ctx:              a.ctx,
+        paths:            a.paths,
+        cfg:              a.cfg,
+        pm:               a.pm,
+        nginx:            a.nginx,
+        php:              a.php,
+        phpPools:         a.phpPools,
+        mysql:            a.mysql,
+        dbMgr:            a.dbMgr,
+        dbBackupMgr:      a.dbBackupMgr,
+        registry:         a.registry,
+        vhostGen:         a.vhostGen,
+        sslMgr:           a.sslMgr,
+        shareMgr:         a.shareMgr,
+        versionCache:     a.versionCache,
+        globalPHPVersion: a.globalPHPVersion,
+        globalPHPPort:    a.globalPHPPort,
+        runHosts:         a.runHostsHelper,
     }, nil
 }
 
@@ -607,10 +613,11 @@ func (a *App) GetDashboardState() (DashboardState, error) {
     phpSt := php.Status()
     mysqlSt := mysql.Status()
     if s.phpPools != nil {
-        if s.phpPools.AnyRunning() {
+        anyRunning, allPIDs := s.phpPools.StatusSummary()
+        if anyRunning {
             phpSt.Running = true
         }
-        if allPIDs := s.phpPools.AllPIDs(); len(allPIDs) > 0 {
+        if len(allPIDs) > 0 {
             phpSt.PIDs = allPIDs
         }
     }
@@ -624,14 +631,29 @@ func (a *App) GetDashboardState() (DashboardState, error) {
         }
     }
     if phpSt.Installed {
-        phpSt.Version = strings.TrimPrefix(cfg.ActivePHPVersion, "php-")
-        if versions, _ := discoverPHPVersionsForSnapshot(s); len(versions) > 0 {
-            if globalVer, verErr := runtimecontrol.ResolvePHPVersion(versions, ""); verErr == nil {
-                if globalVer.Version != "" {
-                    phpSt.Version = globalVer.Version
-                }
-                if globalVer.Port > 0 {
-                    phpSt.Port = globalVer.Port
+        if s.globalPHPVersion != "" || s.globalPHPPort > 0 {
+            if s.globalPHPVersion != "" {
+                phpSt.Version = s.globalPHPVersion
+            } else {
+                phpSt.Version = strings.TrimPrefix(cfg.ActivePHPVersion, "php-")
+            }
+            if s.globalPHPPort > 0 {
+                phpSt.Port = s.globalPHPPort
+            }
+        } else {
+            phpSt.Version = strings.TrimPrefix(cfg.ActivePHPVersion, "php-")
+            if versions, _ := discoverPHPVersionsForSnapshot(s); len(versions) > 0 {
+                if globalVer, verErr := runtimecontrol.ResolvePHPVersion(versions, ""); verErr == nil {
+                    if globalVer.Version != "" {
+                        phpSt.Version = globalVer.Version
+                    }
+                    if globalVer.Port > 0 {
+                        phpSt.Port = globalVer.Port
+                    }
+                    a.stateMu.Lock()
+                    a.globalPHPVersion = globalVer.Version
+                    a.globalPHPPort = globalVer.Port
+                    a.stateMu.Unlock()
                 }
             }
         }

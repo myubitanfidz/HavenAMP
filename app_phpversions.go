@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	"havenamp/internal/config"
+	"havenamp/internal/drivers"
 	"havenamp/internal/runtimecontrol"
 	"havenamp/internal/sys"
 	"havenamp/internal/vhost"
@@ -50,7 +51,14 @@ func (a *App) GetPHPVersions() (PHPVersionsOverview, error) {
 	if err != nil {
 		return PHPVersionsOverview{}, err
 	}
-	return buildPHPVersionsOverview(s), nil
+	overview := buildPHPVersionsOverview(s)
+	if globalVer, verErr := runtimecontrol.ResolvePHPVersion(overview.Versions, ""); verErr == nil {
+		a.stateMu.Lock()
+		a.globalPHPVersion = globalVer.Version
+		a.globalPHPPort = globalVer.Port
+		a.stateMu.Unlock()
+	}
+	return overview, nil
 }
 
 // SetGlobalPHPVersion switches HavenAMP's global PHP version, ensures its FastCGI pool is running
@@ -351,9 +359,10 @@ func (a *App) refreshPHPStateLocked() error {
 		running = a.phpPools.RunningVersions()
 	}
 
-	versions, portMap := discoverPHPVersions(a.paths.Root, a.cfg, running)
+	versions, portMap := discoverPHPVersions(a.paths.Root, a.cfg, running, a.versionCache)
 
 	var globalID string
+	var globalVersion string
 	var globalPort int
 	if len(versions) > 0 {
 		if len(portMap) > 0 {
@@ -362,12 +371,15 @@ func (a *App) refreshPHPStateLocked() error {
 		globalVer, err := runtimecontrol.ResolvePHPVersion(versions, "")
 		if err == nil {
 			globalID = globalVer.ID
+			globalVersion = globalVer.Version
 			globalPort = globalVer.Port
 			if a.cfg.ActivePHPVersion == "" {
 				a.cfg.ActivePHPVersion = globalID
 			}
 		}
 	}
+	a.globalPHPVersion = globalVersion
+	a.globalPHPPort = globalPort
 
 	var versionPorts map[string]int
 	if len(versions) > 0 {
@@ -421,17 +433,27 @@ func discoverPHPVersionsForSnapshot(s appSnapshot) ([]runtimecontrol.PHPVersionI
 	if s.phpPools != nil {
 		running = s.phpPools.RunningVersions()
 	}
-	return discoverPHPVersions(s.paths.Root, s.cfg, running)
+	return discoverPHPVersions(s.paths.Root, s.cfg, running, s.versionCache)
 }
 
 func discoverPHPVersions(
 	runtimeRoot string,
 	cfg config.AppConfig,
 	runningVersions map[string]bool,
+	verCache *drivers.BinaryVersionCache,
 ) ([]runtimecontrol.PHPVersionInfo, map[string]int) {
 	primaryPort := 0
 	if cfg.Ports.PHPCGIBase > 0 && cfg.Ports.PHPCGIBase != config.DefaultPHPCGIBase {
 		primaryPort = cfg.Ports.PHPCGIBase
+	}
+	runner := runHiddenPHPProbe
+	if verCache != nil {
+		runner = func(_ context.Context, _ string, binary string, args ...string) (string, error) {
+			if ver := verCache.Resolve(binary, args...); ver != "" {
+				return "PHP " + ver, nil
+			}
+			return "", nil
+		}
 	}
 	return runtimecontrol.DiscoverPHPVersions(runtimecontrol.PHPDiscoveryOptions{
 		RuntimeRoot:     runtimeRoot,
@@ -441,7 +463,7 @@ func discoverPHPVersions(
 		PrimaryPort:     primaryPort,
 		ReservedPorts:   reservedCorePortsMap(cfg),
 		RunningVersions: runningVersions,
-		Runner:          runHiddenPHPProbe,
+		Runner:          runner,
 	})
 }
 

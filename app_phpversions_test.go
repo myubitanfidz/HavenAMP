@@ -216,3 +216,50 @@ func TestAppPHPExtensionsTargetsSpecificVersionIniAndExt(t *testing.T) {
 		t.Fatalf("unexpected php-8.1 php.ini extension states: %+v", exts81)
 	}
 }
+
+func createStubMultiPHPRuntime(tb testing.TB) string {
+	tb.Helper()
+	runtimeRoot := filepath.Join(tb.TempDir(), "runtime")
+	for _, sub := range []string{"php-8.1", "php-8.2", "php-8.3", "php"} {
+		dir := filepath.Join(runtimeRoot, sub)
+		extDir := filepath.Join(dir, "ext")
+		if err := os.MkdirAll(extDir, 0o755); err != nil {
+			tb.Fatalf("MkdirAll %s: %v", extDir, err)
+		}
+		for _, bin := range []string{"php.exe", "php-cgi.exe"} {
+			if err := os.WriteFile(filepath.Join(dir, bin), []byte("stub"), 0o644); err != nil {
+				tb.Fatalf("WriteFile %s: %v", bin, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, "php.ini"), []byte("[PHP]\n"), 0o644); err != nil {
+			tb.Fatalf("WriteFile php.ini: %v", err)
+		}
+	}
+	return runtimeRoot
+}
+
+func BenchmarkGetDashboardStateMultiPHP(b *testing.B) {
+	runtimeRoot := createStubMultiPHPRuntime(b)
+	app := newAppWithRuntimeRoot(runtimeRoot)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := app.GetDashboardState(); err != nil {
+			b.Fatalf("GetDashboardState: %v", err)
+		}
+	}
+}
+
+func BenchmarkGetPHPVersionsMultiPHP(b *testing.B) {
+	runtimeRoot := createStubMultiPHPRuntime(b)
+	app := newAppWithRuntimeRoot(runtimeRoot)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := app.GetPHPVersions(); err != nil {
+			b.Fatalf("GetPHPVersions: %v", err)
+		}
+	}
+}

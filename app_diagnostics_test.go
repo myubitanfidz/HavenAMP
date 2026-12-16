@@ -128,3 +128,16 @@ func TestAppRunDiagnosticSelfHealMutexAndUAC(t *testing.T) {
 		t.Fatalf("hasil pembatalan UAC tidak sesuai: %+v", uacRes)
 	}
 }
+
+func BenchmarkRunDiagnostics(b *testing.B) {
+	runtimeRoot := filepath.Join(b.TempDir(), "runtime")
+	app := newAppWithRuntimeRoot(runtimeRoot)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := app.RunDiagnostics(); err != nil {
+			b.Fatalf("RunDiagnostics: %v", err)
+		}
+	}
+}

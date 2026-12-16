@@ -280,6 +280,39 @@ func (m *PHPPoolManager) AnyRunning() bool {
 	return false
 }
 
+// StatusSummary returns whether any managed pool is running and all active worker PIDs in one pass.
+func (m *PHPPoolManager) StatusSummary() (anyRunning bool, pids []int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var seen map[int]bool
+	for _, drv := range m.pools {
+		if drv == nil {
+			continue
+		}
+		st := drv.Status()
+		if st.Running {
+			anyRunning = true
+		}
+		if len(st.PIDs) == 0 {
+			continue
+		}
+		if seen == nil {
+			seen = make(map[int]bool, len(st.PIDs))
+		}
+		for _, pid := range st.PIDs {
+			if pid > 0 && !seen[pid] {
+				seen[pid] = true
+				pids = append(pids, pid)
+			}
+		}
+	}
+	if len(pids) > 1 {
+		sort.Ints(pids)
+	}
+	return anyRunning, pids
+}
+
 // AllPIDs returns all running PIDs across every managed PHP version pool.
 func (m *PHPPoolManager) AllPIDs() []int {
 	m.mu.Lock()
