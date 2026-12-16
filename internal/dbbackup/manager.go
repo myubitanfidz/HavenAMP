@@ -37,6 +37,7 @@ const (
 	defaultRestoreTimeout        = 10 * time.Minute
 	maxDBNameLength              = 64
 	ioBufferSize                 = 64 * 1024
+	maxPreRestoreSnapshotsPerDB  = 5
 )
 
 var (
@@ -666,6 +667,8 @@ func (m *Manager) restoreFromPathLocked(ctx context.Context, sourcePath string, 
 		return RestoreResult{}, fmt.Errorf("restore database %q gagal (%s): %w", targetDB, friendlyCLIError(stderrBuf.String()), err)
 	}
 
+	_ = m.prunePreRestoreSnapshotsLocked(targetDB, maxPreRestoreSnapshotsPerDB, displaySource)
+
 	msg := fmt.Sprintf("Database %s berhasil direstore dari %s.", targetDB, displaySource)
 	if preRestoreBackup != nil {
 		msg = fmt.Sprintf("Database %s direstore dari %s (cadangan otomatis: %s).", targetDB, displaySource, preRestoreBackup.FileName)
@@ -703,6 +706,84 @@ func (m *Manager) DeleteSnapshot(snapshotFileName string) error {
 		return fmt.Errorf("gagal menghapus snapshot %q: %w", snapshotFileName, err)
 	}
 	return nil
+}
+
+// prunePreRestoreSnapshotsLocked retains at most maxKeep newest pre-restore snapshots for dbName.
+// Caller must hold m.opMu.
+func (m *Manager) prunePreRestoreSnapshotsLocked(dbName string, maxKeep int, excludeFile string) error {
+	if maxKeep <= 0 {
+		return nil
+	}
+	dir := strings.TrimSpace(m.cfg.SnapshotsDir)
+	if dir == "" {
+		return nil
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("gagal membaca direktori snapshot %s: %w", dir, err)
+	}
+
+	type preRestoreCandidate struct {
+		name string
+		ts   time.Time
+	}
+	exclude := strings.TrimSpace(excludeFile)
+	candidates := make([]preRestoreCandidate, 0, maxKeep+2)
+	for _, entry := range entries {
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasSuffix(strings.ToLower(name), ".tmp") {
+			continue
+		}
+		if exclude != "" && strings.EqualFold(name, exclude) {
+			continue
+		}
+		parsedDB, kind, ts, ok := ParseSnapshotFileName(name)
+		if !ok || kind != KindPreRestore || !strings.EqualFold(parsedDB, dbName) {
+			continue
+		}
+		candidates = append(candidates, preRestoreCandidate{name: name, ts: ts})
+	}
+	if len(candidates) <= maxKeep {
+		return nil
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if !candidates[i].ts.Equal(candidates[j].ts) {
+			return candidates[i].ts.After(candidates[j].ts)
+		}
+		return candidates[i].name > candidates[j].name
+	})
+
+	var errs []error
+	for _, cand := range candidates[maxKeep:] {
+		targetPath, err := resolveSnapshotPath(dir, cand.name)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		info, err := os.Lstat(targetPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			errs = append(errs, err)
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			continue
+		}
+		if err := os.Remove(targetPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (m *Manager) databaseExistsWithDefaultsLocked(ctx context.Context, clientBin string, cnfPath string, dbName string) (bool, error) {

@@ -600,6 +600,290 @@ func TestListAndDeleteSnapshots(t *testing.T) {
 	}
 }
 
+func writeGzipSnapshot(t *testing.T, path, sql string) {
+	t.Helper()
+	var gzBuf bytes.Buffer
+	gzW := gzip.NewWriter(&gzBuf)
+	if _, err := gzW.Write([]byte(sql)); err != nil {
+		t.Fatalf("gzip Write(%s): %v", path, err)
+	}
+	if err := gzW.Close(); err != nil {
+		t.Fatalf("gzip Close(%s): %v", path, err)
+	}
+	if err := os.WriteFile(path, gzBuf.Bytes(), 0o644); err != nil {
+		t.Fatalf("WriteFile(%s): %v", path, err)
+	}
+}
+
+func newRestoreStubRunner(failRestore bool) *fakeRunner {
+	return &fakeRunner{
+		handler: func(_ int, req CommandRequest, _ string) error {
+			base := filepath.Base(req.Binary)
+			if base == "mariadb-dump.exe" || base == "mysqldump.exe" {
+				_, err := io.WriteString(req.Stdout, "-- pre-restore backup\n")
+				return err
+			}
+			for _, a := range req.Args {
+				if strings.Contains(a, "information_schema.SCHEMATA") {
+					_, err := io.WriteString(req.Stdout, "app_db\n")
+					return err
+				}
+				if strings.Contains(a, "CREATE DATABASE") {
+					return nil
+				}
+			}
+			if failRestore {
+				_, _ = io.WriteString(req.Stderr, "simulated SQL failure")
+				return errors.New("exit status 1")
+			}
+			return nil
+		},
+	}
+}
+
+func TestRestoreAutoPrunesPreRestoreSnapshots(t *testing.T) {
+	binDir := filepath.Join(t.TempDir(), "bin")
+	touchBinaries(t, binDir, "mariadb.exe", "mariadb-dump.exe")
+
+	snapshotsDir := filepath.Join(t.TempDir(), "snapshots")
+	tempDir := filepath.Join(t.TempDir(), "tmp")
+	if err := os.MkdirAll(snapshotsDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	srcName := "app_db-20261216-010000.sql.gz"
+	writeGzipSnapshot(t, filepath.Join(snapshotsDir, srcName), "SELECT 1;\n")
+	otherPre := "other_db-pre-restore-20261216-010000.sql.gz"
+	writeGzipSnapshot(t, filepath.Join(snapshotsDir, otherPre), "SELECT 2;\n")
+	tmpFile := "app_db-pre-restore-20261216-000000.sql.gz.tmp"
+	if err := os.WriteFile(filepath.Join(snapshotsDir, tmpFile), []byte("tmp"), 0o644); err != nil {
+		t.Fatalf("WriteFile tmp: %v", err)
+	}
+	fakeDir := "app_db-pre-restore-20261216-000001.sql.gz"
+	if err := os.MkdirAll(filepath.Join(snapshotsDir, fakeDir), 0o755); err != nil {
+		t.Fatalf("MkdirAll fakeDir: %v", err)
+	}
+
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.Local)
+	mgr := NewManager(Config{
+		BinDirs:      []string{binDir},
+		SnapshotsDir: snapshotsDir,
+		TempDir:      tempDir,
+		Now:          func() time.Time { return now },
+		Runner:       newRestoreStubRunner(false),
+	})
+
+	createdPre := make([]string, 0, 7)
+	for i := 0; i < 7; i++ {
+		res, err := mgr.RestoreFromSnapshot(context.Background(), srcName, "app_db")
+		if err != nil {
+			t.Fatalf("restore #%d failed: %v", i+1, err)
+		}
+		if res.PreRestoreBackup == nil {
+			t.Fatalf("restore #%d missing PreRestoreBackup", i+1)
+		}
+		createdPre = append(createdPre, res.PreRestoreBackup.FileName)
+		now = now.Add(time.Minute)
+	}
+
+	for _, deleted := range createdPre[:2] {
+		if _, err := os.Stat(filepath.Join(snapshotsDir, deleted)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("oldest pre-restore %s should be pruned, stat err=%v", deleted, err)
+		}
+	}
+	for _, kept := range createdPre[2:] {
+		if _, err := os.Stat(filepath.Join(snapshotsDir, kept)); err != nil {
+			t.Fatalf("newest pre-restore %s should be kept: %v", kept, err)
+		}
+	}
+	for _, preserved := range []string{srcName, otherPre, tmpFile, fakeDir} {
+		if _, err := os.Stat(filepath.Join(snapshotsDir, preserved)); err != nil {
+			t.Fatalf("preserved entry %s missing: %v", preserved, err)
+		}
+	}
+}
+
+func TestRestoreFromOldestPreRestoreSnapshotSucceeds(t *testing.T) {
+	binDir := filepath.Join(t.TempDir(), "bin")
+	touchBinaries(t, binDir, "mariadb.exe", "mariadb-dump.exe")
+
+	snapshotsDir := filepath.Join(t.TempDir(), "snapshots")
+	if err := os.MkdirAll(snapshotsDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	oldest := "app_db-pre-restore-20261216-010000.sql.gz"
+	secondOldest := "app_db-pre-restore-20261216-020000.sql.gz"
+	writeGzipSnapshot(t, filepath.Join(snapshotsDir, oldest), "-- restore-from-oldest\n")
+	for _, name := range []string{
+		secondOldest,
+		"app_db-pre-restore-20261216-030000.sql.gz",
+		"app_db-pre-restore-20261216-040000.sql.gz",
+		"app_db-pre-restore-20261216-050000.sql.gz",
+		"app_db-pre-restore-20261216-060000.sql.gz",
+	} {
+		writeGzipSnapshot(t, filepath.Join(snapshotsDir, name), "-- other\n")
+	}
+
+	runner := newRestoreStubRunner(false)
+	mgr := NewManager(Config{
+		BinDirs:      []string{binDir},
+		SnapshotsDir: snapshotsDir,
+		TempDir:      t.TempDir(),
+		Now:          func() time.Time { return time.Date(2026, 12, 16, 7, 0, 0, 0, time.Local) },
+		Runner:       runner,
+	})
+
+	res, err := mgr.RestoreFromSnapshot(context.Background(), oldest, "app_db")
+	if err != nil {
+		t.Fatalf("RestoreFromSnapshot(oldest) failed: %v", err)
+	}
+	if !res.Restored {
+		t.Fatalf("expected Restored=true, got %+v", res)
+	}
+	if lastCall := runner.calls[len(runner.calls)-1]; lastCall.Stdin != "-- restore-from-oldest\n" {
+		t.Fatalf("unexpected stdin = %q", lastCall.Stdin)
+	}
+	if _, err := os.Stat(filepath.Join(snapshotsDir, oldest)); err != nil {
+		t.Fatalf("excludeFile source %s should not be removed during its own restore: %v", oldest, err)
+	}
+	if _, err := os.Stat(filepath.Join(snapshotsDir, secondOldest)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("excess non-source %s should be pruned, err=%v", secondOldest, err)
+	}
+}
+
+func TestRestoreFailureDoesNotPruneExistingPreRestoreSnapshots(t *testing.T) {
+	binDir := filepath.Join(t.TempDir(), "bin")
+	touchBinaries(t, binDir, "mariadb.exe", "mariadb-dump.exe")
+
+	snapshotsDir := filepath.Join(t.TempDir(), "snapshots")
+	if err := os.MkdirAll(snapshotsDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	srcName := "app_db-20261216-000500.sql.gz"
+	writeGzipSnapshot(t, filepath.Join(snapshotsDir, srcName), "SELECT 1;\n")
+
+	existing := []string{
+		"app_db-pre-restore-20261216-010000.sql.gz",
+		"app_db-pre-restore-20261216-020000.sql.gz",
+		"app_db-pre-restore-20261216-030000.sql.gz",
+		"app_db-pre-restore-20261216-040000.sql.gz",
+		"app_db-pre-restore-20261216-050000.sql.gz",
+		"app_db-pre-restore-20261216-060000.sql.gz",
+	}
+	for _, name := range existing {
+		writeGzipSnapshot(t, filepath.Join(snapshotsDir, name), "-- keep\n")
+	}
+
+	mgr := NewManager(Config{
+		BinDirs:      []string{binDir},
+		SnapshotsDir: snapshotsDir,
+		TempDir:      t.TempDir(),
+		Now:          func() time.Time { return time.Date(2026, 12, 16, 7, 0, 0, 0, time.Local) },
+		Runner:       newRestoreStubRunner(true),
+	})
+
+	if _, err := mgr.RestoreFromSnapshot(context.Background(), srcName, "app_db"); err == nil {
+		t.Fatalf("expected RestoreFromSnapshot failure")
+	}
+
+	for _, name := range existing {
+		if _, err := os.Stat(filepath.Join(snapshotsDir, name)); err != nil {
+			t.Fatalf("existing pre-restore %s must remain after failed restore: %v", name, err)
+		}
+	}
+	newPre := "app_db-pre-restore-20261216-070000.sql.gz"
+	if _, err := os.Stat(filepath.Join(snapshotsDir, newPre)); err != nil {
+		t.Fatalf("newly created pre-restore %s must remain after failed restore: %v", newPre, err)
+	}
+}
+
+func TestPrunePreRestoreSnapshotsSymlinkAndRemoveErrorNonFatal(t *testing.T) {
+	binDir := filepath.Join(t.TempDir(), "bin")
+	touchBinaries(t, binDir, "mariadb.exe", "mariadb-dump.exe")
+
+	snapshotsDir := filepath.Join(t.TempDir(), "snapshots")
+	if err := os.MkdirAll(snapshotsDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	srcName := "app_db-20261216-000500.sql.gz"
+	writeGzipSnapshot(t, filepath.Join(snapshotsDir, srcName), "SELECT 1;\n")
+
+	lockedName := "app_db-pre-restore-20261216-010000.sql.gz"
+	prunedName := "app_db-pre-restore-20261216-020000.sql.gz"
+	for _, name := range []string{
+		lockedName,
+		prunedName,
+		"app_db-pre-restore-20261216-030000.sql.gz",
+		"app_db-pre-restore-20261216-040000.sql.gz",
+		"app_db-pre-restore-20261216-050000.sql.gz",
+		"app_db-pre-restore-20261216-060000.sql.gz",
+	} {
+		writeGzipSnapshot(t, filepath.Join(snapshotsDir, name), "-- old\n")
+	}
+
+	// Keep oldest file open on Windows so os.Remove returns sharing violation.
+	lockedFile, err := os.OpenFile(filepath.Join(snapshotsDir, lockedName), os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatalf("OpenFile locked: %v", err)
+	}
+	lockedClosed := false
+	defer func() {
+		if !lockedClosed {
+			_ = lockedFile.Close()
+		}
+	}()
+
+	extTarget := filepath.Join(t.TempDir(), "outside.sql.gz")
+	if err := os.WriteFile(extTarget, []byte("outside"), 0o644); err != nil {
+		t.Fatalf("WriteFile extTarget: %v", err)
+	}
+	symlinkName := "app_db-pre-restore-20261216-005000.sql.gz"
+	symlinkPath := filepath.Join(snapshotsDir, symlinkName)
+	symlinkCreated := os.Symlink(extTarget, symlinkPath) == nil
+
+	mgr := NewManager(Config{
+		BinDirs:      []string{binDir},
+		SnapshotsDir: snapshotsDir,
+		TempDir:      t.TempDir(),
+		Now:          func() time.Time { return time.Date(2026, 12, 16, 7, 0, 0, 0, time.Local) },
+		Runner:       newRestoreStubRunner(false),
+	})
+
+	res, err := mgr.RestoreFromSnapshot(context.Background(), srcName, "app_db")
+	if err != nil {
+		t.Fatalf("RestoreFromSnapshot must not fail when prune hits locked/error file: %v", err)
+	}
+	if !res.Restored {
+		t.Fatalf("expected Restored=true, got %+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(snapshotsDir, prunedName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unlocked excess snapshot %s should be pruned, err=%v", prunedName, err)
+	}
+	if symlinkCreated {
+		if _, err := os.Lstat(symlinkPath); err != nil {
+			t.Fatalf("symlink %s should be skipped by prune: %v", symlinkName, err)
+		}
+		if _, err := os.Stat(extTarget); err != nil {
+			t.Fatalf("symlink target %s must remain untouched: %v", extTarget, err)
+		}
+	}
+
+	_ = lockedFile.Close()
+	lockedClosed = true
+	mgr.opMu.Lock()
+	pruneErr := mgr.prunePreRestoreSnapshotsLocked("app_db", maxPreRestoreSnapshotsPerDB, "")
+	mgr.opMu.Unlock()
+	if pruneErr != nil {
+		t.Fatalf("prunePreRestoreSnapshotsLocked after unlock failed: %v", pruneErr)
+	}
+	if _, err := os.Stat(filepath.Join(snapshotsDir, lockedName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("previously locked snapshot %s should now be pruned, err=%v", lockedName, err)
+	}
+}
+
 type benchRunner struct {
 	handler func(req CommandRequest) error
 }
