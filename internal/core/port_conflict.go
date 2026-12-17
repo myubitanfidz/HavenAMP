@@ -17,15 +17,18 @@ import (
 const orphanReleaseWaitTimeout = 2 * time.Second
 
 var (
-    defaultHTTPCandidates  = []int{8080, 8081, 8000, 8888, 8088}
-    defaultHTTPSCandidates = []int{8443, 8444, 9443, 8445}
-    defaultMySQLCandidates = []int{3307, 3308, 3309, 3310}
-    defaultPHPCandidates   = []int{9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9009}
+    defaultHTTPCandidates        = []int{8080, 8081, 8000, 8888, 8088}
+    defaultHTTPSCandidates       = []int{8443, 8444, 9443, 8445}
+    defaultMySQLCandidates       = []int{3307, 3308, 3309, 3310}
+    defaultPHPCandidates         = []int{9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9009}
+    defaultMailpitSMTPCandidates = []int{1025, 1026, 1027, 1028, 1029}
+    defaultMailpitHTTPCandidates = []int{8025, 8026, 8027, 8028, 8029}
 
     managedOrphanExecutables = map[string]bool{
         "nginx.exe":   true,
         "mysqld.exe":  true,
         "php-cgi.exe": true,
+        "mailpit.exe": true,
     }
 )
 
@@ -70,7 +73,7 @@ func FormatPortConflictMessage(serviceName string, port, pid int, processName st
 }
 
 // SuggestSafePortForService memilih port alternatif bebas untuk layanan tertentu
-// (nginx, nginx-https, mysql, php) dengan menghindari port pada reserved.
+// (nginx, nginx-https, mysql, php, mailpit-smtp, mailpit-http) dengan menghindari port pada reserved.
 func SuggestSafePortForService(serviceID string, currentPort int, reserved map[int]bool, inspect func([]int) ([]PortStatus, error)) int {
     var candidates []int
     fallbackStart := 8090
@@ -87,6 +90,12 @@ func SuggestSafePortForService(serviceID string, currentPort int, reserved map[i
     case "php":
         candidates = defaultPHPCandidates
         fallbackStart = 9010
+    case "mailpit-smtp":
+        candidates = defaultMailpitSMTPCandidates
+        fallbackStart = 1030
+    case "mailpit-http":
+        candidates = defaultMailpitHTTPCandidates
+        fallbackStart = 8030
     default:
         candidates = defaultHTTPCandidates
     }

@@ -500,3 +500,40 @@ func TestTrimUIProcessTreeWorkingSetNoHandleLeak(t *testing.T) {
         t.Fatalf("terdeteksi kebocoran handle Win32 saat trim: before=%d after=%d", before, after)
     }
 }
+
+func TestMailpitPortSuggestionAndManagedOrphanBinary(t *testing.T) {
+    mockInspectWithBusy := func(busy map[int]bool) func([]int) ([]PortStatus, error) {
+        return func(ports []int) ([]PortStatus, error) {
+            out := make([]PortStatus, 0, len(ports))
+            for _, p := range ports {
+                out = append(out, PortStatus{Port: p, InUse: busy[p]})
+            }
+            return out, nil
+        }
+    }
+
+    if got := SuggestSafePortForService("mailpit-smtp", 0, nil, mockInspectWithBusy(nil)); got != 1025 {
+        t.Fatalf("mailpit-smtp default candidate = %d, harap 1025", got)
+    }
+    if got := SuggestSafePortForService("mailpit-smtp", 1025, map[int]bool{1027: true}, mockInspectWithBusy(map[int]bool{1026: true})); got != 1028 {
+        t.Fatalf("mailpit-smtp skip busy/reserved = %d, harap 1028", got)
+    }
+    if got := SuggestSafePortForService("mailpit-smtp", 1025, nil, mockInspectWithBusy(map[int]bool{1026: true, 1027: true, 1028: true, 1029: true})); got != 1030 {
+        t.Fatalf("mailpit-smtp fallbackStart = %d, harap 1030 (bukan 8090)", got)
+    }
+
+    if got := SuggestSafePortForService("mailpit-http", 0, nil, mockInspectWithBusy(nil)); got != 8025 {
+        t.Fatalf("mailpit-http default candidate = %d, harap 8025", got)
+    }
+    if got := SuggestSafePortForService("mailpit-http", 8025, map[int]bool{8027: true}, mockInspectWithBusy(map[int]bool{8026: true})); got != 8028 {
+        t.Fatalf("mailpit-http skip busy/reserved = %d, harap 8028", got)
+    }
+    if got := SuggestSafePortForService("mailpit-http", 8025, nil, mockInspectWithBusy(map[int]bool{8026: true, 8027: true, 8028: true, 8029: true})); got != 8030 {
+        t.Fatalf("mailpit-http fallbackStart = %d, harap 8030 (bukan 8090)", got)
+    }
+
+    binDirs := []string{`C:\HavenAMP\runtime\bin`}
+    if !IsOwnRuntimeBinaryPath(`C:\HavenAMP\runtime\bin\mailpit\mailpit.exe`, binDirs) {
+        t.Fatalf("mailpit.exe di runtime\\bin\\mailpit seharusnya diakui sebagai binary terkelola")
+    }
+}
