@@ -15,6 +15,9 @@ const (
     // DefaultWindowsHostsPath adalah lokasi baku file hosts pada sistem operasi Windows.
     DefaultWindowsHostsPath = `C:\Windows\System32\drivers\etc\hosts`
 
+    // DefaultMailpitDomain adalah domain lokal standar untuk mengakses webmail Mailpit di HavenAMP.
+    DefaultMailpitDomain = "mail.test"
+
     HostsBlockStart = "# Managed by HavenAMP (START)"
     HostsBlockEnd   = "# Managed by HavenAMP (END)"
 
@@ -84,11 +87,11 @@ func NormalizeDomain(raw string) (string, error) {
 }
 
 // IsReservedDomain melaporkan domain yang tidak boleh dipakai proyek: db.test milik
-// Adminer (login root tanpa password) dan localhost / *.localhost milik loopback.
+// Adminer (login root tanpa password), mail.test milik Mailpit, dan localhost / *.localhost milik loopback.
 func IsReservedDomain(domain string) bool {
     d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
     switch d {
-    case DefaultAdminerDomain, "localhost", "localhost" + defaultDomainSuffix:
+    case DefaultAdminerDomain, DefaultMailpitDomain, "localhost", "localhost" + defaultDomainSuffix:
         return true
     }
     return strings.HasSuffix(d, ".localhost")

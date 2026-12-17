@@ -222,3 +222,115 @@ func TestNginxGeneratorPerDomainFastCGIPortsAndRollbackSnapshot(t *testing.T) {
 		t.Fatalf("extra vhost created after snapshot should be removed on restore")
 	}
 }
+
+func TestNginxGeneratorMailpitConditionalHTTPAndHTTPSProxy(t *testing.T) {
+	base := t.TempDir()
+	sitesDir := filepath.Join(base, "sites-enabled")
+	confDir := filepath.Join(base, "nginx", "conf")
+	sslDir := filepath.Join(base, "ssl")
+	mailpitBin := filepath.Join(base, "bin", "mailpit", "mailpit.exe")
+	mailConfPath := filepath.Join(sitesDir, "auto.mail.test.conf")
+
+	// 1. Saat mailpit.exe belum ada di disk, auto.mail.test.conf tidak boleh dibuat.
+	genHTTP, err := NewNginxGenerator(NginxGeneratorConfig{
+		SitesEnabledDir:   sitesDir,
+		NginxConfDir:      confDir,
+		SSLDir:            sslDir,
+		MailpitBinaryPath: mailpitBin,
+		MailpitHTTPPort:   8027,
+		HTTPPort:          80,
+		HTTPSPort:         443,
+	})
+	if err != nil {
+		t.Fatalf("NewNginxGenerator HTTP: %v", err)
+	}
+	if _, err := genHTTP.SyncAll(nil); err != nil {
+		t.Fatalf("SyncAll tanpa binary Mailpit gagal: %v", err)
+	}
+	if _, statErr := os.Stat(mailConfPath); !os.IsNotExist(statErr) {
+		t.Fatalf("auto.mail.test.conf tidak boleh dibuat saat mailpit.exe belum ada")
+	}
+
+	// 2. Setelah mailpit.exe ada, SyncAll merender HTTP proxy + header WebSocket.
+	if err := os.MkdirAll(filepath.Dir(mailpitBin), 0o755); err != nil {
+		t.Fatalf("mkdir mailpit bin: %v", err)
+	}
+	if err := os.WriteFile(mailpitBin, []byte("MZ"), 0o644); err != nil {
+		t.Fatalf("write stub mailpit.exe: %v", err)
+	}
+
+	changed, err := genHTTP.SyncAll(nil)
+	if err != nil || !changed {
+		t.Fatalf("SyncAll dengan binary Mailpit gagal atau tidak menandai changed: changed=%v err=%v", changed, err)
+	}
+	rawHTTP, err := os.ReadFile(mailConfPath)
+	if err != nil {
+		t.Fatalf("gagal membaca auto.mail.test.conf: %v", err)
+	}
+	httpConf := string(rawHTTP)
+	for _, want := range []string{
+		"listen 127.0.0.1:80;",
+		"server_name mail.test;",
+		"proxy_pass http://127.0.0.1:8027;",
+		"proxy_http_version 1.1;",
+		"proxy_set_header Upgrade $http_upgrade;",
+		"proxy_set_header Connection $connection_upgrade;",
+		"proxy_set_header Host $host;",
+		"proxy_set_header X-Real-IP $remote_addr;",
+		"proxy_set_header X-Forwarded-Proto $scheme;",
+		"proxy_buffering off;",
+	} {
+		if !strings.Contains(httpConf, want) {
+			t.Fatalf("auto.mail.test.conf HTTP kurang %q:\n%s", want, httpConf)
+		}
+	}
+	if strings.Contains(httpConf, "ssl_certificate") {
+		t.Fatalf("auto.mail.test.conf HTTP tidak boleh memuat blok SSL saat MailpitSSLEnabled=false")
+	}
+
+	// 3. Saat MailpitSSLEnabled=true, blok HTTPS 443 ikut dirender dengan sertifikat mail.test.
+	genHTTPS, err := NewNginxGenerator(NginxGeneratorConfig{
+		SitesEnabledDir:   sitesDir,
+		NginxConfDir:      confDir,
+		SSLDir:            sslDir,
+		MailpitBinaryPath: mailpitBin,
+		MailpitHTTPPort:   8027,
+		MailpitSSLEnabled: true,
+		HTTPPort:          80,
+		HTTPSPort:         443,
+	})
+	if err != nil {
+		t.Fatalf("NewNginxGenerator HTTPS: %v", err)
+	}
+	if changed, err := genHTTPS.SyncAll(nil); err != nil || !changed {
+		t.Fatalf("SyncAll HTTPS Mailpit gagal: changed=%v err=%v", changed, err)
+	}
+	rawHTTPS, err := os.ReadFile(mailConfPath)
+	if err != nil {
+		t.Fatalf("gagal membaca auto.mail.test.conf HTTPS: %v", err)
+	}
+	httpsConf := string(rawHTTPS)
+	for _, want := range []string{
+		"listen 127.0.0.1:80;",
+		"listen 127.0.0.1:443 ssl;",
+		"http2 on;",
+		`ssl_certificate     "` + filepath.ToSlash(filepath.Join(sslDir, "mail.test.crt")) + `";`,
+		`ssl_certificate_key "` + filepath.ToSlash(filepath.Join(sslDir, "mail.test.key")) + `";`,
+		"proxy_pass http://127.0.0.1:8027;",
+	} {
+		if !strings.Contains(httpsConf, want) {
+			t.Fatalf("auto.mail.test.conf HTTPS kurang %q:\n%s", want, httpsConf)
+		}
+	}
+
+	// 4. Ketika mailpit.exe dihapus, SyncAll otomatis menghapus auto.mail.test.conf.
+	if err := os.Remove(mailpitBin); err != nil {
+		t.Fatalf("remove stub mailpit.exe: %v", err)
+	}
+	if changed, err := genHTTPS.SyncAll(nil); err != nil || !changed {
+		t.Fatalf("SyncAll cleanup setelah hapus mailpit.exe gagal: changed=%v err=%v", changed, err)
+	}
+	if _, statErr := os.Stat(mailConfPath); !os.IsNotExist(statErr) {
+		t.Fatalf("auto.mail.test.conf seharusnya otomatis dihapus saat mailpit.exe tidak ada")
+	}
+}

@@ -10,20 +10,25 @@ import (
 )
 
 const (
-    autoConfigPrefix    = "auto."
-    autoConfigSuffix    = ".conf"
-    defaultHTTPVHost    = 80
-    defaultHTTPSVHost   = 443
-    defaultPHPPoolAlias = "havenamp_php_pool"
+    autoConfigPrefix      = "auto."
+    autoConfigSuffix      = ".conf"
+    defaultHTTPVHost      = 80
+    defaultHTTPSVHost     = 443
+    defaultMailpitHTTPPort = 8025
+    defaultPHPPoolAlias   = "havenamp_php_pool"
 )
 
-// NginxGeneratorConfig menentukan lokasi direktori sites-enabled, SSL, Adminer, dan port aktif.
+// NginxGeneratorConfig menentukan lokasi direktori sites-enabled, SSL, Adminer, Mailpit, dan port aktif.
 type NginxGeneratorConfig struct {
     SitesEnabledDir     string
     NginxConfDir        string
     SSLDir              string
     AdminerDir          string
     AdminerDomain       string
+    MailpitBinaryPath   string
+    MailpitDomain       string
+    MailpitHTTPPort     int
+    MailpitSSLEnabled   bool
     HTTPPort            int
     HTTPSPort           int
     UpstreamName        string
@@ -57,6 +62,12 @@ func NewNginxGenerator(cfg NginxGeneratorConfig) (*NginxGenerator, error) {
     if strings.TrimSpace(cfg.AdminerDomain) == "" {
         cfg.AdminerDomain = DefaultAdminerDomain
     }
+    if strings.TrimSpace(cfg.MailpitDomain) == "" {
+        cfg.MailpitDomain = DefaultMailpitDomain
+    }
+    if cfg.MailpitHTTPPort <= 0 {
+        cfg.MailpitHTTPPort = defaultMailpitHTTPPort
+    }
     if len(cfg.VersionFastCGIPorts) > 0 {
         cloned := make(map[string]int, len(cfg.VersionFastCGIPorts))
         for verID, port := range cfg.VersionFastCGIPorts {
@@ -85,7 +96,7 @@ func (g *NginxGenerator) SyncAll(projects []Project) (bool, error) {
     }
 
     changed := false
-    expectedFiles := make(map[string]struct{}, len(projects)+1)
+    expectedFiles := make(map[string]struct{}, len(projects)+2)
     for _, project := range projects {
         if !project.AutoManaged {
             continue
@@ -128,6 +139,26 @@ func (g *NginxGenerator) SyncAll(projects []Project) (bool, error) {
         if existing, readErr := os.ReadFile(targetPath); readErr != nil || !bytes.Equal(existing, desired) {
             if err := writeFileAtomic(targetPath, desired); err != nil {
                 return changed, fmt.Errorf("gagal menulis vhost Adminer %s: %w", adminerFilename, err)
+            }
+            changed = true
+        }
+    }
+
+    // Sertakan vhost Mailpit otomatis (mail.test) hanya jika mailpit.exe tersedia di disk.
+    if bin := strings.TrimSpace(g.cfg.MailpitBinaryPath); bin != "" && fileExists(bin) {
+        mailpitConf, err := g.RenderMailpitConfig()
+        if err != nil {
+            return changed, err
+        }
+
+        mailpitFilename := AutoConfigFilename(g.cfg.MailpitDomain)
+        expectedFiles[strings.ToLower(mailpitFilename)] = struct{}{}
+
+        targetPath := filepath.Join(g.cfg.SitesEnabledDir, mailpitFilename)
+        desired := []byte(mailpitConf)
+        if existing, readErr := os.ReadFile(targetPath); readErr != nil || !bytes.Equal(existing, desired) {
+            if err := writeFileAtomic(targetPath, desired); err != nil {
+                return changed, fmt.Errorf("gagal menulis vhost Mailpit %s: %w", mailpitFilename, err)
             }
             changed = true
         }
@@ -189,6 +220,64 @@ server {
         fastCGIPass,
         fastCGIParams,
     ), nil
+}
+
+// RenderMailpitConfig menyusun blok server reverse proxy Nginx (HTTP dan HTTPS opsional)
+// untuk antarmuka web Mailpit lokal (mail.test) dengan dukungan WebSocket.
+func (g *NginxGenerator) RenderMailpitConfig() (string, error) {
+    if err := ValidateDomain(g.cfg.MailpitDomain); err != nil {
+        return "", fmt.Errorf("domain Mailpit %q tidak valid: %w", g.cfg.MailpitDomain, err)
+    }
+    if g.cfg.MailpitHTTPPort < 1 || g.cfg.MailpitHTTPPort > 65535 {
+        return "", fmt.Errorf("port HTTP Mailpit %d tidak valid", g.cfg.MailpitHTTPPort)
+    }
+
+    proxyBlock := fmt.Sprintf(`    location / {
+        proxy_pass http://127.0.0.1:%d;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+    }`, g.cfg.MailpitHTTPPort)
+
+    var out strings.Builder
+    fmt.Fprintf(&out, `# Dihasilkan otomatis oleh HavenAMP untuk webmail lokal Mailpit.
+server {
+    listen 127.0.0.1:%d;
+    server_name %s;
+
+%s
+}
+`, g.cfg.HTTPPort, g.cfg.MailpitDomain, proxyBlock)
+
+    if g.cfg.MailpitSSLEnabled {
+        if strings.TrimSpace(g.cfg.SSLDir) == "" {
+            return "", errors.New("SSLDir belum dikonfigurasi pada NginxGenerator")
+        }
+        certPath := filepath.ToSlash(filepath.Join(g.cfg.SSLDir, g.cfg.MailpitDomain+".crt"))
+        keyPath := filepath.ToSlash(filepath.Join(g.cfg.SSLDir, g.cfg.MailpitDomain+".key"))
+
+        fmt.Fprintf(&out, `
+server {
+    listen 127.0.0.1:%d ssl;
+    http2 on;
+    server_name %s;
+
+    ssl_certificate     "%s";
+    ssl_certificate_key "%s";
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_timeout 10m;
+
+%s
+}
+`, g.cfg.HTTPSPort, g.cfg.MailpitDomain, certPath, keyPath, proxyBlock)
+    }
+
+    return out.String(), nil
 }
 
 // RenderProjectConfig menyusun isi file virtual host Nginx (HTTP atau HTTPS) untuk satu proyek.

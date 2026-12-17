@@ -354,7 +354,7 @@ func TestNginxGeneratorSyncHTTPHTTPSAndAdminer(t *testing.T) {
 }
 
 func TestReservedDomainsRejected(t *testing.T) {
-    for _, d := range []string{"db.test", "DB.TEST", "db.test.", "localhost", "localhost.test", "app.localhost"} {
+    for _, d := range []string{"db.test", "DB.TEST", "db.test.", "mail.test", "MAIL.TEST", "mail.test.", "localhost", "localhost.test", "app.localhost"} {
         if !IsReservedDomain(d) {
             t.Fatalf("IsReservedDomain(%q) seharusnya true", d)
         }
@@ -376,6 +376,13 @@ func TestReservedDomainsRejected(t *testing.T) {
     }
     if _, err := reg.Add(dbDir, ""); err == nil {
         t.Fatalf("Add folder bernama db seharusnya ditolak (bentrok db.test)")
+    }
+    mailDir := filepath.Join(baseDir, "mail")
+    if err := os.MkdirAll(mailDir, 0o755); err != nil {
+        t.Fatalf("gagal membuat folder mail uji: %v", err)
+    }
+    if _, err := reg.Add(mailDir, ""); err == nil {
+        t.Fatalf("Add folder bernama mail seharusnya ditolak (bentrok mail.test)")
     }
     if _, err := reg.Add(dbDir, "localhost"); err == nil {
         t.Fatalf("Add dengan domain localhost seharusnya ditolak")
