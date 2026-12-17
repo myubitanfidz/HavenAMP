@@ -22,6 +22,9 @@ export interface AppConfig {
   memoryProfile?: MemoryProfile;
   syncUserPath: boolean;
   minimizeToTray: boolean;
+  startMinimized?: boolean;
+  autoStartServices?: boolean;
+  skipMysqlOnStartAll?: boolean;
   shareProvider?: ShareProvider;
 }
 
@@ -34,6 +37,9 @@ export interface SettingsPayload {
   memoryProfile?: MemoryProfile;
   syncUserPath: boolean;
   minimizeToTray: boolean;
+  startMinimized?: boolean;
+  autoStartServices?: boolean;
+  skipMysqlOnStartAll?: boolean;
 }
 
 export interface SettingsResult {

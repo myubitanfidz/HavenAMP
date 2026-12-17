@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useState } from "react";
 import { PortConflictBanner } from "../components/PortConflictBanner";
+import { resolveServiceRowState, resolveStackStatusSummary } from "../lib/stackStatusHelpers";
 import { formatError, havenampApi, subscribeWailsEvent } from "../lib/wailsBridge";
 import type {
   DashboardState,
@@ -117,7 +118,8 @@ export const HomeView = memo(function HomeView({
       async () => {
         const res = await havenampApi.OpenAdminer();
         if (res.message) {
-          onNotify(res.success ? "ok" : "warn", res.message);
+          const detail = res.warnings?.length ? ` (${res.warnings.join(" | ")})` : "";
+          onNotify(res.success ? "ok" : "warn", `${res.message}${detail}`);
         }
       },
       false
@@ -159,27 +161,7 @@ export const HomeView = memo(function HomeView({
   const ports = dashboard?.config.ports;
   const visibleProjects = projects.slice(0, 6);
 
-  let statusPillClass = "pill-err";
-  let statusDotClass = "dot-err";
-  let statusLabel = "All services stopped";
-
-  if (!dashboard) {
-    statusPillClass = "pill-muted";
-    statusDotClass = "dot-muted";
-    statusLabel = "Checking...";
-  } else if (!dashboard.ready) {
-    statusPillClass = "pill-warn";
-    statusDotClass = "dot-warn";
-    statusLabel = `Missing binaries (${dashboard.missingBinaries.length})`;
-  } else if (runningCount === totalServices && totalServices > 0) {
-    statusPillClass = "pill-ok";
-    statusDotClass = "dot-ok";
-    statusLabel = "All services operational";
-  } else if (runningCount > 0) {
-    statusPillClass = "pill-warn";
-    statusDotClass = "dot-warn";
-    statusLabel = `${runningCount}/${totalServices} services running`;
-  }
+  const stackStatus = resolveStackStatusSummary(dashboard);
 
   let sslDotClass = "dot-muted";
   let sslLabel = "Pending";
@@ -214,9 +196,9 @@ export const HomeView = memo(function HomeView({
         <div>
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
             <h2 className="page-title">Local Stack</h2>
-            <span className={`pill pill-round ${statusPillClass}`}>
-              <span className={`dot ${statusDotClass}`} />
-              {statusLabel}
+            <span className={`pill pill-round ${stackStatus.pillClass}`}>
+              <span className={`dot ${stackStatus.dotClass}`} />
+              {stackStatus.label}
             </span>
             {isLowMemory && (
               <span
@@ -295,11 +277,7 @@ export const HomeView = memo(function HomeView({
         </div>
 
         {services.map((svc) => {
-          const dotClass = svc.running
-            ? "dot-ok"
-            : !svc.installed
-              ? "dot-warn"
-              : "dot-err";
+          const rowState = resolveServiceRowState(svc, dashboard?.config.skipMysqlOnStartAll);
           const versionText =
             svc.id === "php"
               ? dashboard?.config.activePhpVersion || (svc.version ? `php-${svc.version}` : "unassigned")
@@ -315,11 +293,14 @@ export const HomeView = memo(function HomeView({
           return (
             <div className="service-row" key={svc.id}>
               <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: 1 }}>
-                <span className={`dot ${dotClass}`} />
+                <span className={`dot ${rowState.dotClass}`} />
                 <div style={{ minWidth: 0, flex: 1 }}>
                   <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
                     <strong>{getServiceLabel(svc)}</strong>
                     <span className="service-ver mono">{versionText}</span>
+                    {rowState.badgeText && (
+                      <span className="pill pill-round pill-muted">{rowState.badgeText}</span>
+                    )}
                   </div>
                   <div className="service-meta mono" style={{ fontVariantNumeric: "tabular-nums" }}>
                     <span>:{svc.port}</span>

@@ -70,6 +70,9 @@ function configToForm(cfg: AppConfig): SettingsPayload {
     memoryProfile: normalizeMemoryProfile(cfg.memoryProfile),
     syncUserPath: cfg.syncUserPath,
     minimizeToTray: cfg.minimizeToTray,
+    startMinimized: Boolean(cfg.startMinimized),
+    autoStartServices: Boolean(cfg.autoStartServices),
+    skipMysqlOnStartAll: Boolean(cfg.skipMysqlOnStartAll),
   };
 }
 
@@ -82,6 +85,9 @@ const DEFAULT_FORM: SettingsPayload = {
   memoryProfile: "balanced",
   syncUserPath: true,
   minimizeToTray: true,
+  startMinimized: false,
+  autoStartServices: false,
+  skipMysqlOnStartAll: false,
 };
 
 const DEFAULT_PHP_QUICK: PHPQuickConfig = {
@@ -638,7 +644,7 @@ export const SettingsView = memo(function SettingsView({
                 System Behavior
               </h3>
 
-              <div className="btn-row" style={{ gap: 18, marginBottom: 14 }}>
+              <div className="settings-behavior-grid">
                 <label className="check-label">
                   <input
                     type="checkbox"
@@ -646,7 +652,7 @@ export const SettingsView = memo(function SettingsView({
                     disabled={isBusy}
                     onChange={(e) => setForm({ ...form, syncUserPath: e.target.checked })}
                   />
-                  <span>Sync PHP & MySQL to Windows User PATH</span>
+                  <span>Sync PHP &amp; MySQL to Windows User PATH</span>
                 </label>
 
                 <label className="check-label">
@@ -657,6 +663,36 @@ export const SettingsView = memo(function SettingsView({
                     onChange={(e) => setForm({ ...form, minimizeToTray: e.target.checked })}
                   />
                   <span>Minimize to System Tray when closing window</span>
+                </label>
+
+                <label className="check-label">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(form.startMinimized)}
+                    disabled={isBusy}
+                    onChange={(e) => setForm({ ...form, startMinimized: e.target.checked })}
+                  />
+                  <span>Start minimized to system tray</span>
+                </label>
+
+                <label className="check-label">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(form.autoStartServices)}
+                    disabled={isBusy}
+                    onChange={(e) => setForm({ ...form, autoStartServices: e.target.checked })}
+                  />
+                  <span>Auto-start services on launch</span>
+                </label>
+
+                <label className="check-label">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(form.skipMysqlOnStartAll)}
+                    disabled={isBusy}
+                    onChange={(e) => setForm({ ...form, skipMysqlOnStartAll: e.target.checked })}
+                  />
+                  <span>Skip MySQL on Start All (On-demand database)</span>
                 </label>
               </div>
 

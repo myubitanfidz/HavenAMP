@@ -337,6 +337,13 @@ body {
   cursor: pointer;
 }
 
+.settings-behavior-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px 18px;
+  margin-bottom: 14px;
+}
+
 /* Main workspace */
 .main-area {
   position: relative;
