@@ -194,6 +194,14 @@ export const HomeView = memo(function HomeView({
   }
 
   const helperAvailable = Boolean(dashboard?.helperAvailable);
+  const isLowMemory = dashboard?.config.memoryProfile === "low";
+  const configuredPHPWorkers = dashboard?.config.phpPoolWorkers ?? 0;
+  const effectivePHPWorkers =
+    configuredPHPWorkers > 0
+      ? isLowMemory
+        ? Math.min(configuredPHPWorkers, 2)
+        : configuredPHPWorkers
+      : 0;
   const tunnelSummary = shareStatus?.installed
     ? shareStatus.activeCount > 0
       ? `${shareStatus.activeCount} active (HTTP/2)`
@@ -210,6 +218,14 @@ export const HomeView = memo(function HomeView({
               <span className={`dot ${statusDotClass}`} />
               {statusLabel}
             </span>
+            {isLowMemory && (
+              <span
+                className="pill pill-round pill-accent"
+                title="Mode hemat RAM aktif: 48 MB InnoDB buffer pool, maks 2 worker PHP"
+              >
+                Low Memory
+              </span>
+            )}
           </div>
         </div>
 
@@ -309,7 +325,12 @@ export const HomeView = memo(function HomeView({
                     <span>:{svc.port}</span>
                     {svc.id === "nginx" && <span>SSL :{ports?.https ?? 443}</span>}
                     {svc.id === "php" && (
-                      <span>{dashboard?.config.phpPoolWorkers ?? 0} workers</span>
+                      <span>
+                        {effectivePHPWorkers} {effectivePHPWorkers === 1 ? "worker" : "workers"}
+                        {isLowMemory && configuredPHPWorkers > effectivePHPWorkers
+                          ? ` (cap ${effectivePHPWorkers}/${configuredPHPWorkers})`
+                          : ""}
+                      </span>
                     )}
                     <span>{pidSummary}</span>
                     <span>RAM {ramText}</span>

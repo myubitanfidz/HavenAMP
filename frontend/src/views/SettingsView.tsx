@@ -26,6 +26,7 @@ import type { PHPVersionsOverview } from "../types/runtimeControl";
 import type {
   AppConfig,
   HealthReport,
+  MemoryProfile,
   PHPQuickConfig,
   PortConflictInfo,
   SSLStatus,
@@ -55,6 +56,10 @@ interface SettingsViewProps {
   onNotify: (tone: "ok" | "warn" | "err", message: string) => void;
 }
 
+function normalizeMemoryProfile(profile?: string): MemoryProfile {
+  return profile === "low" ? "low" : "balanced";
+}
+
 function configToForm(cfg: AppConfig): SettingsPayload {
   return {
     httpPort: cfg.ports.http,
@@ -62,6 +67,7 @@ function configToForm(cfg: AppConfig): SettingsPayload {
     mysqlPort: cfg.ports.mysql,
     phpCgiBasePort: cfg.ports.phpCgiBase,
     phpPoolWorkers: cfg.phpPoolWorkers,
+    memoryProfile: normalizeMemoryProfile(cfg.memoryProfile),
     syncUserPath: cfg.syncUserPath,
     minimizeToTray: cfg.minimizeToTray,
   };
@@ -73,6 +79,7 @@ const DEFAULT_FORM: SettingsPayload = {
   mysqlPort: 3306,
   phpCgiBasePort: 9001,
   phpPoolWorkers: 4,
+  memoryProfile: "balanced",
   syncUserPath: true,
   minimizeToTray: true,
 };
@@ -300,7 +307,10 @@ export const SettingsView = memo(function SettingsView({
       setForm(configToForm(res.config));
       await onRefreshDashboard();
       await Promise.all([runHealthCheck(), loadPortConflicts()]);
-      onNotify("ok", "Pengaturan dikembalikan ke nilai bawaan (80, 443, 3306, 9001, 4 worker).");
+      onNotify(
+        "ok",
+        "Pengaturan dikembalikan ke nilai bawaan (80, 443, 3306, 9001, 4 worker, Balanced)."
+      );
     } catch (err) {
       onNotify("err", formatError(err));
     } finally {
@@ -585,6 +595,39 @@ export const SettingsView = memo(function SettingsView({
                     }
                   />
                 </div>
+              </div>
+
+              <div className="memory-profile-block">
+                <div className="memory-profile-row">
+                  <span className="memory-profile-label">Memory Profile</span>
+                  <div className="provider-switch" role="radiogroup" aria-label="Memory Profile">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={normalizeMemoryProfile(form.memoryProfile) === "balanced"}
+                      className={`provider-option memory-profile-option ${normalizeMemoryProfile(form.memoryProfile) === "balanced" ? "active" : ""}`}
+                      disabled={isBusy}
+                      onClick={() => setForm({ ...form, memoryProfile: "balanced" })}
+                    >
+                      Balanced
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={normalizeMemoryProfile(form.memoryProfile) === "low"}
+                      className={`provider-option memory-profile-option ${normalizeMemoryProfile(form.memoryProfile) === "low" ? "active" : ""}`}
+                      disabled={isBusy}
+                      onClick={() => setForm({ ...form, memoryProfile: "low" })}
+                    >
+                      Low Memory
+                    </button>
+                  </div>
+                </div>
+                <p className="memory-profile-hint">
+                  {normalizeMemoryProfile(form.memoryProfile) === "low"
+                    ? "48 MB InnoDB buffer pool, maks 2 worker PHP (nilai worker tersimpan tetap aman)."
+                    : "Standar: 128 MB InnoDB buffer pool, maks 100 koneksi MySQL, seluruh worker PHP aktif."}
+                </p>
               </div>
             </section>
 

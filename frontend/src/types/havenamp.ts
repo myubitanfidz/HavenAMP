@@ -9,6 +9,8 @@ export interface PortsConfig {
 
 export type ShareProvider = "cloudflare" | "ngrok";
 
+export type MemoryProfile = "balanced" | "low";
+
 export interface AppConfig {
   version: string;
   firstRunCompleted: boolean;
@@ -17,6 +19,7 @@ export interface AppConfig {
   phpVersionPorts?: Record<string, number>;
   ports: PortsConfig;
   phpPoolWorkers: number;
+  memoryProfile?: MemoryProfile;
   syncUserPath: boolean;
   minimizeToTray: boolean;
   shareProvider?: ShareProvider;
@@ -28,6 +31,7 @@ export interface SettingsPayload {
   mysqlPort: number;
   phpCgiBasePort: number;
   phpPoolWorkers: number;
+  memoryProfile?: MemoryProfile;
   syncUserPath: boolean;
   minimizeToTray: boolean;
 }
