@@ -19,6 +19,7 @@ const NAV_ITEMS: Array<{ id: NavPage; label: string }> = [
   { id: "home", label: "Overview" },
   { id: "projects", label: "Projects" },
   { id: "database", label: "Database" },
+  { id: "mailpit", label: "Local Mailpit" },
   { id: "logs", label: "Logs & Ports" },
   { id: "diagnostics", label: "Diagnostik" },
   { id: "settings", label: "Settings" },

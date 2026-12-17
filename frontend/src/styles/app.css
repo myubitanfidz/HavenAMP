@@ -3231,3 +3231,245 @@ dialog.project-modal {
     transform: none;
   }
 }
+
+/* Local Mailpit */
+.mailpit-card-header {
+  flex-wrap: wrap;
+}
+
+.mailpit-header-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mailpit-status-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.mailpit-header-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.mailpit-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.mailpit-loading-box {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 220px;
+  font-size: 13px;
+}
+
+.mailpit-install-box {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: var(--space-3);
+  min-height: 180px;
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: rgba(9, 9, 11, var(--haven-panel-opacity, 1));
+}
+
+.mailpit-install-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mailpit-install-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.mailpit-install-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.mailpit-action-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.mailpit-storage-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: rgba(9, 9, 11, var(--haven-panel-opacity, 1));
+}
+
+.mailpit-storage-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+}
+
+.mailpit-storage-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.mailpit-storage-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  min-height: 1.45em;
+}
+
+.mailpit-inbox-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.mailpit-inbox-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.mailpit-inbox-meta {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font-size: 12.5px;
+}
+
+.mailpit-inbox-title {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.mailpit-recipients-box {
+  display: flex;
+  align-items: flex-start;
+  min-height: 96px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: rgba(9, 9, 11, var(--haven-panel-opacity, 1));
+}
+
+.mailpit-recipients-empty {
+  font-size: 12.5px;
+  line-height: 1.5;
+  margin: auto 0;
+}
+
+.mailpit-recipients-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+}
+
+.mailpit-action-btn,
+.mailpit-mode-option,
+.mailpit-recipient-pill {
+  transition:
+    transform 140ms var(--ease-out),
+    background-color var(--dur-fast) ease-out,
+    border-color var(--dur-fast) ease-out,
+    color var(--dur-fast) ease-out;
+}
+
+.mailpit-recipient-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: rgba(24, 24, 27, var(--haven-panel-opacity, 1));
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.mailpit-recipient-pill:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.mailpit-recipient-addr {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mailpit-recipient-count {
+  color: var(--text-muted);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .mailpit-mode-option:hover:not(:disabled) {
+    color: var(--text);
+  }
+
+  .mailpit-recipient-pill:hover:not(:disabled) {
+    background: var(--surface-hover);
+    border-color: var(--accent-border);
+    color: var(--accent-text);
+  }
+}
+
+.mailpit-action-btn:active:not(:disabled),
+.mailpit-mode-option:active:not(:disabled),
+.mailpit-recipient-pill:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+@media (max-width: 640px) {
+  .mailpit-storage-hint {
+    min-height: 2.9em;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mailpit-action-btn,
+  .mailpit-mode-option,
+  .mailpit-recipient-pill {
+    transition:
+      background-color var(--dur-fast) ease-out,
+      border-color var(--dur-fast) ease-out,
+      color var(--dur-fast) ease-out;
+  }
+
+  .mailpit-action-btn:active:not(:disabled),
+  .mailpit-mode-option:active:not(:disabled),
+  .mailpit-recipient-pill:active:not(:disabled) {
+    transform: none;
+  }
+}

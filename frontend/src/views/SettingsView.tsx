@@ -16,6 +16,13 @@ import { NginxConfigCheckCard } from "../components/NginxConfigCheckCard";
 import { PHPExtensionsPanel } from "../components/PHPExtensionsPanel";
 import { PortConflictBanner } from "../components/PortConflictBanner";
 import {
+  DEFAULT_MAILPIT_HTTP_PORT,
+  DEFAULT_MAILPIT_MAX_MESSAGES,
+  DEFAULT_MAILPIT_SMTP_PORT,
+  MAX_MAILPIT_MAX_MESSAGES,
+  normalizeMailpitStorageMode,
+} from "../lib/mailpitHelpers";
+import {
   formatError,
   getPHPVersions,
   havenampApi,
@@ -73,6 +80,10 @@ function configToForm(cfg: AppConfig): SettingsPayload {
     startMinimized: Boolean(cfg.startMinimized),
     autoStartServices: Boolean(cfg.autoStartServices),
     skipMysqlOnStartAll: Boolean(cfg.skipMysqlOnStartAll),
+    mailpitSmtpPort: cfg.mailpitSmtpPort || DEFAULT_MAILPIT_SMTP_PORT,
+    mailpitHttpPort: cfg.mailpitHttpPort || DEFAULT_MAILPIT_HTTP_PORT,
+    mailpitStorageMode: normalizeMailpitStorageMode(cfg.mailpitStorageMode),
+    mailpitMaxMessages: cfg.mailpitMaxMessages || DEFAULT_MAILPIT_MAX_MESSAGES,
   };
 }
 
@@ -88,6 +99,10 @@ const DEFAULT_FORM: SettingsPayload = {
   startMinimized: false,
   autoStartServices: false,
   skipMysqlOnStartAll: false,
+  mailpitSmtpPort: DEFAULT_MAILPIT_SMTP_PORT,
+  mailpitHttpPort: DEFAULT_MAILPIT_HTTP_PORT,
+  mailpitStorageMode: "persistent",
+  mailpitMaxMessages: DEFAULT_MAILPIT_MAX_MESSAGES,
 };
 
 const DEFAULT_PHP_QUICK: PHPQuickConfig = {
@@ -286,6 +301,9 @@ export const SettingsView = memo(function SettingsView({
     setBusyKey("save");
     try {
       const res = await havenampApi.UpdateSettings(form);
+      if (res?.config) {
+        setForm(configToForm(res.config));
+      }
       await onRefreshDashboard();
       await Promise.all([runHealthCheck(), loadPortConflicts(), loadPHPOverview()]);
 
@@ -633,6 +651,110 @@ export const SettingsView = memo(function SettingsView({
                   {normalizeMemoryProfile(form.memoryProfile) === "low"
                     ? "48 MB InnoDB buffer pool, maks 2 worker PHP (nilai worker tersimpan tetap aman)."
                     : "Standar: 128 MB InnoDB buffer pool, maks 100 koneksi MySQL, seluruh worker PHP aktif."}
+                </p>
+              </div>
+            </section>
+
+            <hr style={{ border: 0, borderTop: "1px solid var(--border)", margin: 0 }} />
+
+            <section>
+              <h3 className="panel-title" style={{ marginBottom: 12 }}>
+                Local Mailpit
+              </h3>
+
+              <div className="form-grid">
+                <div className="form-field">
+                  <label htmlFor="mailpitSmtpPort">Mailpit SMTP Port</label>
+                  <input
+                    id="mailpitSmtpPort"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    className="input-text mono"
+                    value={form.mailpitSmtpPort ?? DEFAULT_MAILPIT_SMTP_PORT}
+                    disabled={isBusy}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        mailpitSmtpPort: parseNum(e.target.value, DEFAULT_MAILPIT_SMTP_PORT),
+                      })
+                    }
+                  />
+                </div>
+
+                <div className="form-field">
+                  <label htmlFor="mailpitHttpPort">Mailpit HTTP Port</label>
+                  <input
+                    id="mailpitHttpPort"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    className="input-text mono"
+                    value={form.mailpitHttpPort ?? DEFAULT_MAILPIT_HTTP_PORT}
+                    disabled={isBusy}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        mailpitHttpPort: parseNum(e.target.value, DEFAULT_MAILPIT_HTTP_PORT),
+                      })
+                    }
+                  />
+                </div>
+
+                <div className="form-field">
+                  <label htmlFor="mailpitMaxMessages">Max Stored Messages</label>
+                  <input
+                    id="mailpitMaxMessages"
+                    type="number"
+                    min={1}
+                    max={MAX_MAILPIT_MAX_MESSAGES}
+                    className="input-text mono"
+                    value={form.mailpitMaxMessages ?? DEFAULT_MAILPIT_MAX_MESSAGES}
+                    disabled={isBusy}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        mailpitMaxMessages: parseNum(e.target.value, DEFAULT_MAILPIT_MAX_MESSAGES),
+                      })
+                    }
+                  />
+                </div>
+              </div>
+
+              <div className="memory-profile-block">
+                <div className="memory-profile-row">
+                  <span className="memory-profile-label">Storage Mode</span>
+                  <div className="provider-switch" role="radiogroup" aria-label="Mailpit Storage Mode">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={
+                        normalizeMailpitStorageMode(form.mailpitStorageMode) === "persistent"
+                      }
+                      className={`provider-option memory-profile-option ${normalizeMailpitStorageMode(form.mailpitStorageMode) === "persistent" ? "active" : ""}`}
+                      disabled={isBusy}
+                      onClick={() => setForm({ ...form, mailpitStorageMode: "persistent" })}
+                    >
+                      Keep History
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={
+                        normalizeMailpitStorageMode(form.mailpitStorageMode) === "ephemeral"
+                      }
+                      className={`provider-option memory-profile-option ${normalizeMailpitStorageMode(form.mailpitStorageMode) === "ephemeral" ? "active" : ""}`}
+                      disabled={isBusy}
+                      onClick={() => setForm({ ...form, mailpitStorageMode: "ephemeral" })}
+                    >
+                      Clear on Stop
+                    </button>
+                  </div>
+                </div>
+                <p className="memory-profile-hint">
+                  {normalizeMailpitStorageMode(form.mailpitStorageMode) === "ephemeral"
+                    ? "In-memory: email uji otomatis dihapus setiap kali Mailpit dihentikan."
+                    : "Persisten: riwayat email uji disimpan di database SQLite lokal hingga batas pesan."}
                 </p>
               </div>
             </section>

@@ -33,6 +33,9 @@ const ProjectsView = lazy(() =>
 const DatabaseView = lazy(() =>
   import("./views/DatabaseView").then((m) => ({ default: m.DatabaseView }))
 );
+const MailpitView = lazy(() =>
+  import("./views/MailpitView").then((m) => ({ default: m.MailpitView }))
+);
 const LogsPortsView = lazy(() =>
   import("./views/LogsPortsView").then((m) => ({ default: m.LogsPortsView }))
 );
@@ -402,6 +405,14 @@ export default function App() {
                   onConsumeSQLDrop={consumeSQLDrop}
                   onRefreshDashboard={refreshDashboard}
                   onAdminerStatusChange={setAdminerAvailable}
+                  onNotify={notify}
+                />
+              )}
+              {page === "mailpit" && (
+                <MailpitView
+                  activeNav={page}
+                  windowVisible={isWindowActive}
+                  onRefreshDashboard={refreshDashboard}
                   onNotify={notify}
                 />
               )}

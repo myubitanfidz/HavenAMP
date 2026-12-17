@@ -31,6 +31,7 @@ import type {
   HealthReport,
   LogContent,
   LogSource,
+  MailpitStatus,
   ModulesState,
   PHPQuickConfig,
   PortConflictInfo,
@@ -49,6 +50,13 @@ import type {
   ZipInstallResult,
   ZipPackageInfo,
 } from "../types/havenamp";
+import {
+  DEFAULT_MAILPIT_HTTP_PORT,
+  DEFAULT_MAILPIT_MAX_MESSAGES,
+  DEFAULT_MAILPIT_RELEASE_URL,
+  DEFAULT_MAILPIT_SMTP_PORT,
+  normalizeMailpitStorageMode,
+} from "./mailpitHelpers";
 
 interface WailsAppBindings {
   GetAppVersion(): Promise<string>;
@@ -149,6 +157,12 @@ interface WailsAppBindings {
   ): Promise<DatabaseRestoreResult>;
   SelectAndRestoreDatabaseFile(targetDB: string): Promise<DatabaseRestoreResult>;
   DeleteDatabaseSnapshot(snapshotFileName: string): Promise<void>;
+  GetMailpitStatus(): Promise<MailpitStatus>;
+  InstallMailpit(): Promise<ActionResult>;
+  GetMailpitReleaseURL(): Promise<string>;
+  OpenMailpit(recipientFilter: string): Promise<ActionResult>;
+  ClearMailpitInbox(): Promise<ActionResult>;
+  SyncProjectMailEnv(projectId: string): Promise<ActionResult>;
 }
 
 interface WailsRuntime {
@@ -610,6 +624,110 @@ export async function deleteDatabaseSnapshot(snapshotFileName: string): Promise<
   }
   try {
     await fn(snapshotFileName);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Fetches Local Mailpit runtime status and virtual multi-inbox summary via Wails IPC. */
+export async function getMailpitStatus(): Promise<MailpitStatus> {
+  const fn = typeof window !== "undefined" ? window.go?.main?.App?.GetMailpitStatus : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk membaca status Local Mailpit. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    const res = await fn();
+    return {
+      installed: Boolean(res?.installed),
+      running: Boolean(res?.running),
+      binaryPath: res?.binaryPath ?? "",
+      webmailUrl: res?.webmailUrl ?? "",
+      directWebUrl: res?.directWebUrl ?? "",
+      smtpPort: res?.smtpPort || DEFAULT_MAILPIT_SMTP_PORT,
+      httpPort: res?.httpPort || DEFAULT_MAILPIT_HTTP_PORT,
+      storageMode: normalizeMailpitStorageMode(res?.storageMode),
+      maxMessages: res?.maxMessages || DEFAULT_MAILPIT_MAX_MESSAGES,
+      totalMessages: res?.totalMessages ?? 0,
+      unreadMessages: res?.unreadMessages ?? 0,
+      recipients: Array.isArray(res?.recipients) ? res.recipients : [],
+      ...(res?.statusError ? { statusError: res.statusError } : {}),
+    };
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Installs the latest Mailpit release on demand with SHA-256 verification. */
+export async function installMailpit(): Promise<ActionResult> {
+  const fn = typeof window !== "undefined" ? window.go?.main?.App?.InstallMailpit : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk memasang Mailpit. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn();
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Returns the official Mailpit GitHub Releases URL with a safe fallback. */
+export async function getMailpitReleaseUrl(): Promise<string> {
+  const fn = typeof window !== "undefined" ? window.go?.main?.App?.GetMailpitReleaseURL : undefined;
+  if (typeof fn !== "function") {
+    return DEFAULT_MAILPIT_RELEASE_URL;
+  }
+  try {
+    const url = (await fn())?.trim();
+    return url || DEFAULT_MAILPIT_RELEASE_URL;
+  } catch {
+    return DEFAULT_MAILPIT_RELEASE_URL;
+  }
+}
+
+/** Starts Mailpit on demand if needed and opens webmail (optionally filtered by recipient). */
+export async function openMailpit(recipientFilter = ""): Promise<ActionResult> {
+  const fn = typeof window !== "undefined" ? window.go?.main?.App?.OpenMailpit : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk membuka Local Mailpit. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(recipientFilter);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Clears all captured messages from the running Local Mailpit inbox. */
+export async function clearMailpitInbox(): Promise<ActionResult> {
+  const fn = typeof window !== "undefined" ? window.go?.main?.App?.ClearMailpitInbox : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk mengosongkan inbox Mailpit. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn();
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Syncs a project's .env MAIL_* keys to the local Mailpit SMTP port. */
+export async function syncProjectMailEnv(projectId: string): Promise<ActionResult> {
+  const fn = typeof window !== "undefined" ? window.go?.main?.App?.SyncProjectMailEnv : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk menyinkronkan konfigurasi .env Mail. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(projectId);
   } catch (err) {
     throw new Error(formatError(err));
   }

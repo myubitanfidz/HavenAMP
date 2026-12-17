@@ -1,5 +1,6 @@
 import { type FormEvent, memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { NewProjectModal } from "../components/NewProjectModal";
+import { isPhpOrLaravelProject } from "../lib/mailpitHelpers";
 import {
   PHP_VERSION_GLOBAL,
   formatFastCGIEndpoint,
@@ -12,6 +13,7 @@ import {
   havenampApi,
   setDomainPHPVersion,
   subscribeWailsEvent,
+  syncProjectMailEnv,
 } from "../lib/wailsBridge";
 import type {
   CreateProjectResult,
@@ -338,6 +340,18 @@ export const ProjectsView = memo(function ProjectsView({
         const tunnel = await havenampApi.StartProjectShareWithProvider(project.id, selectedProvider);
         onNotify("ok", `Proyek ${project.domain} aktif di ${tunnel.publicUrl}`);
       }
+    } catch (err) {
+      onNotify("err", formatError(err));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleSyncMailEnv = async (project: Project) => {
+    setBusyKey(`mail-env-${project.id}`);
+    try {
+      const res = await syncProjectMailEnv(project.id);
+      onNotify(res.success ? "ok" : "err", res.message);
     } catch (err) {
       onNotify("err", formatError(err));
     } finally {
@@ -1071,6 +1085,17 @@ export const ProjectsView = memo(function ProjectsView({
                     >
                       {project.sslEnabled ? "Disable HTTPS" : "Enable HTTPS"}
                     </button>
+                    {isPhpOrLaravelProject(project.framework) && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        disabled={isBusy}
+                        title="Sinkronkan MAIL_* di .env proyek ke SMTP Mailpit lokal"
+                        onClick={() => void handleSyncMailEnv(project)}
+                      >
+                        {busyKey === `mail-env-${project.id}` ? "Syncing..." : "Sync .env Mail"}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn btn-sm btn-ghost"

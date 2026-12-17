@@ -1,4 +1,6 @@
-export type NavPage = "home" | "projects" | "database" | "logs" | "diagnostics" | "settings";
+export type NavPage = "home" | "projects" | "database" | "mailpit" | "logs" | "diagnostics" | "settings";
+
+export type MailpitStorageMode = "persistent" | "ephemeral";
 
 export interface PortsConfig {
   http: number;
@@ -26,6 +28,10 @@ export interface AppConfig {
   autoStartServices?: boolean;
   skipMysqlOnStartAll?: boolean;
   shareProvider?: ShareProvider;
+  mailpitSmtpPort?: number;
+  mailpitHttpPort?: number;
+  mailpitStorageMode?: "persistent" | "ephemeral" | string;
+  mailpitMaxMessages?: number;
 }
 
 export interface SettingsPayload {
@@ -40,6 +46,33 @@ export interface SettingsPayload {
   startMinimized?: boolean;
   autoStartServices?: boolean;
   skipMysqlOnStartAll?: boolean;
+  mailpitSmtpPort?: number;
+  mailpitHttpPort?: number;
+  mailpitStorageMode?: "persistent" | "ephemeral" | string;
+  mailpitMaxMessages?: number;
+}
+
+export interface MailpitRecipientSummary {
+  address: string;
+  name: string;
+  total: number;
+  unread: number;
+}
+
+export interface MailpitStatus {
+  installed: boolean;
+  running: boolean;
+  binaryPath: string;
+  webmailUrl: string;
+  directWebUrl: string;
+  smtpPort: number;
+  httpPort: number;
+  storageMode: string;
+  maxMessages: number;
+  totalMessages: number;
+  unreadMessages: number;
+  recipients: MailpitRecipientSummary[];
+  statusError?: string;
 }
 
 export interface SettingsResult {
