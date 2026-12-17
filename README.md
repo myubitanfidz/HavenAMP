@@ -1,16 +1,23 @@
 # HavenAMP
 
-Lingkungan pengembangan web lokal portabel untuk Windows 11 berbasis Go, Wails v2, dan React. HavenAMP membundel manajemen layanan Nginx, PHP (multi-versi), MySQL, Adminer (`http://db.test`), Auto-SSL lokal untuk domain `.test`, serta integrasi Cloudflare Quick Tunnel dalam satu aplikasi desktop ringan.
+Lingkungan pengembangan web lokal portabel untuk Windows 11 berbasis Go, Wails v2, dan React. HavenAMP membundel manajemen layanan Nginx, PHP (multi-versi per-domain), MySQL, Adminer (`http://db.test`), **Local Mailpit** (`http://mail.test`), Auto-SSL lokal untuk domain `.test`, backup/restore database atomik, diagnostik self-heal, serta integrasi Cloudflare Quick Tunnel dan ngrok dalam satu aplikasi desktop ringan.
 
 ![Tampilan Dashboard HavenAMP](docs/screenshots/dashboard.png)
 
 ## Fitur Utama
 
-* **Manajemen Layanan Terpadu:** Kontrol cepat Nginx, PHP-CGI, dan MySQL lengkap dengan deteksi serta pemulihan otomatis *orphan port*.
-* **Virtual Host & Auto-SSL:** Pembuatan domain `.test` otomatis beserta pemasangan *HavenAMP Local Root CA* langsung dari baris Diagnostik.
-* **Database Instan:** Akses cepat ke Adminer di `http://db.test` dengan dukungan pemasangan `adminer.php` langsung dari aplikasi.
-* **System Tray Windows:** Berjalan rapi di latar belakang dengan ikon HavenAMP di area *Show hidden icons*.
-* **Pembaruan Otomatis Aman:** Pemeriksaan rilis GitHub otomatis dengan verifikasi integritas SHA256 (*fail-closed*).
+* **Manajemen Layanan Terpadu & Profil Ringan (`v1.8.1`):** Kontrol cepat Nginx, PHP-CGI, dan MySQL dengan deteksi *orphan port*, pilihan **Memory Profile** (*Balanced* vs *Low Memory*), serta opsi *Start minimized to system tray*, *Auto-start services on launch*, dan *Skip MySQL on Start All (On-demand database)*.
+* **Multi-PHP Per-Domain & Kontrol Runtime (`v1.8.1`):** Pengaturan versi PHP global maupun per-domain `.test`, validasi `nginx -t` otomatis sebelum reload (*rollback* aman), serta manajemen ekstensi `php.ini` per versi langsung dari UI.
+* **Local Mailpit On-Demand & Multi-Inbox (`v1.9.0`):**
+  * Berjalan *on-demand* dengan **0 MB RAM** saat berhenti dan biner `mailpit.exe` hanya diunduh saat diminta melalui verifikasi integritas **SHA-256** dari rilis resmi GitHub (`axllent/mailpit`).
+  * Proxy Nginx otomatis pada `http://mail.test` (dukungan WebSocket live update dan **Auto-SSL** `https://mail.test` bila Local Root CA sudah dipercaya).
+  * Sakelar mode penyimpanan **Keep History** (`persistent` SQLite lokal dengan batas pesan dapat diatur) vs **Clear on Stop** (`ephemeral` *in-memory*).
+  * Ringkasan **Active Multi-Inbox** menampilkan pill penerima virtual (`email@domain.test (jumlah)`) yang langsung membuka webmail tersaring untuk penerima terkait.
+  * Tombol **Sync .env Mail** pada kartu proyek PHP/Laravel untuk menyelaraskan `MAIL_MAILER`, `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, dan `MAIL_ENCRYPTION` ke SMTP Mailpit lokal (`127.0.0.1:<smtpPort>`, bawaan `1025`).
+* **Database Instan & Snapshot Aman (`v1.8.1`):** Akses cepat Adminer di `http://db.test` serta fitur *Database Snapshots & Safe Restore* (`.sql.gz` atomik dengan *pre-restore backup* otomatis).
+* **Diagnostik & Self-Heal:** Pemeriksaan kesehatan stack lokal dan perbaikan otomatis langsung dari tab **Diagnostik**.
+* **Tampilan Kustom & System Tray:** Dukungan latar gambar/video dengan preset kontras, serta berjalan rapi di System Tray Windows.
+* **Pembaruan Otomatis Aman:** Pemeriksaan rilis GitHub otomatis dengan verifikasi integritas `checksums.sha256` (*fail-closed*).
 
 ## Keperluan & Syarat Sebelum Mengunduh
 
@@ -19,8 +26,8 @@ Pastikan perangkat memenuhi syarat berikut sebelum mengunduh dan menjalankan Hav
 * **Sistem Operasi:** Windows 11 64-bit (`amd64`).
 * **Microsoft Edge WebView2 Runtime:** Sudah terpasang bawaan di sebagian besar Windows 11. Jika jendela aplikasi gagal tampil, pasang dari [halaman resmi Microsoft Edge WebView2](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
 * **Microsoft Visual C++ Redistributable (x64):** Diperlukan agar biner runtime PHP dan MySQL berjalan tanpa error DLL (seperti `VCRUNTIME140.dll`). Unduh versi x64 terbaru dari [halaman resmi Microsoft Learn](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
-* **Hak Akses Administrator (UAC):** Dibutuhkan saat mendaftarkan domain `.test` ke file `hosts` Windows dan saat memasang *HavenAMP Local Root CA* untuk Auto-SSL.
-* **Port Lokal Tidak Bentrok:** Hentikan layanan web lokal lain (seperti XAMPP, Laragon, WAMP, atau IIS) agar port bawaan `80`, `443`, dan `3306` dapat digunakan dengan lancar.
+* **Hak Akses Administrator (UAC):** Dibutuhkan saat mendaftarkan domain `.test` (termasuk `mail.test` dan `db.test`) ke file `hosts` Windows serta saat memasang *HavenAMP Local Root CA* untuk Auto-SSL.
+* **Port Lokal Tidak Bentrok:** Hentikan layanan web lokal lain (seperti XAMPP, Laragon, WAMP, atau IIS) agar port bawaan `80`, `443`, `3306`, serta port Mailpit `1025`/`8025` dapat digunakan dengan lancar.
 * **Lokasi Instalasi & Ruang Disk:** Sediakan ruang kosong minimal ~500 MB untuk paket Full dan data proyek. Disarankan mengekstrak HavenAMP ke jalur pendek tanpa spasi, misalnya `C:\HavenAMP`.
 
 ## Perbedaan Paket Rilis: Core vs Full
@@ -53,6 +60,7 @@ HavenAMP tidak mengunci Anda pada satu versi runtime saja:
    * MySQL: `runtime\bin\mysql`
    * Nginx: `runtime\bin\nginx`
    * Adminer: `runtime\bin\adminer\adminer.php`
+   * Mailpit (diunduh *on-demand* dari menu **Local Mailpit**): `runtime\bin\mailpit\mailpit.exe`
 4. Klik **Buka runtime\bin** di Settings kapan saja jika ingin memeriksa folder biner secara langsung di Windows Explorer.
 
 ![Pengaturan dan Modul HavenAMP](docs/screenshots/settings-modules.png)
@@ -79,15 +87,22 @@ node -v
 wails doctor
 ```
 
-### Perintah Build
+### Perintah Build & Verifikasi
 
 ```powershell
 # Build biner lokal
-.\build.ps1 -Version "1.4.1"
+.\build.ps1 -Version "1.9.0"
 
 # Kemas paket Core ZIP + checksums.sha256
-.\build.ps1 -Version "1.4.1" -PackageRelease
+.\build.ps1 -Version "1.9.0" -PackageRelease
 
 # Kemas paket Full ZIP (memerlukan biner runtime di build\bin\runtime\bin)
-.\build.ps1 -Version "1.4.1" -PackageRelease -IncludeBinaries
+.\build.ps1 -Version "1.9.0" -PackageRelease -IncludeBinaries
+
+# Verifikasi unit test & benchmark
+go vet ./...
+go test -race -count=1 -p 4 ./...
+go test -run "^$" -bench "BenchmarkGetDashboardStateMultiPHP" -benchmem -count 3 .
+node --test "frontend/tests/*.test.mjs"
+cd frontend; npx tsc --noEmit; npm run build
 ```
