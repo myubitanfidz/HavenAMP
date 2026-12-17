@@ -288,3 +288,70 @@ func TestMemoryProfileBackwardCompatAndEffectivePHPWorkers(t *testing.T) {
         }
     }
 }
+
+func TestLightweightBehaviorFlagsBackwardCompatAndRoundTrip(t *testing.T) {
+    def := DefaultAppConfig()
+    if def.StartMinimized || def.AutoStartServices || def.SkipMySQLOnStartAll {
+        t.Fatalf("DefaultAppConfig harus menonaktifkan seluruh flag Mode Ringan: %+v", def)
+    }
+
+    tmpDir := t.TempDir()
+    legacyPath := filepath.Join(tmpDir, "config", "legacy-app.json")
+    if err := os.MkdirAll(filepath.Dir(legacyPath), 0o755); err != nil {
+        t.Fatalf("gagal membuat direktori uji: %v", err)
+    }
+    legacyJSON := `{"version":"1.0.0","activeWebServer":"nginx","ports":{"http":80,"https":443,"mysql":3306,"phpCgiBase":9001},"phpPoolWorkers":4,"syncUserPath":true,"minimizeToTray":true}`
+    if err := os.WriteFile(legacyPath, []byte(legacyJSON), 0o600); err != nil {
+        t.Fatalf("gagal menulis legacy-app.json: %v", err)
+    }
+
+    loadedLegacy, err := Load(legacyPath)
+    if err != nil {
+        t.Fatalf("Load legacy-app.json gagal: %v", err)
+    }
+    if loadedLegacy.StartMinimized || loadedLegacy.AutoStartServices || loadedLegacy.SkipMySQLOnStartAll {
+        t.Fatalf("app.json lama harus menormalisasi flag baru ke false: %+v", loadedLegacy)
+    }
+
+    enabledCfg := DefaultAppConfig()
+    enabledCfg.StartMinimized = true
+    enabledCfg.AutoStartServices = true
+    enabledCfg.SkipMySQLOnStartAll = true
+    enabledPath := filepath.Join(tmpDir, "config", "enabled.json")
+    if err := Save(enabledPath, enabledCfg); err != nil {
+        t.Fatalf("Save enabledCfg gagal: %v", err)
+    }
+
+    rawEnabled, err := os.ReadFile(enabledPath)
+    if err != nil {
+        t.Fatalf("gagal membaca enabled.json: %v", err)
+    }
+    for _, key := range []string{`"startMinimized": true`, `"autoStartServices": true`, `"skipMysqlOnStartAll": true`} {
+        if !strings.Contains(string(rawEnabled), key) {
+            t.Fatalf("enabled.json harus memuat %s, isi: %s", key, string(rawEnabled))
+        }
+    }
+
+    loadedEnabled, err := Load(enabledPath)
+    if err != nil {
+        t.Fatalf("Load enabled.json gagal: %v", err)
+    }
+    if !loadedEnabled.StartMinimized || !loadedEnabled.AutoStartServices || !loadedEnabled.SkipMySQLOnStartAll {
+        t.Fatalf("round-trip flag Mode Ringan bernilai true gagal: %+v", loadedEnabled)
+    }
+
+    disabledCfg := loadedEnabled
+    disabledCfg.StartMinimized = false
+    disabledCfg.AutoStartServices = false
+    disabledCfg.SkipMySQLOnStartAll = false
+    if err := Save(enabledPath, disabledCfg); err != nil {
+        t.Fatalf("Save disabledCfg gagal: %v", err)
+    }
+    loadedDisabled, err := Load(enabledPath)
+    if err != nil {
+        t.Fatalf("Load disabledCfg gagal: %v", err)
+    }
+    if loadedDisabled.StartMinimized || loadedDisabled.AutoStartServices || loadedDisabled.SkipMySQLOnStartAll {
+        t.Fatalf("round-trip flag Mode Ringan bernilai false gagal: %+v", loadedDisabled)
+    }
+}

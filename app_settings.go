@@ -15,14 +15,17 @@ import (
 
 // SettingsPayload membawa nilai pengaturan yang dikirim dari formulir halaman Pengaturan.
 type SettingsPayload struct {
-    HTTPPort       int    `json:"httpPort"`
-    HTTPSPort      int    `json:"httpsPort"`
-    MySQLPort      int    `json:"mysqlPort"`
-    PHPCGIBasePort int    `json:"phpCgiBasePort"`
-    PHPPoolWorkers int    `json:"phpPoolWorkers"`
-    MemoryProfile  string `json:"memoryProfile,omitempty"`
-    SyncUserPath   bool   `json:"syncUserPath"`
-    MinimizeToTray bool   `json:"minimizeToTray"`
+    HTTPPort            int    `json:"httpPort"`
+    HTTPSPort           int    `json:"httpsPort"`
+    MySQLPort           int    `json:"mysqlPort"`
+    PHPCGIBasePort      int    `json:"phpCgiBasePort"`
+    PHPPoolWorkers      int    `json:"phpPoolWorkers"`
+    MemoryProfile       string `json:"memoryProfile,omitempty"`
+    SyncUserPath        bool   `json:"syncUserPath"`
+    MinimizeToTray      bool   `json:"minimizeToTray"`
+    StartMinimized      bool   `json:"startMinimized,omitempty"`
+    AutoStartServices   bool   `json:"autoStartServices,omitempty"`
+    SkipMySQLOnStartAll bool   `json:"skipMysqlOnStartAll,omitempty"`
 }
 
 // SettingsResult merangkum konfigurasi tersimpan beserta layanan yang direstart otomatis.
@@ -67,6 +70,9 @@ func (a *App) UpdateSettings(input SettingsPayload) (SettingsResult, error) {
     }
     nextCfg.SyncUserPath = input.SyncUserPath
     nextCfg.MinimizeToTray = input.MinimizeToTray
+    nextCfg.StartMinimized = input.StartMinimized
+    nextCfg.AutoStartServices = input.AutoStartServices
+    nextCfg.SkipMySQLOnStartAll = input.SkipMySQLOnStartAll
 
     return a.applyConfigUpdateLocked(nextCfg, false)
 }
@@ -232,14 +238,17 @@ func (a *App) applyConfigUpdateLocked(nextCfg config.AppConfig, forceStartChange
 func (a *App) ResetDefaultSettings() (SettingsResult, error) {
     def := config.DefaultAppConfig()
     return a.UpdateSettings(SettingsPayload{
-        HTTPPort:       def.Ports.HTTP,
-        HTTPSPort:      def.Ports.HTTPS,
-        MySQLPort:      def.Ports.MySQL,
-        PHPCGIBasePort: def.Ports.PHPCGIBase,
-        PHPPoolWorkers: def.PHPPoolWorkers,
-        MemoryProfile:  def.MemoryProfile,
-        SyncUserPath:   def.SyncUserPath,
-        MinimizeToTray: def.MinimizeToTray,
+        HTTPPort:            def.Ports.HTTP,
+        HTTPSPort:           def.Ports.HTTPS,
+        MySQLPort:           def.Ports.MySQL,
+        PHPCGIBasePort:      def.Ports.PHPCGIBase,
+        PHPPoolWorkers:      def.PHPPoolWorkers,
+        MemoryProfile:       def.MemoryProfile,
+        SyncUserPath:        def.SyncUserPath,
+        MinimizeToTray:      def.MinimizeToTray,
+        StartMinimized:      def.StartMinimized,
+        AutoStartServices:   def.AutoStartServices,
+        SkipMySQLOnStartAll: def.SkipMySQLOnStartAll,
     })
 }
 

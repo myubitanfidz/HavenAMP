@@ -569,7 +569,7 @@ func (a *App) OpenAdminer() (ActionResult, error) {
     if err != nil {
         return ActionResult{}, err
     }
-    paths, registry, vhostGen, nginx, php, httpPort, ctx, runHosts := s.paths, s.registry, s.vhostGen, s.nginx, s.php, s.cfg.Ports.HTTP, s.ctx, s.runHosts
+    paths, registry, vhostGen, nginx, php, mysql, httpPort, ctx, runHosts := s.paths, s.registry, s.vhostGen, s.nginx, s.php, s.mysql, s.cfg.Ports.HTTP, s.ctx, s.runHosts
 
     adminerDir := adminerDirForPaths(paths)
     if !vhost.HasAdminerBinary(adminerDir) {
@@ -580,6 +580,19 @@ func (a *App) OpenAdminer() (ActionResult, error) {
     warnings := make([]string, 0)
     if syncRes.Warning != "" {
         warnings = append(warnings, syncRes.Warning)
+    }
+
+    mysqlStartedOnDemand := false
+    if mysql != nil && !mysql.Status().Running {
+        if !mysql.IsInstalled() {
+            warnings = append(warnings, "MySQL belum terpasang; pasang modul MySQL agar http://db.test dapat terhubung ke database")
+        } else if err := mysql.Start(); err != nil {
+            a.emitPortConflictIfAny(err)
+            warnings = append(warnings, fmt.Sprintf("Gagal menyalakan MySQL secara on-demand: %v", err))
+        } else {
+            mysqlStartedOnDemand = true
+            a.refreshTrayTooltip()
+        }
     }
 
     if !nginx.Status().Running || !php.Status().Running {
@@ -611,13 +624,18 @@ func (a *App) OpenAdminer() (ActionResult, error) {
     }
 
     url := formatHTTPURL(vhost.DefaultAdminerDomain, httpPort)
-    if err := openURL(ctx, url); err != nil {
+    if err := a.launchURL(ctx, url); err != nil {
         return ActionResult{}, err
+    }
+
+    msg := fmt.Sprintf("Membuka Adminer di %s", url)
+    if mysqlStartedOnDemand {
+        msg = fmt.Sprintf("Membuka Adminer di %s (MySQL dinyalakan otomatis)", url)
     }
 
     return ActionResult{
         Success:  len(warnings) == 0,
-        Message:  fmt.Sprintf("Membuka Adminer di %s", url),
+        Message:  msg,
         Warnings: warnings,
     }, nil
 }
@@ -706,6 +724,16 @@ func formatHTTPURL(domain string, httpPort int) string {
         return fmt.Sprintf("http://%s:%d", domain, httpPort)
     }
     return fmt.Sprintf("http://%s", domain)
+}
+
+func (a *App) launchURL(ctx context.Context, url string) error {
+    a.stateMu.RLock()
+    fn := a.openURLFn
+    a.stateMu.RUnlock()
+    if fn != nil {
+        return fn(ctx, url)
+    }
+    return openURL(ctx, url)
 }
 
 func openURL(ctx context.Context, url string) error {

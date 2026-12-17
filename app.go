@@ -93,6 +93,8 @@ type App struct {
     initErr              error
     emitEventFn          func(ctx context.Context, eventName string, data ...any)
     windowHideFn         func(ctx context.Context)
+    windowShowFn         func(ctx context.Context)
+    openURLFn            func(ctx context.Context, url string) error
     trimUIWorkingSetFn   func(rootPID int) int
     versionCache     *drivers.BinaryVersionCache
     versionWarmMu    sync.Mutex
@@ -195,6 +197,7 @@ func (a *App) startup(ctx context.Context) {
     }
 
     a.startSystemTray()
+    a.ensureVisibleIfTrayUnavailable()
 
     wailsRuntime.OnFileDrop(ctx, func(x, y int, droppedPaths []string) {
         if len(droppedPaths) == 0 {
@@ -252,16 +255,27 @@ func (a *App) runPostStartupTasks(ctx context.Context, pm *core.ProcessManager, 
     if a.quitting.Load() || (ctx != nil && ctx.Err() != nil) {
         return
     }
-    a.opMu.Lock()
-    defer a.opMu.Unlock()
-    if a.quitting.Load() || (ctx != nil && ctx.Err() != nil) {
+    shouldContinue := func() bool {
+        a.opMu.Lock()
+        defer a.opMu.Unlock()
+        if a.quitting.Load() || (ctx != nil && ctx.Err() != nil) {
+            return false
+        }
+        if pm != nil {
+            _, _ = pm.CleanupOrphans()
+        }
+        _, _ = vhost.EnsureAdminerAssets(adminerDirForPaths(paths))
+        _ = sys.HardenSensitiveRuntimePaths(paths.Root)
+        return true
+    }()
+    if !shouldContinue || a.quitting.Load() || (ctx != nil && ctx.Err() != nil) {
         return
     }
-    if pm != nil {
-        _, _ = pm.CleanupOrphans()
+    // Jalankan AutoStartServices setelah opMu dilepas karena StartAllServices juga mengunci opMu.
+    if a.currentConfig().AutoStartServices {
+        _, _ = a.StartAllServices()
+        a.refreshTrayTooltip()
     }
-    _, _ = vhost.EnsureAdminerAssets(adminerDirForPaths(paths))
-    _ = sys.HardenSensitiveRuntimePaths(paths.Root)
 }
 
 func (a *App) beforeClose(ctx context.Context) bool {
@@ -347,15 +361,69 @@ func (a *App) shutdown(ctx context.Context) {
 func (a *App) ShowWindow() {
     a.stateMu.Lock()
     ctx := a.ctx
+    showFn := a.windowShowFn
     a.windowHidden = false
     a.stateMu.Unlock()
 
     if ctx == nil {
         return
     }
-    wailsRuntime.WindowUnminimise(ctx)
-    wailsRuntime.WindowShow(ctx)
+    if showFn != nil {
+        showFn(ctx)
+    } else {
+        wailsRuntime.WindowUnminimise(ctx)
+        wailsRuntime.WindowShow(ctx)
+    }
     a.syncWindowVisibility()
+}
+
+func (a *App) initialStartHidden() bool {
+    a.stateMu.Lock()
+    defer a.stateMu.Unlock()
+    if a.initErr != nil || !a.cfg.StartMinimized {
+        return false
+    }
+    a.windowHidden = true
+    a.lastVisibilityHidden = true
+    return true
+}
+
+func (a *App) ensureVisibleIfTrayUnavailable() bool {
+    a.stateMu.RLock()
+    stuckHidden := a.windowHidden && a.tray == nil
+    a.stateMu.RUnlock()
+    if !stuckHidden {
+        return false
+    }
+    a.ShowWindow()
+    return true
+}
+
+func (a *App) onDomReady(ctx context.Context) {
+    a.stateMu.Lock()
+    if ctx != nil && a.ctx == nil {
+        a.ctx = ctx
+    }
+    emitCtx := a.ctx
+    if emitCtx == nil {
+        emitCtx = ctx
+    }
+    windowHidden := a.windowHidden
+    visible := !windowHidden && !a.sessionLocked
+    a.lastVisibilityHidden = !visible
+    emitFn := a.emitEventFn
+    a.stateMu.Unlock()
+
+    if emitCtx != nil {
+        if emitFn != nil {
+            emitFn(emitCtx, "havenamp:window-visibility", map[string]bool{"visible": visible})
+        } else {
+            wailsRuntime.EventsEmit(emitCtx, "havenamp:window-visibility", map[string]bool{"visible": visible})
+        }
+    }
+    if windowHidden {
+        a.trimUIWorkingSetAsync()
+    }
 }
 
 func (a *App) syncWindowVisibility() {
@@ -831,7 +899,11 @@ func (a *App) StartAllServices() (ActionResult, error) {
         return ActionResult{}, err
     }
     vhostGen, registry := s.vhostGen, s.registry
+    skipMySQL := s.cfg.SkipMySQLOnStartAll
     ordered := []drivers.ServiceDriver{s.php, s.nginx, s.mysql}
+    if skipMySQL {
+        ordered = []drivers.ServiceDriver{s.php, s.nginx}
+    }
 
     if vhostGen != nil && registry != nil {
         _, _ = vhostGen.SyncAll(registry.List())
@@ -886,25 +958,39 @@ func (a *App) StartAllServices() (ActionResult, error) {
     }
 
     a.refreshTrayTooltip()
+    return formatStartAllResult(startedCount, warnings, skipMySQL), nil
+}
 
+func formatStartAllResult(startedCount int, warnings []string, skipMySQL bool) ActionResult {
     if startedCount == 0 && len(warnings) > 0 {
         return ActionResult{
             Success:  false,
             Message:  "Belum ada layanan yang berhasil menyala",
             Warnings: warnings,
-        }, nil
+        }
+    }
+
+    if len(warnings) > 0 {
+        msg := fmt.Sprintf("%d layanan aktif dengan beberapa peringatan", startedCount)
+        if skipMySQL {
+            msg = fmt.Sprintf("%d layanan aktif dengan beberapa peringatan (MySQL mode on-demand)", startedCount)
+        }
+        return ActionResult{
+            Success:  false,
+            Message:  msg,
+            Warnings: warnings,
+        }
     }
 
     msg := fmt.Sprintf("%d layanan aktif dan siap digunakan", startedCount)
-    if len(warnings) > 0 {
-        msg = fmt.Sprintf("%d layanan aktif dengan beberapa peringatan", startedCount)
+    if skipMySQL {
+        msg = fmt.Sprintf("%d layanan aktif (MySQL dilewati — mode on-demand)", startedCount)
     }
-
     return ActionResult{
-        Success:  len(warnings) == 0,
+        Success:  true,
         Message:  msg,
         Warnings: warnings,
-    }, nil
+    }
 }
 
 // StopAllServices mematikan tunnel aktif, Nginx, PHP pool, dan MySQL secara paralel lalu menyapu proses tersisa.

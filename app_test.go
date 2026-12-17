@@ -1079,3 +1079,230 @@ func TestConfigureWebView2LaunchArgs(t *testing.T) {
         }
     })
 }
+
+func TestAppUpdateSettingsLightweightFlagsNoRestartAndReset(t *testing.T) {
+    runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+    app := newAppWithRuntimeRoot(runtimeRoot)
+
+    cur, err := app.GetSettings()
+    if err != nil {
+        t.Fatalf("GetSettings gagal: %v", err)
+    }
+    res, err := app.UpdateSettings(SettingsPayload{
+        HTTPPort:            cur.Ports.HTTP,
+        HTTPSPort:           cur.Ports.HTTPS,
+        MySQLPort:           cur.Ports.MySQL,
+        PHPCGIBasePort:      cur.Ports.PHPCGIBase,
+        PHPPoolWorkers:      cur.PHPPoolWorkers,
+        MemoryProfile:       cur.MemoryProfile,
+        SyncUserPath:        cur.SyncUserPath,
+        MinimizeToTray:      cur.MinimizeToTray,
+        StartMinimized:      true,
+        AutoStartServices:   true,
+        SkipMySQLOnStartAll: true,
+    })
+    if err != nil {
+        t.Fatalf("UpdateSettings gagal: %v", err)
+    }
+    if len(res.Restarted) != 0 {
+        t.Fatalf("perubahan flag perilaku tidak boleh merestart layanan: %+v", res.Restarted)
+    }
+    if !res.Config.StartMinimized || !res.Config.AutoStartServices || !res.Config.SkipMySQLOnStartAll {
+        t.Fatalf("flag perilaku tidak tersimpan pada UpdateSettings: %+v", res.Config)
+    }
+
+    reloaded := newAppWithRuntimeRoot(runtimeRoot)
+    got, err := reloaded.GetSettings()
+    if err != nil {
+        t.Fatalf("GetSettings setelah reload gagal: %v", err)
+    }
+    if !got.StartMinimized || !got.AutoStartServices || !got.SkipMySQLOnStartAll {
+        t.Fatalf("flag perilaku tidak bertahan setelah reload app.json: %+v", got)
+    }
+
+    resetRes, err := reloaded.ResetDefaultSettings()
+    if err != nil {
+        t.Fatalf("ResetDefaultSettings gagal: %v", err)
+    }
+    if resetRes.Config.StartMinimized || resetRes.Config.AutoStartServices || resetRes.Config.SkipMySQLOnStartAll {
+        t.Fatalf("ResetDefaultSettings harus mengembalikan seluruh flag Mode Ringan ke false: %+v", resetRes.Config)
+    }
+}
+
+func TestAppStartHiddenOnDomReadyAndTrayFallback(t *testing.T) {
+    type visEvent struct {
+        name    string
+        visible bool
+    }
+    var mu sync.Mutex
+    var emitted []visEvent
+    var showCalls atomic.Int32
+    trimmed := make(chan int, 2)
+
+    app := newAppWithRuntimeRoot(filepath.Join(t.TempDir(), "runtime"))
+    app.stateMu.Lock()
+    app.cfg.StartMinimized = true
+    app.emitEventFn = func(_ context.Context, eventName string, data ...any) {
+        mu.Lock()
+        defer mu.Unlock()
+        vis := false
+        if len(data) > 0 {
+            if payload, ok := data[0].(map[string]bool); ok {
+                vis = payload["visible"]
+            }
+        }
+        emitted = append(emitted, visEvent{name: eventName, visible: vis})
+    }
+    app.windowShowFn = func(context.Context) {
+        showCalls.Add(1)
+    }
+    app.trimUIWorkingSetFn = func(rootPID int) int {
+        trimmed <- rootPID
+        return 1
+    }
+    app.stateMu.Unlock()
+
+    if !app.initialStartHidden() {
+        t.Fatal("initialStartHidden harus true saat StartMinimized=true")
+    }
+    app.stateMu.RLock()
+    hiddenBeforeDom := app.windowHidden && app.lastVisibilityHidden
+    app.stateMu.RUnlock()
+    if !hiddenBeforeDom {
+        t.Fatal("initialStartHidden harus menyetel windowHidden dan lastVisibilityHidden ke true")
+    }
+
+    app.onDomReady(context.Background())
+    mu.Lock()
+    gotDom := append([]visEvent(nil), emitted...)
+    emitted = nil
+    mu.Unlock()
+    if len(gotDom) != 1 || gotDom[0].name != "havenamp:window-visibility" || gotDom[0].visible {
+        t.Fatalf("onDomReady harus memancarkan havenamp:window-visibility visible=false, dapat: %+v", gotDom)
+    }
+    select {
+    case <-trimmed:
+    case <-time.After(2 * time.Second):
+        t.Fatal("onDomReady saat windowHidden=true harus memanggil trimUIWorkingSetAsync")
+    }
+
+    // Jika tray tersedia, window tetap tersembunyi.
+    app.stateMu.Lock()
+    app.tray = &sys.Tray{}
+    app.stateMu.Unlock()
+    if app.ensureVisibleIfTrayUnavailable() || showCalls.Load() != 0 {
+        t.Fatal("ensureVisibleIfTrayUnavailable tidak boleh memunculkan jendela saat tray tersedia")
+    }
+
+    // Jika tray gagal (nil), fallback harus memanggil ShowWindow secara otomatis.
+    app.stateMu.Lock()
+    app.tray = nil
+    app.stateMu.Unlock()
+    if !app.ensureVisibleIfTrayUnavailable() || showCalls.Load() != 1 {
+        t.Fatalf("ensureVisibleIfTrayUnavailable harus memanggil ShowWindow saat tray nil (showCalls=%d)", showCalls.Load())
+    }
+    mu.Lock()
+    gotFallback := append([]visEvent(nil), emitted...)
+    mu.Unlock()
+    if len(gotFallback) != 1 || !gotFallback[0].visible {
+        t.Fatalf("fallback ShowWindow harus memancarkan visible=true, dapat: %+v", gotFallback)
+    }
+}
+
+func TestAppRunPostStartupTasksAutoStartNoDeadlock(t *testing.T) {
+    runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+    app := newAppWithRuntimeRoot(runtimeRoot)
+    app.stateMu.Lock()
+    app.cfg.AutoStartServices = true
+    app.stateMu.Unlock()
+
+    done := make(chan struct{})
+    go func() {
+        app.runPostStartupTasks(context.Background(), app.pm, app.paths)
+        close(done)
+    }()
+
+    select {
+    case <-done:
+    case <-time.After(3 * time.Second):
+        t.Fatal("runPostStartupTasks dengan AutoStartServices=true mengalami deadlock opMu")
+    }
+}
+
+func TestAppSkipMySQLOnStartAllAndOnDemandAdminer(t *testing.T) {
+    runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+    app := newAppWithRuntimeRoot(runtimeRoot)
+
+    resAll, err := app.StartAllServices()
+    if err != nil {
+        t.Fatalf("StartAllServices default gagal: %v", err)
+    }
+    if len(resAll.Warnings) != 3 {
+        t.Fatalf("default StartAllServices tanpa binary harus punya 3 warning, dapat %d: %+v", len(resAll.Warnings), resAll.Warnings)
+    }
+
+    app.stateMu.Lock()
+    app.cfg.SkipMySQLOnStartAll = true
+    app.stateMu.Unlock()
+
+    resSkipped, err := app.StartAllServices()
+    if err != nil {
+        t.Fatalf("StartAllServices dengan SkipMySQLOnStartAll=true gagal: %v", err)
+    }
+    if len(resSkipped.Warnings) != 2 {
+        t.Fatalf("StartAllServices skip MySQL harus punya 2 warning (PHP & Nginx), dapat %d: %+v", len(resSkipped.Warnings), resSkipped.Warnings)
+    }
+    for _, w := range resSkipped.Warnings {
+        if strings.Contains(w, "MySQL") {
+            t.Fatalf("slotWarnings tidak boleh berisi MySQL saat SkipMySQLOnStartAll aktif: %+v", resSkipped.Warnings)
+        }
+    }
+
+    okSkip := formatStartAllResult(2, nil, true)
+    if !okSkip.Success || !strings.Contains(okSkip.Message, "on-demand") {
+        t.Fatalf("formatStartAllResult skip MySQL harus Success=true & menyebut on-demand: %+v", okSkip)
+    }
+
+    if err := app.StartService("mysql"); err == nil {
+        t.Fatal("StartService(\"mysql\") tetap harus mencoba menyalakan MySQL secara individual meski SkipMySQLOnStartAll aktif")
+    }
+
+    // Uji OpenAdminer dengan adminer.php stub dan MySQL belum terpasang -> warning jelas & tetap buka db.test tanpa deadlock.
+    adminerDir := filepath.Join(app.paths.BinDir, "adminer")
+    if err := os.MkdirAll(adminerDir, 0o755); err != nil {
+        t.Fatalf("gagal membuat direktori adminer uji: %v", err)
+    }
+    if err := os.WriteFile(filepath.Join(adminerDir, "adminer.php"), []byte("<?php echo 'ok';"), 0o644); err != nil {
+        t.Fatalf("gagal menulis adminer.php uji: %v", err)
+    }
+
+    var openedURL string
+    app.stateMu.Lock()
+    app.hostsHelperPath = filepath.Join(app.paths.BinDir, "havenamp-hosts.exe")
+    app.runHostsHelper = func(context.Context, string, string, []string) error {
+        return vhost.ErrUACCancelled
+    }
+    app.openURLFn = func(_ context.Context, url string) error {
+        openedURL = url
+        return nil
+    }
+    app.stateMu.Unlock()
+
+    adminerRes, err := app.OpenAdminer()
+    if err != nil {
+        t.Fatalf("OpenAdminer gagal: %v", err)
+    }
+    if openedURL != "http://db.test" {
+        t.Fatalf("OpenAdminer URL = %q, harap http://db.test", openedURL)
+    }
+    hasMySQLWarn := false
+    for _, w := range adminerRes.Warnings {
+        if strings.Contains(w, "MySQL") {
+            hasMySQLWarn = true
+            break
+        }
+    }
+    if !hasMySQLWarn {
+        t.Fatalf("OpenAdminer harus memberi warning MySQL bila binary MySQL belum terpasang: %+v", adminerRes.Warnings)
+    }
+}

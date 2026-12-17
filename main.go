@@ -42,19 +42,22 @@ func main() {
     app := NewApp()
     app.setTrayIcon(trayIconICO)
     configureWebView2LaunchArgs(app.currentConfig(), os.Getenv, os.Setenv)
+    startHidden := app.initialStartHidden()
 
     err := wails.Run(&options.App{
-        Title:     "HavenAMP - Lingkungan Pengembangan Lokal",
-        Width:     1160,
-        Height:    740,
-        MinWidth:  940,
-        MinHeight: 620,
+        Title:       "HavenAMP - Lingkungan Pengembangan Lokal",
+        Width:       1160,
+        Height:      740,
+        MinWidth:    940,
+        MinHeight:   620,
+        StartHidden: startHidden,
         AssetServer: &assetserver.Options{
             Assets:  assets,
             Handler: app.backgroundMediaHandler(nil),
         },
         BackgroundColour: &options.RGBA{R: 15, G: 23, B: 42, A: 1},
         OnStartup:        app.startup,
+        OnDomReady:       app.onDomReady,
         OnBeforeClose:    app.beforeClose,
         OnShutdown:       app.shutdown,
         SingleInstanceLock: &options.SingleInstanceLock{

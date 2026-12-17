@@ -55,9 +55,12 @@ type AppConfig struct {
     Ports             PortsConfig       `json:"ports"`
     PHPPoolWorkers    int         `json:"phpPoolWorkers"`
     MemoryProfile     string      `json:"memoryProfile,omitempty"`
-    SyncUserPath      bool        `json:"syncUserPath"`
-    MinimizeToTray    bool        `json:"minimizeToTray"`
-    ShareProvider     string      `json:"shareProvider"`
+    SyncUserPath        bool        `json:"syncUserPath"`
+    MinimizeToTray      bool        `json:"minimizeToTray"`
+    StartMinimized      bool        `json:"startMinimized,omitempty"`
+    AutoStartServices   bool        `json:"autoStartServices,omitempty"`
+    SkipMySQLOnStartAll bool        `json:"skipMysqlOnStartAll,omitempty"`
+    ShareProvider       string      `json:"shareProvider"`
     ngrokAuthToken    string
 }
 
