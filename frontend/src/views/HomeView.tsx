@@ -460,7 +460,7 @@ export const HomeView = memo(function HomeView({
           )}
         </section>
 
-        <section className="panel">
+        <section className="panel system-health-panel">
           <div className="panel-header">
             <h3 className="panel-title">System Health</h3>
             <button
@@ -474,26 +474,26 @@ export const HomeView = memo(function HomeView({
 
           <div className="kv-list">
             <div className="kv-row">
-              <span>Auto-SSL CA</span>
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <span className="kv-key">Auto-SSL CA</span>
+              <span className="kv-val kv-status">
                 <span className={`dot ${sslDotClass}`} />
-                {sslLabel}
+                <span>{sslLabel}</span>
               </span>
             </div>
             <div className="kv-row">
-              <span>Hosts Helper</span>
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <span className="kv-key">Hosts Helper</span>
+              <span className="kv-val kv-status">
                 <span className={`dot ${helperAvailable ? "dot-ok" : "dot-warn"}`} />
-                {helperAvailable ? "Available" : "Missing"}
+                <span>{helperAvailable ? "Available" : "Missing"}</span>
               </span>
             </div>
             <div className="kv-row">
-              <span>Tunnel</span>
-              <span>{tunnelSummary}</span>
+              <span className="kv-key">Tunnel</span>
+              <span className="kv-val">{tunnelSummary}</span>
             </div>
             <div className="kv-row">
-              <span>Ports</span>
-              <span className="mono">
+              <span className="kv-key">Ports</span>
+              <span className="kv-val mono">
                 {ports
                   ? `${ports.http} / ${ports.https} / ${ports.mysql} (PHP ${ports.phpCgiBase})`
                   : "—"}

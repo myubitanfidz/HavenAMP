@@ -953,212 +953,205 @@ export const ProjectsView = memo(function ProjectsView({
 
               return (
                 <div className="row-item project-item" key={project.id}>
-                  <div className="project-item-header">
-                    <div className="project-item-info">
-                      <div className="project-item-title-row">
-                        <span
-                          className="mono scrollable-mono"
-                          style={{ fontWeight: 600 }}
-                          title={`${project.sslEnabled ? "https://" : "http://"}${project.domain}`}
-                        >
-                          {project.sslEnabled ? "https://" : "http://"}
-                          {project.domain}
-                        </span>
-                        <span className={`pill ${project.sslEnabled ? "pill-ok" : "pill-muted"}`}>
-                          {project.sslEnabled ? "HTTPS" : "HTTP"}
-                        </span>
-                        <span className="pill pill-muted">{project.framework}</span>
-                        {phpVersions.length > 0 && (
-                          <span
-                            className={`pill mono ${
-                              phpStatus.missingOverride
-                                ? "pill-warn"
-                                : phpStatus.running
-                                  ? "pill-ok"
-                                  : "pill-muted"
-                            }`}
-                            title={
-                              phpStatus.missingOverride
-                                ? `Versi PHP override ${phpStatus.selection} tidak ditemukan`
-                                : `${phpStatus.effectiveLabel} · FastCGI ${phpStatus.endpoint} (${
-                                    phpStatus.mode === "global" ? "mengikuti Global" : "override domain"
-                                  })`
-                            }
-                          >
-                            <span
-                              className={`dot ${
-                                phpStatus.running && !phpStatus.missingOverride ? "dot-ok" : "dot-off"
-                              }`}
-                            />
-                            {phpStatus.effectiveLabel} · {phpStatus.endpoint}
-                          </span>
-                        )}
-                      </div>
-
-                      <div
-                        className="mono muted scrollable-mono"
-                        style={{ fontSize: 12 }}
-                        title={project.rootPath}
+                  <div className="project-item-title-row">
+                    <span
+                      className="mono project-domain"
+                      title={`${project.sslEnabled ? "https://" : "http://"}${project.domain}`}
+                    >
+                      {project.sslEnabled ? "https://" : "http://"}
+                      {project.domain}
+                    </span>
+                    <span className={`pill ${project.sslEnabled ? "pill-ok" : "pill-muted"}`}>
+                      {project.sslEnabled ? "HTTPS" : "HTTP"}
+                    </span>
+                    <span className="pill pill-muted">{project.framework}</span>
+                    {phpVersions.length > 0 && (
+                      <span
+                        className={`pill mono ${
+                          phpStatus.missingOverride
+                            ? "pill-warn"
+                            : phpStatus.running
+                              ? "pill-ok"
+                              : "pill-muted"
+                        }`}
+                        title={
+                          phpStatus.missingOverride
+                            ? `Versi PHP override ${phpStatus.selection} tidak ditemukan`
+                            : `${phpStatus.effectiveLabel} · FastCGI ${phpStatus.endpoint} (${
+                                phpStatus.mode === "global" ? "mengikuti Global" : "override domain"
+                              })`
+                        }
                       >
-                        {project.rootPath}
-                      </div>
-
-                      <div className="project-path-row muted">
-                        <span style={{ flexShrink: 0 }}>Document root:</span>
                         <span
-                          className="mono subtle scrollable-mono"
-                          title={project.documentRoot}
-                        >
-                          {project.documentRoot}
-                        </span>
-                      </div>
+                          className={`dot ${
+                            phpStatus.running && !phpStatus.missingOverride ? "dot-ok" : "dot-off"
+                          }`}
+                        />
+                        {phpStatus.effectiveLabel} · {phpStatus.endpoint}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="project-item-paths">
+                    <div className="mono muted project-path-text" title={project.rootPath}>
+                      {project.rootPath}
                     </div>
 
-                    <div className="btn-row project-item-actions">
-                      {phpVersions.length > 0 && (
-                        <select
-                          className="input-select input-select-sm mono project-php-select"
-                          aria-label={`Versi PHP untuk ${project.domain}`}
-                          title="Pilih versi PHP untuk domain ini"
-                          value={phpStatus.selection}
-                          disabled={isBusy}
-                          onChange={(e) =>
-                            void handleChangeProjectPHPVersion(project, e.target.value)
-                          }
-                        >
-                          <option value={PHP_VERSION_GLOBAL}>
-                            Global (
-                            {globalPHPInfo ? formatPHPVersionLabel(globalPHPInfo) : "Default"})
+                    <div className="project-path-row muted">
+                      <span className="project-path-label">Document root:</span>
+                      <span
+                        className="mono subtle project-path-text"
+                        title={project.documentRoot}
+                      >
+                        {project.documentRoot}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="btn-row project-item-actions">
+                    {phpVersions.length > 0 && (
+                      <select
+                        className="input-select input-select-sm mono project-php-select"
+                        aria-label={`Versi PHP untuk ${project.domain}`}
+                        title="Pilih versi PHP untuk domain ini"
+                        value={phpStatus.selection}
+                        disabled={isBusy}
+                        onChange={(e) =>
+                          void handleChangeProjectPHPVersion(project, e.target.value)
+                        }
+                      >
+                        <option value={PHP_VERSION_GLOBAL}>
+                          Global (
+                          {globalPHPInfo ? formatPHPVersionLabel(globalPHPInfo) : "Default"})
+                        </option>
+                        {phpVersions.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {formatPHPVersionLabel(v)} ({formatFastCGIEndpoint(v.port)})
                           </option>
-                          {phpVersions.map((v) => (
-                            <option key={v.id} value={v.id}>
-                              {formatPHPVersionLabel(v)} ({formatFastCGIEndpoint(v.port)})
-                            </option>
-                          ))}
-                          {phpStatus.missingOverride && (
-                            <option value={phpStatus.selection}>
-                              {phpStatus.selection} (Tidak ada)
-                            </option>
-                          )}
-                        </select>
-                      )}
-                      {changingPHP && <span className="diag-spinner" aria-hidden="true" />}
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-primary"
-                        onClick={() =>
-                          havenampApi
-                            .OpenProjectInBrowser(project.domain)
-                            .catch((err) => onNotify("err", formatError(err)))
-                        }
+                        ))}
+                        {phpStatus.missingOverride && (
+                          <option value={phpStatus.selection}>
+                            {phpStatus.selection} (Tidak ada)
+                          </option>
+                        )}
+                      </select>
+                    )}
+                    {changingPHP && <span className="diag-spinner" aria-hidden="true" />}
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      onClick={() =>
+                        havenampApi
+                          .OpenProjectInBrowser(project.domain)
+                          .catch((err) => onNotify("err", formatError(err)))
+                      }
+                    >
+                      Open
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${activeTunnel ? "btn-danger-ghost" : "btn-success"}`}
+                      disabled={isBusy || (!activeTunnel && !selectedProviderReady)}
+                      title={!activeTunnel ? shareDisabledReason : undefined}
+                      onClick={() => void handleToggleShare(project)}
+                    >
+                      {sharingThis
+                        ? activeTunnel
+                          ? "Stopping..."
+                          : "Starting..."
+                        : activeTunnel
+                          ? "Stop Share"
+                          : "Share"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      disabled={isBusy}
+                      onClick={() => handleToggleSSL(project)}
+                    >
+                      {project.sslEnabled ? "Disable HTTPS" : "Enable HTTPS"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={() =>
+                        havenampApi
+                          .OpenFolderInExplorer(project.rootPath)
+                          .catch((err) => onNotify("err", formatError(err)))
+                      }
+                    >
+                      Folder
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost btn-icon-compact"
+                      title="Buka Terminal di Folder Proyek"
+                      aria-label={`Buka Terminal untuk ${project.domain}`}
+                      onClick={() =>
+                        havenampApi
+                          .OpenProjectTerminal(project.rootPath)
+                          .catch((err) => onNotify("err", formatError(err)))
+                      }
+                    >
+                      <svg
+                        width="14"
+                        height="14"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.5"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
                       >
-                        Open
-                      </button>
-                      <button
-                        type="button"
-                        className={`btn btn-sm ${activeTunnel ? "btn-danger-ghost" : "btn-success"}`}
-                        disabled={isBusy || (!activeTunnel && !selectedProviderReady)}
-                        title={!activeTunnel ? shareDisabledReason : undefined}
-                        onClick={() => void handleToggleShare(project)}
+                        <rect x="1.5" y="2.5" width="13" height="11" rx="2" />
+                        <path d="M4.5 6.2 6.8 8 4.5 9.8" />
+                        <path d="M8.5 10h3" />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost btn-icon-compact"
+                      title="Buka di VS Code"
+                      aria-label={`Buka ${project.domain} di VS Code`}
+                      onClick={() =>
+                        havenampApi
+                          .OpenProjectInVSCode(project.rootPath)
+                          .catch((err) => onNotify("err", formatError(err)))
+                      }
+                    >
+                      <svg
+                        width="14"
+                        height="14"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.5"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
                       >
-                        {sharingThis
-                          ? activeTunnel
-                            ? "Stopping..."
-                            : "Starting..."
-                          : activeTunnel
-                            ? "Stop Share"
-                            : "Share"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-ghost"
-                        disabled={isBusy}
-                        onClick={() => handleToggleSSL(project)}
-                      >
-                        {project.sslEnabled ? "Disable HTTPS" : "Enable HTTPS"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-ghost"
-                        onClick={() =>
-                          havenampApi
-                            .OpenFolderInExplorer(project.rootPath)
-                            .catch((err) => onNotify("err", formatError(err)))
-                        }
-                      >
-                        Folder
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-ghost btn-icon-compact"
-                        title="Buka Terminal di Folder Proyek"
-                        aria-label={`Buka Terminal untuk ${project.domain}`}
-                        onClick={() =>
-                          havenampApi
-                            .OpenProjectTerminal(project.rootPath)
-                            .catch((err) => onNotify("err", formatError(err)))
-                        }
-                      >
-                        <svg
-                          width="14"
-                          height="14"
-                          viewBox="0 0 16 16"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="1.5"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          aria-hidden="true"
-                        >
-                          <rect x="1.5" y="2.5" width="13" height="11" rx="2" />
-                          <path d="M4.5 6.2 6.8 8 4.5 9.8" />
-                          <path d="M8.5 10h3" />
-                        </svg>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-ghost btn-icon-compact"
-                        title="Buka di VS Code"
-                        aria-label={`Buka ${project.domain} di VS Code`}
-                        onClick={() =>
-                          havenampApi
-                            .OpenProjectInVSCode(project.rootPath)
-                            .catch((err) => onNotify("err", formatError(err)))
-                        }
-                      >
-                        <svg
-                          width="14"
-                          height="14"
-                          viewBox="0 0 16 16"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="1.5"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          aria-hidden="true"
-                        >
-                          <path d="M5.5 4.5 2 8l3.5 3.5" />
-                          <path d="M10.5 4.5 14 8l-3.5 3.5" />
-                          <path d="M9 3.5 7 12.5" />
-                        </svg>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-ghost"
-                        disabled={isBusy}
-                        onClick={() => handleRelocate(project)}
-                      >
-                        Relocate
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-danger-ghost"
-                        disabled={isBusy}
-                        onClick={() => handleRemove(project)}
-                      >
-                        Remove
-                      </button>
-                    </div>
+                        <path d="M5.5 4.5 2 8l3.5 3.5" />
+                        <path d="M10.5 4.5 14 8l-3.5 3.5" />
+                        <path d="M9 3.5 7 12.5" />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      disabled={isBusy}
+                      onClick={() => handleRelocate(project)}
+                    >
+                      Relocate
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-danger-ghost"
+                      disabled={isBusy}
+                      onClick={() => handleRemove(project)}
+                    >
+                      Remove
+                    </button>
                   </div>
 
                   {activeTunnel && (
