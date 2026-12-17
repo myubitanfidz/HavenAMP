@@ -16,6 +16,7 @@ import (
     "path/filepath"
     "strings"
     "sync"
+    "sync/atomic"
     "testing"
     "time"
 
@@ -926,4 +927,155 @@ func TestAppWindowVisibilityAndSessionLockMatrix(t *testing.T) {
     }
     wg.Wait()
     _ = takeEvents()
+}
+
+func TestAppBeforeCloseTrimsUIWorkingSetWithCooldown(t *testing.T) {
+    var hideCalls atomic.Int32
+    var trimCalls atomic.Int32
+    trimmedPIDs := make(chan int, 8)
+
+    app := &App{
+        ctx:          context.Background(),
+        cfg:          config.AppConfig{MinimizeToTray: true},
+        tray:         &sys.Tray{},
+        emitEventFn:  func(context.Context, string, ...any) {},
+        windowHideFn: func(context.Context) { hideCalls.Add(1) },
+        trimUIWorkingSetFn: func(rootPID int) int {
+            trimCalls.Add(1)
+            trimmedPIDs <- rootPID
+            return 1
+        },
+    }
+
+    if !app.beforeClose(context.Background()) {
+        t.Fatalf("beforeClose dengan MinimizeToTray=true seharusnya mengembalikan true")
+    }
+    if hideCalls.Load() != 1 {
+        t.Fatalf("windowHideFn seharusnya dipanggil 1 kali, dapat %d", hideCalls.Load())
+    }
+
+    select {
+    case pid := <-trimmedPIDs:
+        if pid != os.Getpid() {
+            t.Fatalf("trimUIWorkingSetFn menerima PID %d, harap %d", pid, os.Getpid())
+        }
+    case <-time.After(2 * time.Second):
+        t.Fatal("trimUIWorkingSetAsync tidak terpanggil dalam 2 detik")
+    }
+    if trimCalls.Load() != 1 {
+        t.Fatalf("trimCalls = %d, harap 1", trimCalls.Load())
+    }
+
+    // Panggilan ulang < 30s harus tetap menyembunyikan jendela tapi menahan trim (debounce).
+    if !app.beforeClose(context.Background()) {
+        t.Fatalf("beforeClose kedua seharusnya tetap mengembalikan true")
+    }
+    if hideCalls.Load() != 2 {
+        t.Fatalf("windowHideFn seharusnya dipanggil 2 kali, dapat %d", hideCalls.Load())
+    }
+    time.Sleep(50 * time.Millisecond)
+    if trimCalls.Load() != 1 {
+        t.Fatalf("debounce cooldown gagal: trimCalls = %d, harap tetap 1", trimCalls.Load())
+    }
+
+    // Simulasikan cooldown > 30s telah lewat dan uji balapan konkuren (-race).
+    app.stateMu.Lock()
+    app.lastUITrimAt = time.Now().Add(-(uiTrimCooldown + time.Second))
+    app.stateMu.Unlock()
+
+    const callers = 8
+    var scheduled atomic.Int32
+    var wg sync.WaitGroup
+    gate := make(chan struct{})
+    wg.Add(callers)
+    for i := 0; i < callers; i++ {
+        go func() {
+            defer wg.Done()
+            <-gate
+            if app.trimUIWorkingSetAsync() {
+                scheduled.Add(1)
+            }
+        }()
+    }
+    close(gate)
+    wg.Wait()
+
+    if scheduled.Load() != 1 {
+        t.Fatalf("hanya 1 goroutine boleh melewati cooldown secara konkuren, dapat %d", scheduled.Load())
+    }
+    select {
+    case <-trimmedPIDs:
+    case <-time.After(2 * time.Second):
+        t.Fatal("trimUIWorkingSetAsync konkuren tidak menjalankan trim")
+    }
+    if trimCalls.Load() != 2 {
+        t.Fatalf("total trimCalls = %d, harap 2", trimCalls.Load())
+    }
+
+    app.quitting.Store(true)
+    app.stateMu.Lock()
+    app.lastUITrimAt = time.Time{}
+    app.stateMu.Unlock()
+    if app.trimUIWorkingSetAsync() {
+        t.Fatal("trimUIWorkingSetAsync seharusnya tidak berjalan saat aplikasi sedang quitting")
+    }
+}
+
+func TestConfigureWebView2LaunchArgs(t *testing.T) {
+    t.Run("balanced profile does not touch env", func(t *testing.T) {
+        setenvCalled := false
+        cfg := config.DefaultAppConfig()
+        cfg.MemoryProfile = config.MemoryProfileBalanced
+
+        applied := configureWebView2LaunchArgs(
+            cfg,
+            func(string) string { return "" },
+            func(string, string) error {
+                setenvCalled = true
+                return nil
+            },
+        )
+        if applied || setenvCalled {
+            t.Fatalf("mode balanced tidak boleh mengubah env: applied=%v called=%v", applied, setenvCalled)
+        }
+    })
+
+    t.Run("low profile sets default flags when env empty", func(t *testing.T) {
+        var gotKey, gotVal string
+        cfg := config.DefaultAppConfig()
+        cfg.MemoryProfile = config.MemoryProfileLow
+
+        applied := configureWebView2LaunchArgs(
+            cfg,
+            func(string) string { return "   " },
+            func(k, v string) error {
+                gotKey, gotVal = k, v
+                return nil
+            },
+        )
+        if !applied {
+            t.Fatal("mode low dengan env kosong seharusnya mengatur WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+        }
+        if gotKey != webView2AdditionalBrowserArgsEnv || gotVal != lowMemWebView2Args {
+            t.Fatalf("env yang diatur tidak sesuai: %s=%q", gotKey, gotVal)
+        }
+    })
+
+    t.Run("low profile preserves existing user env", func(t *testing.T) {
+        setenvCalled := false
+        cfg := config.DefaultAppConfig()
+        cfg.MemoryProfile = config.MemoryProfileLow
+
+        applied := configureWebView2LaunchArgs(
+            cfg,
+            func(string) string { return "--renderer-process-limit=2" },
+            func(string, string) error {
+                setenvCalled = true
+                return nil
+            },
+        )
+        if applied || setenvCalled {
+            t.Fatalf("mode low tidak boleh menimpa env kustom pengguna: applied=%v called=%v", applied, setenvCalled)
+        }
+    })
 }

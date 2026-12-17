@@ -35,6 +35,7 @@ import (
 const (
     serviceStopTimeout         = 6 * time.Second
     defaultUpdaterCleanupDelay = 5 * time.Second
+    uiTrimCooldown             = 30 * time.Second
 )
 
 // DashboardState merangkum seluruh status inti untuk ditampilkan di menu Beranda.
@@ -84,12 +85,15 @@ type App struct {
     shareMgr        *share.Manager
     appearanceMgr   *appearance.Manager
     tray                *sys.Tray
-    windowHidden        bool
-    sessionLocked       bool
+    windowHidden         bool
+    sessionLocked        bool
     lastVisibilityHidden bool
-    quitting            atomic.Bool
-    initErr             error
-    emitEventFn         func(ctx context.Context, eventName string, data ...any)
+    lastUITrimAt         time.Time
+    quitting             atomic.Bool
+    initErr              error
+    emitEventFn          func(ctx context.Context, eventName string, data ...any)
+    windowHideFn         func(ctx context.Context)
+    trimUIWorkingSetFn   func(rootPID int) int
     versionCache     *drivers.BinaryVersionCache
     versionWarmMu    sync.Mutex
     globalPHPVersion string
@@ -267,6 +271,7 @@ func (a *App) beforeClose(ctx context.Context) bool {
 
     a.stateMu.Lock()
     shouldHide := a.cfg.MinimizeToTray && a.tray != nil
+    hideFn := a.windowHideFn
     if shouldHide {
         if a.ctx == nil {
             a.ctx = ctx
@@ -277,10 +282,49 @@ func (a *App) beforeClose(ctx context.Context) bool {
 
     if shouldHide {
         a.syncWindowVisibility()
-        wailsRuntime.WindowHide(ctx)
+        if hideFn != nil {
+            hideFn(ctx)
+        } else {
+            wailsRuntime.WindowHide(ctx)
+        }
+        a.trimUIWorkingSetAsync()
         return true
     }
     return false
+}
+
+func (a *App) currentConfig() config.AppConfig {
+    a.stateMu.RLock()
+    defer a.stateMu.RUnlock()
+    return a.cfg
+}
+
+func (a *App) trimUIWorkingSetAsync() bool {
+    if a.quitting.Load() {
+        return false
+    }
+
+    now := time.Now()
+    a.stateMu.Lock()
+    if !a.lastUITrimAt.IsZero() && now.Sub(a.lastUITrimAt) < uiTrimCooldown {
+        a.stateMu.Unlock()
+        return false
+    }
+    a.lastUITrimAt = now
+    trimFn := a.trimUIWorkingSetFn
+    a.stateMu.Unlock()
+
+    if trimFn == nil {
+        trimFn = core.TrimUIProcessTreeWorkingSet
+    }
+    rootPID := os.Getpid()
+    go func() {
+        if a.quitting.Load() {
+            return
+        }
+        _ = trimFn(rootPID)
+    }()
+    return true
 }
 
 func (a *App) shutdown(ctx context.Context) {

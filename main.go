@@ -4,11 +4,33 @@ package main
 
 import (
     "embed"
+    "os"
+    "strings"
 
     "github.com/wailsapp/wails/v2"
     "github.com/wailsapp/wails/v2/pkg/options"
     "github.com/wailsapp/wails/v2/pkg/options/assetserver"
+
+    "havenamp/internal/config"
 )
+
+const (
+    webView2AdditionalBrowserArgsEnv = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+    lowMemWebView2Args               = "--disable-features=msSmartScreenProtection --renderer-process-limit=1"
+)
+
+func configureWebView2LaunchArgs(cfg config.AppConfig, getenv func(string) string, setenv func(string, string) error) bool {
+    if !strings.EqualFold(strings.TrimSpace(cfg.MemoryProfile), config.MemoryProfileLow) {
+        return false
+    }
+    if getenv == nil || setenv == nil {
+        return false
+    }
+    if strings.TrimSpace(getenv(webView2AdditionalBrowserArgsEnv)) != "" {
+        return false
+    }
+    return setenv(webView2AdditionalBrowserArgsEnv, lowMemWebView2Args) == nil
+}
 
 //go:embed all:frontend/dist
 var assets embed.FS
@@ -19,6 +41,7 @@ var trayIconICO []byte
 func main() {
     app := NewApp()
     app.setTrayIcon(trayIconICO)
+    configureWebView2LaunchArgs(app.currentConfig(), os.Getenv, os.Setenv)
 
     err := wails.Run(&options.App{
         Title:     "HavenAMP - Lingkungan Pengembangan Lokal",
