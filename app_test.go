@@ -9,6 +9,7 @@ import (
     "crypto/sha256"
     "encoding/hex"
     "encoding/json"
+    "errors"
     "net"
     "net/http"
     "net/http/httptest"
@@ -22,6 +23,7 @@ import (
 
     "havenamp/internal/config"
     "havenamp/internal/drivers"
+    "havenamp/internal/installer"
     "havenamp/internal/project"
     "havenamp/internal/sys"
     "havenamp/internal/updater"
@@ -1492,5 +1494,92 @@ func TestAppMailpitOnDemandLifecycleAndSettings(t *testing.T) {
         resetRes.Config.MailpitStorageMode != config.MailpitStoragePersistent ||
         resetRes.Config.MailpitMaxMessages != config.DefaultMailpitMaxMessages {
         t.Fatalf("ResetDefaultSettings tidak mengembalikan default Mailpit: %+v", resetRes.Config)
+    }
+}
+
+func TestAppMailpitInstallAndReleaseURL(t *testing.T) {
+    runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+    app := newAppWithRuntimeRoot(runtimeRoot)
+
+    if got := app.GetMailpitReleaseURL(); got != installer.MailpitReleasesPageURL {
+        t.Fatalf("GetMailpitReleaseURL() = %q, want %q", got, installer.MailpitReleasesPageURL)
+    }
+
+    fake := &fakeMailpitService{installed: false, port: 8025, pid: 51515}
+    app.stateMu.Lock()
+    app.mailpit = fake
+    expectedDest := app.paths.MailpitBinary()
+    app.installMailpitFn = func(_ context.Context, destBinaryPath string, _ installer.MailpitInstallOptions) (installer.MailpitInstallResult, error) {
+        if destBinaryPath != expectedDest {
+            t.Fatalf("destBinaryPath = %q, want %q", destBinaryPath, expectedDest)
+        }
+        return installer.MailpitInstallResult{
+            Version:    "v1.24.0",
+            BinaryPath: destBinaryPath,
+            ReleaseURL: installer.MailpitReleasesPageURL,
+        }, nil
+    }
+    app.stateMu.Unlock()
+
+    // 1. Instalasi baru saat Mailpit belum berjalan tidak memicu stop/start.
+    res, err := app.InstallMailpit()
+    if err != nil {
+        t.Fatalf("InstallMailpit fresh gagal: %v", err)
+    }
+    if !res.Success || !strings.Contains(res.Message, "v1.24.0") {
+        t.Fatalf("hasil InstallMailpit fresh tidak sesuai: %+v", res)
+    }
+    if fake.stopCalls != 0 || fake.startCalls != 0 {
+        t.Fatalf("instalasi fresh tidak boleh memanggil stop/start: stop=%d start=%d", fake.stopCalls, fake.startCalls)
+    }
+
+    // 2. Pembaruan saat Mailpit aktif wajib stop dulu sebelum instalasi lalu start ulang.
+    fake.installed = true
+    fake.running = true
+    app.stateMu.Lock()
+    app.installMailpitFn = func(_ context.Context, destBinaryPath string, _ installer.MailpitInstallOptions) (installer.MailpitInstallResult, error) {
+        if fake.running || fake.stopCalls != 1 {
+            t.Fatalf("Mailpit harus dihentikan sebelum swap biner: running=%v stopCalls=%d", fake.running, fake.stopCalls)
+        }
+        return installer.MailpitInstallResult{
+            Version:    "v1.24.1",
+            BinaryPath: destBinaryPath,
+        }, nil
+    }
+    app.stateMu.Unlock()
+
+    res2, err := app.InstallMailpit()
+    if err != nil {
+        t.Fatalf("InstallMailpit saat aktif gagal: %v", err)
+    }
+    if !res2.Success || !strings.Contains(res2.Message, "v1.24.1") {
+        t.Fatalf("hasil InstallMailpit upgrade tidak sesuai: %+v", res2)
+    }
+    if !fake.running || fake.stopCalls != 1 || fake.startCalls != 1 {
+        t.Fatalf("Mailpit seharusnya dihentikan lalu dinyalakan ulang: running=%v stop=%d start=%d", fake.running, fake.stopCalls, fake.startCalls)
+    }
+
+    // 3. Propagasi error saat Mailpit mati dan restart otomatis saat error terjadi dalam kondisi aktif.
+    wantErr := errors.New("network failure")
+    fake.running = false
+    app.stateMu.Lock()
+    app.installMailpitFn = func(context.Context, string, installer.MailpitInstallOptions) (installer.MailpitInstallResult, error) {
+        return installer.MailpitInstallResult{}, wantErr
+    }
+    app.stateMu.Unlock()
+
+    if _, err := app.InstallMailpit(); !errors.Is(err, wantErr) {
+        t.Fatalf("InstallMailpit gagal saat mati harus mengembalikan %v, dapat %v", wantErr, err)
+    }
+    if fake.running || fake.startCalls != 1 {
+        t.Fatalf("Mailpit tidak boleh menyala setelah error jika awalnya mati: running=%v start=%d", fake.running, fake.startCalls)
+    }
+
+    fake.running = true
+    if _, err := app.InstallMailpit(); !errors.Is(err, wantErr) {
+        t.Fatalf("InstallMailpit gagal saat aktif harus mengembalikan %v, dapat %v", wantErr, err)
+    }
+    if !fake.running || fake.stopCalls != 2 || fake.startCalls != 2 {
+        t.Fatalf("Mailpit harus dinyalakan kembali bila instalasi gagal saat awalnya aktif: running=%v stop=%d start=%d", fake.running, fake.stopCalls, fake.startCalls)
     }
 }

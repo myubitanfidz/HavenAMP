@@ -23,6 +23,7 @@ import (
     "havenamp/internal/dbbackup"
     "havenamp/internal/diagnostics"
     "havenamp/internal/drivers"
+    "havenamp/internal/installer"
     "havenamp/internal/runtimecontrol"
     "havenamp/internal/setup"
     "havenamp/internal/share"
@@ -111,6 +112,7 @@ type App struct {
     pickBgMediaFn       func(ctx context.Context) (string, error)
     pickDBRestoreFileFn func(ctx context.Context, targetDB string) (string, error)
     dbBackupRunningFn   func() bool
+    installMailpitFn    func(ctx context.Context, destBinaryPath string, opts installer.MailpitInstallOptions) (installer.MailpitInstallResult, error)
     createMu            sync.Mutex
     createCancel        context.CancelFunc
 }
@@ -140,6 +142,7 @@ type appSnapshot struct {
     globalPHPVersion string
     globalPHPPort    int
     runHosts         func(ctx context.Context, helperExePath string, tmpDir string, domains []string) error
+    installMailpitFn func(ctx context.Context, destBinaryPath string, opts installer.MailpitInstallOptions) (installer.MailpitInstallResult, error)
 }
 
 func (a *App) snapshot() (appSnapshot, error) {
@@ -168,6 +171,7 @@ func (a *App) snapshot() (appSnapshot, error) {
         globalPHPVersion: a.globalPHPVersion,
         globalPHPPort:    a.globalPHPPort,
         runHosts:         a.runHostsHelper,
+        installMailpitFn: a.installMailpitFn,
     }, nil
 }
 
@@ -539,6 +543,9 @@ func (a *App) initializeLocked() error {
         return err
     }
     a.mailpit = a.newMailpitDriverLocked()
+    if a.installMailpitFn == nil {
+        a.installMailpitFn = installer.InstallLatestMailpit
+    }
     return nil
 }
 
