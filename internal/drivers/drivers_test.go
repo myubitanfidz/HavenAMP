@@ -9,6 +9,7 @@ import (
     "net"
     "os"
     "path/filepath"
+    "reflect"
     "strings"
     "sync"
     "sync/atomic"
@@ -24,6 +25,7 @@ var (
     _ ServiceDriver = (*NginxDriver)(nil)
     _ ServiceDriver = (*PHPDriver)(nil)
     _ ServiceDriver = (*MySQLDriver)(nil)
+    _ ServiceDriver = (*MailpitDriver)(nil)
 )
 
 func TestNginxDriverInitGeneratesConfigAndSupportFiles(t *testing.T) {
@@ -750,5 +752,223 @@ func TestMySQLDriverRenderConfigMemoryProfiles(t *testing.T) {
         if !strings.Contains(lowCustom, expected) {
             t.Fatalf("low-memory custom override my.ini tidak memuat %q:\n%s", expected, lowCustom)
         }
+    }
+}
+
+func TestMailpitHelperProcess(t *testing.T) {
+    if os.Getenv("HAVENAMP_MAILPIT_HELPER") != "1" {
+        return
+    }
+    var smtpAddr, listenAddr, dbPath string
+    args := os.Args
+    for i := 0; i < len(args); i++ {
+        switch args[i] {
+        case "--smtp":
+            if i+1 < len(args) {
+                smtpAddr = args[i+1]
+            }
+        case "--listen":
+            if i+1 < len(args) {
+                listenAddr = args[i+1]
+            }
+        case "--database":
+            if i+1 < len(args) {
+                dbPath = args[i+1]
+            }
+        }
+    }
+
+    if dbPath != "" {
+        _ = os.MkdirAll(filepath.Dir(dbPath), 0o755)
+        for _, suffix := range []string{"", "-wal", "-shm"} {
+            f, err := os.OpenFile(dbPath+suffix, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
+            if err != nil {
+                os.Exit(2)
+            }
+            _, _ = f.WriteString("locked-db-data")
+            // Sengaja tahan handle terbuka hingga proses dihentikan paksa oleh Stop().
+            defer func(file *os.File) { _ = file.Close() }(f)
+        }
+    }
+
+    smtpLn, err := net.Listen("tcp4", smtpAddr)
+    if err != nil {
+        os.Exit(3)
+    }
+    defer func() { _ = smtpLn.Close() }()
+
+    httpLn, err := net.Listen("tcp4", listenAddr)
+    if err != nil {
+        os.Exit(4)
+    }
+    defer func() { _ = httpLn.Close() }()
+
+    time.Sleep(30 * time.Second)
+}
+
+func freeLocalPortForDriverTest(t *testing.T) int {
+    t.Helper()
+    ln, err := net.Listen("tcp4", "127.0.0.1:0")
+    if err != nil {
+        t.Fatalf("gagal mencari port bebas uji: %v", err)
+    }
+    port := ln.Addr().(*net.TCPAddr).Port
+    _ = ln.Close()
+    return port
+}
+
+func TestMailpitDriverPathsSpecPersistentAndEphemeralCleanup(t *testing.T) {
+    runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+    paths := NewRuntimePaths(runtimeRoot)
+
+    if got, want := paths.MailpitDir(), filepath.Join(paths.BinDir, "mailpit"); got != want {
+        t.Fatalf("MailpitDir = %q, harap %q", got, want)
+    }
+    if got, want := paths.MailpitBinary(), filepath.Join(paths.BinDir, "mailpit", "mailpit.exe"); got != want {
+        t.Fatalf("MailpitBinary = %q, harap %q", got, want)
+    }
+    if got, want := paths.MailpitDataDir(), filepath.Join(paths.DataDir, "mailpit"); got != want {
+        t.Fatalf("MailpitDataDir = %q, harap %q", got, want)
+    }
+    if got, want := paths.MailpitDBPath("persistent"), filepath.Join(paths.MailpitDataDir(), "mailpit.db"); got != want {
+        t.Fatalf("MailpitDBPath(persistent) = %q, harap %q", got, want)
+    }
+    if got, want := paths.MailpitDBPath("ephemeral"), filepath.Join(paths.MailpitDataDir(), "ephemeral.db"); got != want {
+        t.Fatalf("MailpitDBPath(ephemeral) = %q, harap %q", got, want)
+    }
+
+    if err := ensureDirs(paths.MailpitDir(), paths.MailpitDataDir()); err != nil {
+        t.Fatalf("ensureDirs gagal: %v", err)
+    }
+    if err := os.WriteFile(paths.MailpitBinary(), []byte("stub-mailpit"), 0o644); err != nil {
+        t.Fatalf("gagal menulis stub mailpit.exe: %v", err)
+    }
+
+    pm, err := core.NewProcessManager(filepath.Join(paths.TmpDir, "pids.json"))
+    if err != nil {
+        t.Fatalf("NewProcessManager: %v", err)
+    }
+
+    smtpPort := freeLocalPortForDriverTest(t)
+    httpPort := freeLocalPortForDriverTest(t)
+    for httpPort == smtpPort {
+        httpPort = freeLocalPortForDriverTest(t)
+    }
+
+    persistDrv := NewMailpitDriver(pm, MailpitConfig{
+        Paths:       paths,
+        SMTPPort:    smtpPort,
+        HTTPPort:    httpPort,
+        StorageMode: "persistent",
+        MaxMessages: 750,
+    })
+
+    if persistDrv.ID() != "mailpit" || persistDrv.DisplayName() != "Mailpit" || persistDrv.Name() != "Mailpit" {
+        t.Fatalf("identitas MailpitDriver tidak sesuai: id=%q display=%q name=%q", persistDrv.ID(), persistDrv.DisplayName(), persistDrv.Name())
+    }
+    if !persistDrv.IsInstalled() || persistDrv.BinaryPath() != paths.MailpitBinary() {
+        t.Fatalf("IsInstalled/BinaryPath tidak sesuai: installed=%v path=%q", persistDrv.IsInstalled(), persistDrv.BinaryPath())
+    }
+    if !reflect.DeepEqual(persistDrv.Ports(), []int{smtpPort, httpPort}) {
+        t.Fatalf("Ports() = %v, harap [%d %d]", persistDrv.Ports(), smtpPort, httpPort)
+    }
+
+    spec := persistDrv.defaultProcessSpec()
+    wantArgs := []string{
+        "--smtp", fmt.Sprintf("127.0.0.1:%d", smtpPort),
+        "--listen", fmt.Sprintf("127.0.0.1:%d", httpPort),
+        "--database", paths.MailpitDBPath("persistent"),
+        "--max", "750",
+        "--disable-version-check",
+    }
+    if spec.ID != "mailpit" || spec.BinaryPath != paths.MailpitBinary() || !reflect.DeepEqual(spec.Args, wantArgs) {
+        t.Fatalf("defaultProcessSpec persistent tidak sesuai:\ngot=%+v\nwantArgs=%v", spec, wantArgs)
+    }
+
+    exeSelf, err := os.Executable()
+    if err != nil {
+        t.Fatalf("os.Executable: %v", err)
+    }
+    hookWithHelper := func(drv *MailpitDriver) {
+        rawSpec := drv.defaultProcessSpec()
+        drv.buildSpec = func() core.ProcessSpec {
+            args := append([]string{"-test.run=^TestMailpitHelperProcess$", "--"}, rawSpec.Args...)
+            return core.ProcessSpec{
+                ID:         rawSpec.ID,
+                BinaryPath: exeSelf,
+                Args:       args,
+                WorkDir:    rawSpec.WorkDir,
+                Env:        []string{"HAVENAMP_MAILPIT_HELPER=1"},
+                LogPath:    rawSpec.LogPath,
+            }
+        }
+    }
+
+    hookWithHelper(persistDrv)
+    t.Cleanup(func() { _ = persistDrv.Stop() })
+
+    if err := persistDrv.Start(); err != nil {
+        t.Fatalf("persistent Start() gagal: %v", err)
+    }
+    st := persistDrv.Status()
+    if !st.Running || st.Port != httpPort || len(st.PIDs) != 1 {
+        t.Fatalf("status Mailpit persistent aktif tidak sesuai: %+v", st)
+    }
+    if err := persistDrv.Stop(); err != nil {
+        t.Fatalf("persistent Stop() gagal: %v", err)
+    }
+    if persistDrv.Status().Running {
+        t.Fatalf("Mailpit seharusnya berhenti setelah Stop()")
+    }
+    persistDB := paths.MailpitDBPath("persistent")
+    if !fileExists(persistDB) {
+        t.Fatalf("mode persistent harus mempertahankan %s setelah Stop()", persistDB)
+    }
+
+    // Siapkan sisa file ephemeral pasca-crash sebelum menyalakan mode ephemeral.
+    ephemDB := paths.MailpitDBPath("ephemeral")
+    for _, stale := range []string{ephemDB, ephemDB + "-wal", ephemDB + "-shm"} {
+        if err := os.WriteFile(stale, []byte("stale-crash-data"), 0o644); err != nil {
+            t.Fatalf("gagal membuat file sisa crash %s: %v", stale, err)
+        }
+    }
+
+    ephemDrv := NewMailpitDriver(pm, MailpitConfig{
+        Paths:       paths,
+        SMTPPort:    smtpPort,
+        HTTPPort:    httpPort,
+        StorageMode: "ephemeral",
+        MaxMessages: 300,
+    })
+    ephemSpec := ephemDrv.defaultProcessSpec()
+    if ephemSpec.Args[5] != ephemDB || ephemSpec.Args[7] != "300" {
+        t.Fatalf("argumen ephemeral tidak sesuai: %v", ephemSpec.Args)
+    }
+
+    // Mode ephemeral harus menghapus sisa file crash saat Start(), dan proses baru tidak membaca data lama.
+    hookWithHelper(ephemDrv)
+    t.Cleanup(func() { _ = ephemDrv.Stop() })
+
+    if err := ephemDrv.Start(); err != nil {
+        t.Fatalf("ephemeral Start() gagal: %v", err)
+    }
+    contentDuringRun, err := os.ReadFile(ephemDB)
+    if err != nil {
+        t.Fatalf("gagal membaca ephemeral.db saat berjalan: %v", err)
+    }
+    if strings.Contains(string(contentDuringRun), "stale-crash-data") {
+        t.Fatalf("ephemeral Start() tidak membersihkan file sisa crash sebelumnya: %q", string(contentDuringRun))
+    }
+
+    if err := ephemDrv.Stop(); err != nil {
+        t.Fatalf("ephemeral Stop() gagal: %v", err)
+    }
+    for _, gone := range []string{ephemDB, ephemDB + "-wal", ephemDB + "-shm"} {
+        if _, statErr := os.Stat(gone); !os.IsNotExist(statErr) {
+            t.Fatalf("ephemeral Stop() harus menghapus %s (statErr=%v)", gone, statErr)
+        }
+    }
+    if !fileExists(persistDB) {
+        t.Fatalf("mode ephemeral tidak boleh menghapus mailpit.db milik mode persistent")
     }
 }

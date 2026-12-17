@@ -96,6 +96,18 @@ func (p RuntimePaths) MySQLConfFile() string    { return filepath.Join(p.MySQLCo
 func (p RuntimePaths) MySQLDataDir() string     { return filepath.Join(p.DataDir, "mysql") }
 func (p RuntimePaths) MySQLTmpDir() string      { return filepath.Join(p.TmpDir, "mysql") }
 
+func (p RuntimePaths) MailpitDir() string     { return filepath.Join(p.BinDir, "mailpit") }
+func (p RuntimePaths) MailpitBinary() string  { return filepath.Join(p.MailpitDir(), "mailpit.exe") }
+func (p RuntimePaths) MailpitDataDir() string { return filepath.Join(p.DataDir, "mailpit") }
+
+// MailpitDBPath mengembalikan lokasi database SQLite Mailpit sesuai mode penyimpanan aktif.
+func (p RuntimePaths) MailpitDBPath(storageMode string) string {
+    if strings.EqualFold(strings.TrimSpace(storageMode), mailpitStorageEphemeral) {
+        return filepath.Join(p.MailpitDataDir(), "ephemeral.db")
+    }
+    return filepath.Join(p.MailpitDataDir(), "mailpit.db")
+}
+
 func runHiddenCommand(ctx context.Context, workDir string, binary string, args ...string) (string, error) {
     cmd := exec.CommandContext(ctx, binary, args...)
     cmd.SysProcAttr = &syscall.SysProcAttr{
