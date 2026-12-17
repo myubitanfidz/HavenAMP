@@ -7,6 +7,7 @@ import (
     "net"
     "os"
     "path/filepath"
+    "reflect"
     "sync"
     "testing"
     "time"
@@ -425,5 +426,77 @@ func TestProtectedSystemProcessGuardBlocksCriticalProcesses(t *testing.T) {
 
     if killed != 0 {
         t.Fatalf("killFn tidak boleh pernah dipanggil untuk proses sistem kritis, terhitung %d", killed)
+    }
+}
+
+func TestSelectDescendantPIDsByNameFiltersOnlyUIProcessTree(t *testing.T) {
+    entries := []ProcessSnapshotEntry{
+        {PID: 100, ParentPID: 1, ExeName: "HavenAMP.exe"},
+        {PID: 200, ParentPID: 100, ExeName: "msedgewebview2.exe"},
+        {PID: 201, ParentPID: 200, ExeName: "MSEDGEWEBVIEW2.EXE"},
+        {PID: 202, ParentPID: 201, ExeName: "msedgewebview2.exe"},
+        {PID: 300, ParentPID: 100, ExeName: "mysqld.exe"},
+        {PID: 400, ParentPID: 100, ExeName: "nginx.exe"},
+        {PID: 401, ParentPID: 400, ExeName: "nginx.exe"},
+        {PID: 500, ParentPID: 100, ExeName: "php-cgi.exe"},
+        {PID: 600, ParentPID: 100, ExeName: "cloudflared.exe"},
+        {PID: 700, ParentPID: 100, ExeName: "ngrok.exe"},
+        {PID: 900, ParentPID: 1, ExeName: "other.exe"},
+        {PID: 901, ParentPID: 900, ExeName: "msedgewebview2.exe"},
+    }
+
+    got := SelectDescendantPIDsByName(entries, 100, []string{"msedgewebview2.exe"})
+    want := []int{100, 200, 201, 202}
+    if !reflect.DeepEqual(got, want) {
+        t.Fatalf("SelectDescendantPIDsByName = %v, harap %v", got, want)
+    }
+
+    if empty := SelectDescendantPIDsByName(entries, 0, []string{"msedgewebview2.exe"}); len(empty) != 0 {
+        t.Fatalf("rootPID 0 seharusnya menghasilkan slice kosong, dapat %v", empty)
+    }
+
+    cyclic := []ProcessSnapshotEntry{
+        {PID: 10, ParentPID: 11, ExeName: "msedgewebview2.exe"},
+        {PID: 11, ParentPID: 10, ExeName: "msedgewebview2.exe"},
+    }
+    gotCyclic := SelectDescendantPIDsByName(cyclic, 10, []string{"msedgewebview2.exe"})
+    if !reflect.DeepEqual(gotCyclic, []int{10, 11}) {
+        t.Fatalf("siklus pohon proses tidak ditangani dengan aman: %v", gotCyclic)
+    }
+}
+
+func TestTrimUIProcessTreeWorkingSetNoHandleLeak(t *testing.T) {
+    if got := TrimUIProcessTreeWorkingSet(0); got != 0 {
+        t.Fatalf("TrimUIProcessTreeWorkingSet(0) = %d, harap 0", got)
+    }
+    if got := TrimUIProcessTreeWorkingSet(-1); got != 0 {
+        t.Fatalf("TrimUIProcessTreeWorkingSet(-1) = %d, harap 0", got)
+    }
+
+    selfPID := os.Getpid()
+    if got := TrimUIProcessTreeWorkingSet(selfPID); got < 1 {
+        t.Fatalf("TrimUIProcessTreeWorkingSet(os.Getpid()) = %d, harap >= 1", got)
+    }
+
+    procGetHandleCount := kernel32MemDLL.NewProc("GetProcessHandleCount")
+    curProc := windows.CurrentProcess()
+
+    var before uint32
+    if r, _, _ := procGetHandleCount.Call(uintptr(curProc), uintptr(unsafe.Pointer(&before))); r == 0 {
+        t.Fatalf("GetProcessHandleCount gagal membaca baseline")
+    }
+
+    for i := 0; i < 30; i++ {
+        if got := TrimUIProcessTreeWorkingSet(selfPID); got < 1 {
+            t.Fatalf("iterasi %d TrimUIProcessTreeWorkingSet(selfPID) = %d, harap >= 1", i, got)
+        }
+    }
+
+    var after uint32
+    if r, _, _ := procGetHandleCount.Call(uintptr(curProc), uintptr(unsafe.Pointer(&after))); r == 0 {
+        t.Fatalf("GetProcessHandleCount gagal membaca after")
+    }
+    if after > before+5 {
+        t.Fatalf("terdeteksi kebocoran handle Win32 saat trim: before=%d after=%d", before, after)
     }
 }
