@@ -58,6 +58,20 @@ func TestValidateAppConfig(t *testing.T) {
     if err := Validate(invalidProvider); err == nil {
         t.Fatalf("ShareProvider tidak dikenal seharusnya ditolak oleh Validate")
     }
+
+    for _, okProfile := range []string{"", "balanced", "low", " LOW ", "Balanced"} {
+        c := DefaultAppConfig()
+        c.MemoryProfile = okProfile
+        if err := Validate(c); err != nil {
+            t.Fatalf("MemoryProfile %q seharusnya valid, dapat error: %v", okProfile, err)
+        }
+    }
+
+    invalidProfile := DefaultAppConfig()
+    invalidProfile.MemoryProfile = "ultra"
+    if err := Validate(invalidProfile); err == nil {
+        t.Fatalf("MemoryProfile tidak dikenal seharusnya ditolak oleh Validate")
+    }
 }
 
 func TestSaveLoadRoundTripsShareProviderAndHidesNgrokTokenFromJSONMarshal(t *testing.T) {
@@ -199,5 +213,78 @@ func TestAppVersionSyncedAcrossBuildFiles(t *testing.T) {
     }
     if issMatch[1] != AppVersion {
         t.Fatalf("installer/havenamp.iss AppVersion = %q, harap %q", issMatch[1], AppVersion)
+    }
+}
+
+func TestMemoryProfileBackwardCompatAndEffectivePHPWorkers(t *testing.T) {
+    tmpDir := t.TempDir()
+    legacyPath := filepath.Join(tmpDir, "config", "legacy.json")
+    if err := os.MkdirAll(filepath.Dir(legacyPath), 0o755); err != nil {
+        t.Fatalf("gagal membuat direktori uji: %v", err)
+    }
+    legacyJSON := `{"version":"1.0.0","activeWebServer":"nginx","ports":{"http":80,"https":443,"mysql":3306,"phpCgiBase":9001},"phpPoolWorkers":6}`
+    if err := os.WriteFile(legacyPath, []byte(legacyJSON), 0o600); err != nil {
+        t.Fatalf("gagal menulis legacy.json: %v", err)
+    }
+
+    loaded, err := Load(legacyPath)
+    if err != nil {
+        t.Fatalf("Load legacy.json gagal: %v", err)
+    }
+    if loaded.MemoryProfile != MemoryProfileBalanced {
+        t.Fatalf("legacy app.json tanpa memoryProfile harus normal ke %q, dapat %q", MemoryProfileBalanced, loaded.MemoryProfile)
+    }
+
+    wsPath := filepath.Join(tmpDir, "config", "ws.json")
+    if err := os.WriteFile(wsPath, []byte(`{"memoryProfile":"   "}`), 0o600); err != nil {
+        t.Fatalf("gagal menulis ws.json: %v", err)
+    }
+    loadedWS, err := Load(wsPath)
+    if err != nil {
+        t.Fatalf("Load ws.json gagal: %v", err)
+    }
+    if loadedWS.MemoryProfile != MemoryProfileBalanced {
+        t.Fatalf("memoryProfile whitespace harus normal ke %q, dapat %q", MemoryProfileBalanced, loadedWS.MemoryProfile)
+    }
+
+    lowCfg := DefaultAppConfig()
+    lowCfg.MemoryProfile = "  LOW  "
+    lowCfg.PHPPoolWorkers = 8
+    lowPath := filepath.Join(tmpDir, "config", "low.json")
+    if err := Save(lowPath, lowCfg); err != nil {
+        t.Fatalf("Save lowCfg gagal: %v", err)
+    }
+    loadedLow, err := Load(lowPath)
+    if err != nil {
+        t.Fatalf("Load lowCfg gagal: %v", err)
+    }
+    if loadedLow.MemoryProfile != MemoryProfileLow {
+        t.Fatalf("MemoryProfile setelah Save/Load = %q, harap %q", loadedLow.MemoryProfile, MemoryProfileLow)
+    }
+    if loadedLow.PHPPoolWorkers != 8 {
+        t.Fatalf("PHPPoolWorkers tersimpan tidak boleh tertimpa, dapat %d harap 8", loadedLow.PHPPoolWorkers)
+    }
+
+    // Uji EffectivePHPWorkers untuk batas bawah, batas atas, dan mode low tanpa mutasi.
+    cases := []struct {
+        name string
+        cfg  AppConfig
+        want int
+    }{
+        {name: "clamp-min", cfg: AppConfig{PHPPoolWorkers: 0, MemoryProfile: MemoryProfileBalanced}, want: MinPHPWorkers},
+        {name: "clamp-max", cfg: AppConfig{PHPPoolWorkers: 99, MemoryProfile: MemoryProfileBalanced}, want: MaxPHPWorkers},
+        {name: "balanced-4", cfg: AppConfig{PHPPoolWorkers: 4, MemoryProfile: MemoryProfileBalanced}, want: 4},
+        {name: "low-caps-8", cfg: AppConfig{PHPPoolWorkers: 8, MemoryProfile: " LOW "}, want: LowMemoryMaxPHPWorkers},
+        {name: "low-keeps-1", cfg: AppConfig{PHPPoolWorkers: 1, MemoryProfile: MemoryProfileLow}, want: 1},
+        {name: "low-keeps-2", cfg: AppConfig{PHPPoolWorkers: 2, MemoryProfile: MemoryProfileLow}, want: 2},
+    }
+    for _, tc := range cases {
+        orig := tc.cfg.PHPPoolWorkers
+        if got := EffectivePHPWorkers(tc.cfg); got != tc.want {
+            t.Fatalf("%s: EffectivePHPWorkers = %d, harap %d", tc.name, got, tc.want)
+        }
+        if tc.cfg.PHPPoolWorkers != orig {
+            t.Fatalf("%s: EffectivePHPWorkers mengubah PHPPoolWorkers dari %d ke %d", tc.name, orig, tc.cfg.PHPPoolWorkers)
+        }
     }
 }

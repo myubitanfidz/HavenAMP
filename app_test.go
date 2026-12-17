@@ -19,6 +19,7 @@ import (
     "testing"
     "time"
 
+    "havenamp/internal/config"
     "havenamp/internal/project"
     "havenamp/internal/sys"
     "havenamp/internal/updater"
@@ -219,6 +220,122 @@ func TestAppUpdateSettingsRewritesConfigsAndValidatesPorts(t *testing.T) {
     health, err := app.RunHealthCheck()
     if err != nil || len(health.Items) < 8 {
         t.Fatalf("RunHealthCheck gagal atau tidak lengkap: %+v (%v)", health, err)
+    }
+}
+
+func TestAppUpdateSettingsMemoryProfileRewritesConfigsAndPreservesWorkers(t *testing.T) {
+    baseDir := t.TempDir()
+    runtimeRoot := filepath.Join(baseDir, "runtime")
+
+    for _, dir := range []string{
+        filepath.Join(runtimeRoot, "bin", "nginx"),
+        filepath.Join(runtimeRoot, "bin", "mysql", "bin"),
+        filepath.Join(runtimeRoot, "bin", "adminer"),
+    } {
+        if err := os.MkdirAll(dir, 0o755); err != nil {
+            t.Fatalf("gagal membuat folder stub: %v", err)
+        }
+    }
+    _ = os.WriteFile(filepath.Join(runtimeRoot, "bin", "nginx", "nginx.exe"), []byte("stub"), 0o644)
+    _ = os.WriteFile(filepath.Join(runtimeRoot, "bin", "mysql", "bin", "mysqld.exe"), []byte("stub"), 0o644)
+    _ = os.WriteFile(filepath.Join(runtimeRoot, "bin", "adminer", "adminer.php"), []byte("<?php"), 0o644)
+
+    app := newAppWithRuntimeRoot(runtimeRoot)
+
+    res, err := app.UpdateSettings(SettingsPayload{
+        HTTPPort:       80,
+        HTTPSPort:      443,
+        MySQLPort:      3306,
+        PHPCGIBasePort: 9001,
+        PHPPoolWorkers: 4,
+        MemoryProfile:  config.MemoryProfileLow,
+        SyncUserPath:   true,
+        MinimizeToTray: true,
+    })
+    if err != nil {
+        t.Fatalf("UpdateSettings ke low gagal: %v", err)
+    }
+    if res.Config.MemoryProfile != config.MemoryProfileLow {
+        t.Fatalf("MemoryProfile hasil UpdateSettings = %q, harap %q", res.Config.MemoryProfile, config.MemoryProfileLow)
+    }
+    if res.Config.PHPPoolWorkers != 4 {
+        t.Fatalf("PHPPoolWorkers tersimpan tidak boleh tertimpa, dapat %d harap 4", res.Config.PHPPoolWorkers)
+    }
+
+    myIniRaw, err := os.ReadFile(filepath.Join(runtimeRoot, "etc", "mysql", "my.ini"))
+    if err != nil {
+        t.Fatalf("gagal membaca my.ini: %v", err)
+    }
+    myIni := string(myIniRaw)
+    for _, expected := range []string{
+        "innodb_buffer_pool_size=48M",
+        "max_connections=32",
+        "table_open_cache=128",
+        "table_definition_cache=256",
+        "tmp_table_size=32M",
+        "max_heap_table_size=32M",
+        "loose-temptable_max_ram=32M",
+    } {
+        if !strings.Contains(myIni, expected) {
+            t.Fatalf("my.ini mode low tidak memuat %q:\n%s", expected, myIni)
+        }
+    }
+
+    nginxConfRaw, err := os.ReadFile(filepath.Join(runtimeRoot, "etc", "nginx", "nginx.conf"))
+    if err != nil {
+        t.Fatalf("gagal membaca nginx.conf: %v", err)
+    }
+    nginxConf := string(nginxConfRaw)
+    for _, expected := range []string{"server 127.0.0.1:9001", "server 127.0.0.1:9002"} {
+        if !strings.Contains(nginxConf, expected) {
+            t.Fatalf("nginx.conf mode low tidak memuat %q:\n%s", expected, nginxConf)
+        }
+    }
+    for _, forbidden := range []string{"server 127.0.0.1:9003", "server 127.0.0.1:9004"} {
+        if strings.Contains(nginxConf, forbidden) {
+            t.Fatalf("nginx.conf mode low tidak boleh memuat %q:\n%s", forbidden, nginxConf)
+        }
+    }
+
+    // Pemanggil lama tanpa memoryProfile tidak boleh mereset profil aktif.
+    legacyRes, err := app.UpdateSettings(SettingsPayload{
+        HTTPPort:       80,
+        HTTPSPort:      443,
+        MySQLPort:      3306,
+        PHPCGIBasePort: 9001,
+        PHPPoolWorkers: 4,
+        SyncUserPath:   true,
+        MinimizeToTray: true,
+    })
+    if err != nil {
+        t.Fatalf("UpdateSettings tanpa memoryProfile gagal: %v", err)
+    }
+    if legacyRes.Config.MemoryProfile != config.MemoryProfileLow {
+        t.Fatalf("pemanggil tanpa memoryProfile mereset profil menjadi %q", legacyRes.Config.MemoryProfile)
+    }
+
+    // ResetDefaultSettings mengembalikan profil ke balanced dan membuka 4 worker kembali.
+    resetRes, err := app.ResetDefaultSettings()
+    if err != nil {
+        t.Fatalf("ResetDefaultSettings gagal: %v", err)
+    }
+    if resetRes.Config.MemoryProfile != config.MemoryProfileBalanced || resetRes.Config.PHPPoolWorkers != 4 {
+        t.Fatalf("ResetDefaultSettings tidak mengembalikan default: %+v", resetRes.Config)
+    }
+    myIniResetRaw, err := os.ReadFile(filepath.Join(runtimeRoot, "etc", "mysql", "my.ini"))
+    if err != nil {
+        t.Fatalf("gagal membaca my.ini setelah reset: %v", err)
+    }
+    if !strings.Contains(string(myIniResetRaw), "innodb_buffer_pool_size=128M") ||
+        strings.Contains(string(myIniResetRaw), "loose-temptable_max_ram=32M") {
+        t.Fatalf("my.ini setelah reset belum kembali ke balanced:\n%s", string(myIniResetRaw))
+    }
+    nginxResetRaw, err := os.ReadFile(filepath.Join(runtimeRoot, "etc", "nginx", "nginx.conf"))
+    if err != nil {
+        t.Fatalf("gagal membaca nginx.conf setelah reset: %v", err)
+    }
+    if !strings.Contains(string(nginxResetRaw), "server 127.0.0.1:9004") {
+        t.Fatalf("nginx.conf setelah reset belum memulihkan 4 worker:\n%s", string(nginxResetRaw))
     }
 }
 

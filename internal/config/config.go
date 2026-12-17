@@ -23,6 +23,10 @@ const (
     DefaultPHPCGIBase    = 9001
     DefaultPHPWorkers    = 4
 
+    MemoryProfileBalanced  = "balanced"
+    MemoryProfileLow       = "low"
+    LowMemoryMaxPHPWorkers = 2
+
     ProviderCloudflare = "cloudflare"
     ProviderNgrok      = "ngrok"
 
@@ -50,6 +54,7 @@ type AppConfig struct {
     PHPVersionDirs    map[string]string `json:"phpVersionDirs,omitempty"`
     Ports             PortsConfig       `json:"ports"`
     PHPPoolWorkers    int         `json:"phpPoolWorkers"`
+    MemoryProfile     string      `json:"memoryProfile,omitempty"`
     SyncUserPath      bool        `json:"syncUserPath"`
     MinimizeToTray    bool        `json:"minimizeToTray"`
     ShareProvider     string      `json:"shareProvider"`
@@ -90,6 +95,7 @@ func DefaultAppConfig() AppConfig {
             PHPCGIBase: DefaultPHPCGIBase,
         },
         PHPPoolWorkers: DefaultPHPWorkers,
+        MemoryProfile:  MemoryProfileBalanced,
         SyncUserPath:   true,
         MinimizeToTray: true,
         ShareProvider:  ProviderCloudflare,
@@ -148,6 +154,11 @@ func Validate(cfg AppConfig) error {
     provider := strings.ToLower(strings.TrimSpace(cfg.ShareProvider))
     if provider != "" && provider != ProviderCloudflare && provider != ProviderNgrok {
         return fmt.Errorf("penyedia tunnel %q tidak dikenali (gunakan %q atau %q)", cfg.ShareProvider, ProviderCloudflare, ProviderNgrok)
+    }
+
+    profile := strings.ToLower(strings.TrimSpace(cfg.MemoryProfile))
+    if profile != "" && profile != MemoryProfileBalanced && profile != MemoryProfileLow {
+        return fmt.Errorf("profil memori %q tidak dikenali (gunakan %q atau %q)", cfg.MemoryProfile, MemoryProfileBalanced, MemoryProfileLow)
     }
 
     if len(cfg.PHPVersionPorts) > 0 {
@@ -275,8 +286,27 @@ func normalizeDefaults(cfg *AppConfig) {
         cfg.PHPPoolWorkers = DefaultPHPWorkers
     }
     cfg.ActivePHPVersion = strings.TrimSpace(cfg.ActivePHPVersion)
+    cfg.MemoryProfile = strings.ToLower(strings.TrimSpace(cfg.MemoryProfile))
+    if cfg.MemoryProfile == "" {
+        cfg.MemoryProfile = MemoryProfileBalanced
+    }
     cfg.ShareProvider = strings.ToLower(strings.TrimSpace(cfg.ShareProvider))
     if cfg.ShareProvider == "" {
         cfg.ShareProvider = ProviderCloudflare
     }
+}
+
+// EffectivePHPWorkers mengembalikan jumlah worker PHP efektif sesuai profil memori aktif
+// tanpa mengubah nilai cfg.PHPPoolWorkers yang disimpan pengguna.
+func EffectivePHPWorkers(cfg AppConfig) int {
+    workers := cfg.PHPPoolWorkers
+    if workers < MinPHPWorkers {
+        workers = MinPHPWorkers
+    } else if workers > MaxPHPWorkers {
+        workers = MaxPHPWorkers
+    }
+    if strings.EqualFold(strings.TrimSpace(cfg.MemoryProfile), MemoryProfileLow) && workers > LowMemoryMaxPHPWorkers {
+        return LowMemoryMaxPHPWorkers
+    }
+    return workers
 }

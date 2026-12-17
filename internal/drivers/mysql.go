@@ -8,6 +8,7 @@ import (
     "os"
     "path/filepath"
     "strconv"
+    "strings"
     "time"
 
     "havenamp/internal/core"
@@ -18,6 +19,9 @@ const (
     defaultMySQLPort     = 3306
     defaultBufferPool    = "128M"
     defaultMaxConn       = 100
+    lowMemoryBufferPool  = "48M"
+    lowMemoryMaxConn     = 32
+    memoryProfileLow     = "low"
     defaultMySQLInitWait = 2 * time.Minute
     defaultMySQLStart    = 20 * time.Second
     defaultMySQLStop     = 8 * time.Second
@@ -28,6 +32,7 @@ const (
 type MySQLConfig struct {
     Paths          RuntimePaths
     Port           int
+    MemoryProfile  string
     BufferPoolSize string
     MaxConnections int
     InitTimeout    time.Duration
@@ -47,11 +52,21 @@ func NewMySQLDriver(pm *core.ProcessManager, cfg MySQLConfig) *MySQLDriver {
     if cfg.Port <= 0 {
         cfg.Port = defaultMySQLPort
     }
+    cfg.MemoryProfile = strings.ToLower(strings.TrimSpace(cfg.MemoryProfile))
+    lowMem := isLowMemoryProfile(cfg.MemoryProfile)
     if cfg.BufferPoolSize == "" {
-        cfg.BufferPoolSize = defaultBufferPool
+        if lowMem {
+            cfg.BufferPoolSize = lowMemoryBufferPool
+        } else {
+            cfg.BufferPoolSize = defaultBufferPool
+        }
     }
     if cfg.MaxConnections <= 0 {
-        cfg.MaxConnections = defaultMaxConn
+        if lowMem {
+            cfg.MaxConnections = lowMemoryMaxConn
+        } else {
+            cfg.MaxConnections = defaultMaxConn
+        }
     }
     if cfg.InitTimeout <= 0 {
         cfg.InitTimeout = defaultMySQLInitWait
@@ -256,7 +271,40 @@ func (d *MySQLDriver) Status() ServiceStatus {
     }
 }
 
+func isLowMemoryProfile(profile string) bool {
+    return strings.EqualFold(strings.TrimSpace(profile), memoryProfileLow)
+}
+
 func (d *MySQLDriver) renderConfig() string {
+    lowMem := isLowMemoryProfile(d.cfg.MemoryProfile)
+    bufferPool := strings.TrimSpace(d.cfg.BufferPoolSize)
+    if bufferPool == "" {
+        if lowMem {
+            bufferPool = lowMemoryBufferPool
+        } else {
+            bufferPool = defaultBufferPool
+        }
+    }
+    maxConn := d.cfg.MaxConnections
+    if maxConn <= 0 {
+        if lowMem {
+            maxConn = lowMemoryMaxConn
+        } else {
+            maxConn = defaultMaxConn
+        }
+    }
+
+    extra := ""
+    if lowMem {
+        // loose- prefix keeps MariaDB 11.4 startup working while applying temptable cap in MySQL 8.4.
+        extra = `table_open_cache=128
+table_definition_cache=256
+tmp_table_size=32M
+max_heap_table_size=32M
+loose-temptable_max_ram=32M
+`
+    }
+
     return fmt.Sprintf(`[mysqld]
 port=%d
 bind-address=127.0.0.1
@@ -275,14 +323,15 @@ performance_schema=OFF
 skip-log-bin
 mysqlx=0
 innodb_redo_log_capacity=32M
-`,
+%s`,
         d.cfg.Port,
         toForwardSlash(d.cfg.Paths.MySQLDir()),
         toForwardSlash(d.cfg.Paths.MySQLDataDir()),
         toForwardSlash(d.cfg.Paths.MySQLTmpDir()),
         toForwardSlash(d.cfg.Paths.LogsDir),
-        d.cfg.BufferPoolSize,
-        d.cfg.MaxConnections,
+        bufferPool,
+        maxConn,
+        extra,
     )
 }
 

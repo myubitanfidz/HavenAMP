@@ -675,3 +675,80 @@ func TestNginxDriverReloadAndRestartBlockedWhenConfigInvalid(t *testing.T) {
         t.Fatalf("Restart seharusnya tertahan oleh gate TestConfig (*NginxConfigError), dapat: %v", err)
     }
 }
+
+func TestMySQLDriverRenderConfigMemoryProfiles(t *testing.T) {
+    paths := NewRuntimePaths(filepath.Join(t.TempDir(), "runtime"))
+    pm, err := core.NewProcessManager(filepath.Join(paths.TmpDir, "pids.json"))
+    if err != nil {
+        t.Fatalf("NewProcessManager: %v", err)
+    }
+
+    balanced := NewMySQLDriver(pm, MySQLConfig{
+        Paths:         paths,
+        Port:          3306,
+        MemoryProfile: "balanced",
+    }).renderConfig()
+
+    for _, expected := range []string{
+        "innodb_buffer_pool_size=128M",
+        "max_connections=100",
+        "performance_schema=OFF",
+        "skip-log-bin",
+        "mysqlx=0",
+        "innodb_redo_log_capacity=32M",
+    } {
+        if !strings.Contains(balanced, expected) {
+            t.Fatalf("balanced my.ini tidak memuat %q:\n%s", expected, balanced)
+        }
+    }
+    for _, forbidden := range []string{
+        "table_open_cache=128",
+        "loose-temptable_max_ram=32M",
+    } {
+        if strings.Contains(balanced, forbidden) {
+            t.Fatalf("balanced my.ini tidak boleh memuat %q:\n%s", forbidden, balanced)
+        }
+    }
+
+    low := NewMySQLDriver(pm, MySQLConfig{
+        Paths:         paths,
+        Port:          3306,
+        MemoryProfile: "low",
+    }).renderConfig()
+
+    for _, expected := range []string{
+        "innodb_buffer_pool_size=48M",
+        "max_connections=32",
+        "table_open_cache=128",
+        "table_definition_cache=256",
+        "tmp_table_size=32M",
+        "max_heap_table_size=32M",
+        "loose-temptable_max_ram=32M",
+        "performance_schema=OFF",
+        "skip-log-bin",
+        "mysqlx=0",
+        "innodb_redo_log_capacity=32M",
+    } {
+        if !strings.Contains(low, expected) {
+            t.Fatalf("low-memory my.ini tidak memuat %q:\n%s", expected, low)
+        }
+    }
+
+    lowCustom := NewMySQLDriver(pm, MySQLConfig{
+        Paths:          paths,
+        Port:           3306,
+        MemoryProfile:  "low",
+        BufferPoolSize: "64M",
+        MaxConnections: 40,
+    }).renderConfig()
+
+    for _, expected := range []string{
+        "innodb_buffer_pool_size=64M",
+        "max_connections=40",
+        "loose-temptable_max_ram=32M",
+    } {
+        if !strings.Contains(lowCustom, expected) {
+            t.Fatalf("low-memory custom override my.ini tidak memuat %q:\n%s", expected, lowCustom)
+        }
+    }
+}

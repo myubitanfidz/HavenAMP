@@ -6,6 +6,7 @@ import (
     "fmt"
     "os"
     "path/filepath"
+    "strings"
 
     "havenamp/internal/config"
     "havenamp/internal/setup"
@@ -14,13 +15,14 @@ import (
 
 // SettingsPayload membawa nilai pengaturan yang dikirim dari formulir halaman Pengaturan.
 type SettingsPayload struct {
-    HTTPPort       int  `json:"httpPort"`
-    HTTPSPort      int  `json:"httpsPort"`
-    MySQLPort      int  `json:"mysqlPort"`
-    PHPCGIBasePort int  `json:"phpCgiBasePort"`
-    PHPPoolWorkers int  `json:"phpPoolWorkers"`
-    SyncUserPath   bool `json:"syncUserPath"`
-    MinimizeToTray bool `json:"minimizeToTray"`
+    HTTPPort       int    `json:"httpPort"`
+    HTTPSPort      int    `json:"httpsPort"`
+    MySQLPort      int    `json:"mysqlPort"`
+    PHPCGIBasePort int    `json:"phpCgiBasePort"`
+    PHPPoolWorkers int    `json:"phpPoolWorkers"`
+    MemoryProfile  string `json:"memoryProfile,omitempty"`
+    SyncUserPath   bool   `json:"syncUserPath"`
+    MinimizeToTray bool   `json:"minimizeToTray"`
 }
 
 // SettingsResult merangkum konfigurasi tersimpan beserta layanan yang direstart otomatis.
@@ -60,6 +62,9 @@ func (a *App) UpdateSettings(input SettingsPayload) (SettingsResult, error) {
         PHPCGIBase: input.PHPCGIBasePort,
     }
     nextCfg.PHPPoolWorkers = input.PHPPoolWorkers
+    if trimmedProfile := strings.TrimSpace(input.MemoryProfile); trimmedProfile != "" {
+        nextCfg.MemoryProfile = strings.ToLower(trimmedProfile)
+    }
     nextCfg.SyncUserPath = input.SyncUserPath
     nextCfg.MinimizeToTray = input.MinimizeToTray
 
@@ -77,12 +82,18 @@ func (a *App) applyConfigUpdateLocked(nextCfg config.AppConfig, forceStartChange
         return SettingsResult{}, err
     }
 
+    prevProfile := normalizeMemoryProfileValue(prevCfg.MemoryProfile)
+    nextCfg.MemoryProfile = normalizeMemoryProfileValue(nextCfg.MemoryProfile)
+    profileChanged := prevProfile != nextCfg.MemoryProfile
+
     phpChanged := prevCfg.Ports.PHPCGIBase != nextCfg.Ports.PHPCGIBase ||
-        prevCfg.PHPPoolWorkers != nextCfg.PHPPoolWorkers
+        prevCfg.PHPPoolWorkers != nextCfg.PHPPoolWorkers ||
+        profileChanged
     nginxChanged := prevCfg.Ports.HTTP != nextCfg.Ports.HTTP ||
         prevCfg.Ports.HTTPS != nextCfg.Ports.HTTPS ||
         phpChanged
-    mysqlChanged := prevCfg.Ports.MySQL != nextCfg.Ports.MySQL
+    mysqlChanged := prevCfg.Ports.MySQL != nextCfg.Ports.MySQL ||
+        profileChanged
     pathToggleChanged := prevCfg.SyncUserPath != nextCfg.SyncUserPath
 
     nginxWasRunning := prevNginx != nil && prevNginx.Status().Running
@@ -226,9 +237,18 @@ func (a *App) ResetDefaultSettings() (SettingsResult, error) {
         MySQLPort:      def.Ports.MySQL,
         PHPCGIBasePort: def.Ports.PHPCGIBase,
         PHPPoolWorkers: def.PHPPoolWorkers,
+        MemoryProfile:  def.MemoryProfile,
         SyncUserPath:   def.SyncUserPath,
         MinimizeToTray: def.MinimizeToTray,
     })
+}
+
+func normalizeMemoryProfileValue(profile string) string {
+    normalized := strings.ToLower(strings.TrimSpace(profile))
+    if normalized == "" {
+        return config.MemoryProfileBalanced
+    }
+    return normalized
 }
 
 // RunHealthCheck menjalankan audit menyeluruh atas kondisi runtime, konfigurasi, dan port.

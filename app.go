@@ -454,7 +454,7 @@ func phpDriverMatchesConfig(drv *drivers.PHPDriver, cfg config.AppConfig) bool {
         return false
     }
     ports := drv.WorkerPorts()
-    if len(ports) != cfg.PHPPoolWorkers {
+    if len(ports) != config.EffectivePHPWorkers(cfg) {
         return false
     }
     if len(ports) > 0 && ports[0] != cfg.Ports.PHPCGIBase {
@@ -468,6 +468,7 @@ func (a *App) rebuildDriversLocked() {
 }
 
 func (a *App) rebuildDriversWithVersionsLocked(versions []runtimecontrol.PHPVersionInfo, globalID string) {
+    effectiveWorkers := config.EffectivePHPWorkers(a.cfg)
     if len(versions) > 0 && a.phpPools != nil {
         globalPort := 0
         if globalVer, err := runtimecontrol.ResolvePHPVersion(versions, globalID); err == nil {
@@ -477,7 +478,7 @@ func (a *App) rebuildDriversWithVersionsLocked(versions []runtimecontrol.PHPVers
             versions,
             globalID,
             globalPort,
-            a.cfg.PHPPoolWorkers,
+            effectiveWorkers,
             reservedCorePortsMap(a.cfg),
         )
         if drv := a.phpPools.GlobalDriver(globalID); drv != nil {
@@ -487,14 +488,14 @@ func (a *App) rebuildDriversWithVersionsLocked(versions []runtimecontrol.PHPVers
         a.php = drivers.NewPHPDriver(a.pm, drivers.PHPConfig{
             Paths:       a.paths,
             BasePort:    a.cfg.Ports.PHPCGIBase,
-            WorkerCount: a.cfg.PHPPoolWorkers,
+            WorkerCount: effectiveWorkers,
         })
     }
     if a.php == nil {
         a.php = drivers.NewPHPDriver(a.pm, drivers.PHPConfig{
             Paths:       a.paths,
             BasePort:    a.cfg.Ports.PHPCGIBase,
-            WorkerCount: a.cfg.PHPPoolWorkers,
+            WorkerCount: effectiveWorkers,
         })
     }
     a.nginx = drivers.NewNginxDriver(a.pm, drivers.NginxConfig{
@@ -504,8 +505,9 @@ func (a *App) rebuildDriversWithVersionsLocked(versions []runtimecontrol.PHPVers
         PHPWorkerPorts: a.php.WorkerPorts(),
     })
     a.mysql = drivers.NewMySQLDriver(a.pm, drivers.MySQLConfig{
-        Paths: a.paths,
-        Port:  a.cfg.Ports.MySQL,
+        Paths:         a.paths,
+        Port:          a.cfg.Ports.MySQL,
+        MemoryProfile: a.cfg.MemoryProfile,
     })
     a.dbMgr = db.NewMySQLManager(db.MySQLManagerConfig{
         MySQLBinDir: filepath.Join(a.paths.MySQLDir(), "bin"),
