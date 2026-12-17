@@ -194,6 +194,10 @@ func (a *App) applyConfigUpdateLocked(nextCfg config.AppConfig, forceStartChange
         if _, err := vhostGen.SyncAll(registry.List()); err != nil {
             warnings = append(warnings, fmt.Sprintf("Sinkronisasi vhost Nginx: %v", err))
         }
+    } else if prevCfg.MailpitHTTPPort != nextCfg.MailpitHTTPPort && mailpit != nil && mailpit.IsInstalled() {
+        if syncRes := syncVHosts(registry, vhostGen, nginx, true); syncRes.Warning != "" {
+            warnings = append(warnings, syncRes.Warning)
+        }
     }
 
     if mysqlChanged {

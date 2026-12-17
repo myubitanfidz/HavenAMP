@@ -4,15 +4,152 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"sort"
 	"strings"
 	"time"
 
+	"havenamp/internal/config"
+	"havenamp/internal/drivers"
 	"havenamp/internal/installer"
 	"havenamp/internal/setup"
+	"havenamp/internal/ssl"
+	"havenamp/internal/vhost"
 )
 
-const mailpitInstallTimeout = 5 * time.Minute
+const (
+	mailpitInstallTimeout       = 5 * time.Minute
+	mailpitAPITimeout           = 1500 * time.Millisecond
+	mailpitMaxIdleConnsPerHost  = 2
+	mailpitIdleConnTimeout      = 30 * time.Second
+	mailpitMaxResponseBytes     = 512 << 10
+	mailpitMessagesFetchLimit   = 50
+)
+
+var defaultMailpitHTTPClient = newMailpitHTTPClient()
+
+// MailpitRecipientSummary merangkum total dan pesan belum terbaca untuk satu alamat penerima.
+type MailpitRecipientSummary struct {
+	Address string `json:"address"`
+	Name    string `json:"name"`
+	Total   int    `json:"total"`
+	Unread  int    `json:"unread"`
+}
+
+// MailpitStatus merangkum status runtime, URL webmail, konfigurasi, dan ringkasan inbox Mailpit.
+type MailpitStatus struct {
+	Installed      bool                      `json:"installed"`
+	Running        bool                      `json:"running"`
+	BinaryPath     string                    `json:"binaryPath"`
+	WebmailURL     string                    `json:"webmailUrl"`
+	DirectWebURL   string                    `json:"directWebUrl"`
+	SMTPPort       int                       `json:"smtpPort"`
+	HTTPPort       int                       `json:"httpPort"`
+	StorageMode    string                    `json:"storageMode"`
+	MaxMessages    int                       `json:"maxMessages"`
+	TotalMessages  int                       `json:"totalMessages"`
+	UnreadMessages int                       `json:"unreadMessages"`
+	Recipients     []MailpitRecipientSummary `json:"recipients"`
+	StatusError    string                    `json:"statusError,omitempty"`
+}
+
+type mailpitMessagesPayload struct {
+	Total          *int                 `json:"total"`
+	Unread         *int                 `json:"unread"`
+	MessagesCount  *int                 `json:"messages_count"`
+	MessagesUnread *int                 `json:"messages_unread"`
+	Messages       []mailpitMessageMeta `json:"messages"`
+}
+
+type mailpitMessageMeta struct {
+	ID   string               `json:"ID"`
+	Read bool                 `json:"Read"`
+	To   []mailpitAddressMeta `json:"To"`
+	Cc   []mailpitAddressMeta `json:"Cc"`
+	Bcc  []mailpitAddressMeta `json:"Bcc"`
+}
+
+type mailpitAddressMeta struct {
+	Address string `json:"Address"`
+	Name    string `json:"Name"`
+}
+
+func newMailpitHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: mailpitAPITimeout,
+		Transport: &http.Transport{
+			MaxIdleConns:        4,
+			MaxIdleConnsPerHost: mailpitMaxIdleConnsPerHost,
+			IdleConnTimeout:     mailpitIdleConnTimeout,
+		},
+	}
+}
+
+func hasDomainCertPair(sslMgr *ssl.Manager, domain string) bool {
+	if sslMgr == nil {
+		return false
+	}
+	pair := sslMgr.DomainCertPaths(domain)
+	return pathExists(pair.CertPath) && pathExists(pair.KeyPath)
+}
+
+func isMailpitSSLActive(mailpit drivers.ServiceDriver, sslMgr *ssl.Manager) bool {
+	return mailpit != nil && mailpit.IsInstalled() && hasDomainCertPair(sslMgr, vhost.DefaultMailpitDomain)
+}
+
+func shouldAuditMailpitSSL(mailpit drivers.ServiceDriver, sslMgr *ssl.Manager) bool {
+	if mailpit == nil || !mailpit.IsInstalled() || sslMgr == nil {
+		return false
+	}
+	return hasDomainCertPair(sslMgr, vhost.DefaultMailpitDomain) || sslMgr.Status().RootTrusted
+}
+
+func formatMailpitWebmailURL(cfg config.AppConfig, sslActive bool) string {
+	if sslActive {
+		return formatHTTPSURL(vhost.DefaultMailpitDomain, cfg.Ports.HTTPS)
+	}
+	return formatHTTPURL(vhost.DefaultMailpitDomain, cfg.Ports.HTTP)
+}
+
+func effectiveMailpitPorts(cfg config.AppConfig) (int, int) {
+	smtpPort := cfg.MailpitSMTPPort
+	if smtpPort <= 0 {
+		smtpPort = config.DefaultMailpitSMTPPort
+	}
+	httpPort := cfg.MailpitHTTPPort
+	if httpPort <= 0 {
+		httpPort = config.DefaultMailpitHTTPPort
+	}
+	return smtpPort, httpPort
+}
+
+func mailpitClientFromSnapshot(s appSnapshot) *http.Client {
+	if s.mailpitHTTPClient != nil {
+		return s.mailpitHTTPClient
+	}
+	return defaultMailpitHTTPClient
+}
+
+func (a *App) refreshMailpitVHostGenLocked() *vhost.NginxGenerator {
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+	_ = a.rebuildVHostGeneratorWithPortsLocked(a.globalPHPPort, a.cfg.PHPVersionPorts)
+	return a.vhostGen
+}
+
+func (a *App) ensureMailpitVHostConfigLocked(s appSnapshot) *vhost.NginxGenerator {
+	if s.mailpit != nil && s.mailpit.IsInstalled() && s.sslMgr != nil {
+		if !hasDomainCertPair(s.sslMgr, vhost.DefaultMailpitDomain) && s.sslMgr.Status().RootTrusted {
+			_, _ = s.sslMgr.EnsureDomainCert(vhost.DefaultMailpitDomain)
+		}
+	}
+	return a.refreshMailpitVHostGenLocked()
+}
 
 // GetMailpitReleaseURL mengembalikan tautan halaman rilis resmi Mailpit di GitHub.
 func (a *App) GetMailpitReleaseURL() string {
@@ -63,6 +200,14 @@ func (a *App) InstallMailpit() (ActionResult, error) {
 		s.versionCache.Invalidate(s.paths.MailpitBinary())
 	}
 
+	var warnings []string
+	if pathExists(s.paths.MailpitBinary()) {
+		vhostGen := a.ensureMailpitVHostConfigLocked(s)
+		if syncRes := syncVHosts(s.registry, vhostGen, s.nginx, true); syncRes.Warning != "" {
+			warnings = append(warnings, syncRes.Warning)
+		}
+	}
+
 	if wasRunning {
 		if startErr := s.mailpit.Start(); startErr != nil {
 			a.emitPortConflictIfAny(startErr)
@@ -71,7 +216,7 @@ func (a *App) InstallMailpit() (ActionResult, error) {
 			return ActionResult{
 				Success:  false,
 				Message:  warn,
-				Warnings: []string{warn},
+				Warnings: append(warnings, warn),
 			}, fmt.Errorf("Mailpit terpasang, tetapi gagal menyalakan kembali: %w", startErr)
 		}
 	}
@@ -88,7 +233,315 @@ func (a *App) InstallMailpit() (ActionResult, error) {
 	}
 
 	return ActionResult{
-		Success: true,
-		Message: msg,
+		Success:  true,
+		Message:  msg,
+		Warnings: warnings,
 	}, nil
+}
+
+// GetMailpitStatus mengembalikan status layanan Mailpit serta ringkasan multi-inbox tanpa memuat isi HTML atau lampiran ke RAM.
+func (a *App) GetMailpitStatus() MailpitStatus {
+	s, err := a.snapshot()
+	if err != nil {
+		return MailpitStatus{
+			Recipients:  []MailpitRecipientSummary{},
+			StatusError: err.Error(),
+		}
+	}
+
+	smtpPort, httpPort := effectiveMailpitPorts(s.cfg)
+	storageMode := normalizeMailpitStorageModeValue(s.cfg.MailpitStorageMode)
+	maxMessages := s.cfg.MailpitMaxMessages
+	if maxMessages <= 0 {
+		maxMessages = config.DefaultMailpitMaxMessages
+	}
+
+	installed := s.mailpit != nil && s.mailpit.IsInstalled()
+	running := false
+	if s.mailpit != nil {
+		st := s.mailpit.Status()
+		installed = st.Installed
+		running = st.Running
+		if st.Port > 0 {
+			httpPort = st.Port
+		}
+	}
+
+	sslActive := isMailpitSSLActive(s.mailpit, s.sslMgr)
+	out := MailpitStatus{
+		Installed:    installed,
+		Running:      running,
+		BinaryPath:   s.paths.MailpitBinary(),
+		WebmailURL:   formatMailpitWebmailURL(s.cfg, sslActive),
+		DirectWebURL: fmt.Sprintf("http://127.0.0.1:%d", httpPort),
+		SMTPPort:     smtpPort,
+		HTTPPort:     httpPort,
+		StorageMode:  storageMode,
+		MaxMessages:  maxMessages,
+		Recipients:   []MailpitRecipientSummary{},
+	}
+
+	if !installed || !running {
+		return out
+	}
+
+	if err := populateMailpitInboxSummary(&out, mailpitClientFromSnapshot(s), httpPort); err != nil {
+		out.StatusError = err.Error()
+	}
+	return out
+}
+
+func populateMailpitInboxSummary(out *MailpitStatus, client *http.Client, httpPort int) error {
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/api/v1/messages?limit=%d", httpPort, mailpitMessagesFetchLimit)
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("gagal membuat permintaan status Mailpit: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("API lokal Mailpit belum siap: %w", err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("API lokal Mailpit mengembalikan HTTP %d", resp.StatusCode)
+	}
+
+	var payload mailpitMessagesPayload
+	limited := io.LimitReader(resp.Body, mailpitMaxResponseBytes)
+	if err := json.NewDecoder(limited).Decode(&payload); err != nil {
+		return fmt.Errorf("gagal membaca metadata pesan Mailpit: %w", err)
+	}
+
+	unreadFromMeta := 0
+	type recipientAgg struct {
+		Address string
+		Name    string
+		Total   int
+		Unread  int
+	}
+	byAddr := make(map[string]*recipientAgg)
+
+	for _, msg := range payload.Messages {
+		if !msg.Read {
+			unreadFromMeta++
+		}
+		seenInMsg := make(map[string]struct{}, len(msg.To)+len(msg.Cc)+len(msg.Bcc))
+		for _, group := range [][]mailpitAddressMeta{msg.To, msg.Cc, msg.Bcc} {
+			for _, rec := range group {
+				addr := strings.TrimSpace(rec.Address)
+				if addr == "" {
+					continue
+				}
+				key := strings.ToLower(addr)
+				if _, dup := seenInMsg[key]; dup {
+					continue
+				}
+				seenInMsg[key] = struct{}{}
+
+				agg, exists := byAddr[key]
+				if !exists {
+					agg = &recipientAgg{
+						Address: addr,
+						Name:    strings.TrimSpace(rec.Name),
+					}
+					byAddr[key] = agg
+				} else if agg.Name == "" {
+					if name := strings.TrimSpace(rec.Name); name != "" {
+						agg.Name = name
+					}
+				}
+				agg.Total++
+				if !msg.Read {
+					agg.Unread++
+				}
+			}
+		}
+	}
+
+	recipients := make([]MailpitRecipientSummary, 0, len(byAddr))
+	for _, agg := range byAddr {
+		recipients = append(recipients, MailpitRecipientSummary{
+			Address: agg.Address,
+			Name:    agg.Name,
+			Total:   agg.Total,
+			Unread:  agg.Unread,
+		})
+	}
+	sort.Slice(recipients, func(i, j int) bool {
+		if recipients[i].Unread != recipients[j].Unread {
+			return recipients[i].Unread > recipients[j].Unread
+		}
+		if recipients[i].Total != recipients[j].Total {
+			return recipients[i].Total > recipients[j].Total
+		}
+		return strings.ToLower(recipients[i].Address) < strings.ToLower(recipients[j].Address)
+	})
+
+	totalMessages := len(payload.Messages)
+	if payload.Total != nil {
+		totalMessages = *payload.Total
+	} else if payload.MessagesCount != nil {
+		totalMessages = *payload.MessagesCount
+	}
+
+	unreadMessages := unreadFromMeta
+	if payload.Unread != nil {
+		unreadMessages = *payload.Unread
+	} else if payload.MessagesUnread != nil {
+		unreadMessages = *payload.MessagesUnread
+	}
+
+	out.TotalMessages = totalMessages
+	out.UnreadMessages = unreadMessages
+	out.Recipients = recipients
+	return nil
+}
+
+// OpenMailpit menyalakan Mailpit secara on-demand bila mati, menyelaraskan vhost/hosts mail.test,
+// lalu membuka antarmuka webmail (dengan filter penerima opsional) di browser default.
+func (a *App) OpenMailpit(recipientFilter string) ActionResult {
+	trimmedFilter := strings.TrimSpace(recipientFilter)
+	if strings.ContainsAny(trimmedFilter, "\r\n\x00") {
+		return ActionResult{Success: false, Message: "Filter penerima tidak valid"}
+	}
+
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+
+	s, err := a.snapshot()
+	if err != nil {
+		return ActionResult{Success: false, Message: err.Error()}
+	}
+	if s.mailpit == nil || !s.mailpit.IsInstalled() {
+		return ActionResult{
+			Success: false,
+			Message: "Mailpit belum terpasang; pasang Mailpit terlebih dahulu",
+		}
+	}
+
+	warnings := make([]string, 0)
+	startedOnDemand := false
+	if !s.mailpit.Status().Running {
+		if startErr := s.mailpit.Start(); startErr != nil {
+			a.emitPortConflictIfAny(startErr)
+			a.refreshTrayTooltip()
+			return ActionResult{
+				Success: false,
+				Message: fmt.Sprintf("Gagal menyalakan Mailpit secara on-demand: %v", startErr),
+			}
+		}
+		startedOnDemand = true
+		a.refreshTrayTooltip()
+	}
+
+	vhostGen := a.ensureMailpitVHostConfigLocked(s)
+	syncRes := syncVHosts(s.registry, vhostGen, s.nginx, true)
+	if syncRes.Warning != "" {
+		warnings = append(warnings, syncRes.Warning)
+	}
+
+	if s.nginx == nil || !s.nginx.Status().Running {
+		warnings = append(warnings, "Pastikan layanan Nginx sedang aktif agar mail.test dapat diakses")
+	}
+
+	if !vhost.HasManagedDomain(vhost.DefaultWindowsHostsPath, vhost.DefaultMailpitDomain) {
+		helperPath := a.cachedHostsHelperPath(s.paths.BinDir)
+		domains := collectManagedDomains(s.registry, s.paths, s.mailpit)
+		if helperPath == "" {
+			warnings = append(warnings, "havenamp-hosts.exe tidak ditemukan; tambahkan 127.0.0.1 mail.test secara manual atau bangun ulang helper")
+		} else {
+			runHosts := s.runHosts
+			if runHosts == nil {
+				runHosts = vhost.RunHostsHelperElevated
+			}
+			uacCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			hostsErr := runHosts(uacCtx, helperPath, s.paths.TmpDir, domains)
+			cancel()
+			if hostsErr != nil {
+				if errors.Is(hostsErr, vhost.ErrUACCancelled) {
+					warnings = append(warnings, "Elevasi UAC dibatalkan; domain mail.test belum terdaftar di file hosts")
+				} else {
+					warnings = append(warnings, fmt.Sprintf("Gagal mendaftarkan mail.test ke hosts: %v", hostsErr))
+				}
+			}
+		}
+	}
+
+	sslActive := isMailpitSSLActive(s.mailpit, s.sslMgr)
+	targetURL := formatMailpitWebmailURL(s.cfg, sslActive)
+	if trimmedFilter != "" {
+		queryVal := trimmedFilter
+		if !strings.HasPrefix(strings.ToLower(queryVal), "to:") {
+			queryVal = "to:" + queryVal
+		}
+		targetURL = strings.TrimRight(targetURL, "/") + "/search?" + url.Values{"q": {queryVal}}.Encode()
+	}
+
+	if err := a.launchURL(s.ctx, targetURL); err != nil {
+		return ActionResult{
+			Success:  false,
+			Message:  fmt.Sprintf("Gagal membuka Mailpit di %s: %v", targetURL, err),
+			Warnings: warnings,
+		}
+	}
+
+	msg := fmt.Sprintf("Membuka Mailpit di %s", targetURL)
+	if startedOnDemand {
+		msg = fmt.Sprintf("Membuka Mailpit di %s (Mailpit dinyalakan otomatis)", targetURL)
+	}
+	return ActionResult{
+		Success:  len(warnings) == 0,
+		Message:  msg,
+		Warnings: warnings,
+	}
+}
+
+// ClearMailpitInbox menghapus seluruh pesan dari inbox lokal Mailpit yang sedang berjalan.
+func (a *App) ClearMailpitInbox() ActionResult {
+	s, err := a.snapshot()
+	if err != nil {
+		return ActionResult{Success: false, Message: err.Error()}
+	}
+	if s.mailpit == nil || !s.mailpit.IsInstalled() {
+		return ActionResult{Success: false, Message: "Mailpit belum terpasang"}
+	}
+	st := s.mailpit.Status()
+	if !st.Running {
+		return ActionResult{Success: false, Message: "Mailpit sedang berhenti; nyalakan Mailpit terlebih dahulu"}
+	}
+
+	_, httpPort := effectiveMailpitPorts(s.cfg)
+	if st.Port > 0 {
+		httpPort = st.Port
+	}
+
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/api/v1/messages", httpPort)
+	req, err := http.NewRequest(http.MethodDelete, endpoint, nil)
+	if err != nil {
+		return ActionResult{Success: false, Message: fmt.Sprintf("Gagal membuat permintaan hapus inbox: %v", err)}
+	}
+
+	resp, err := mailpitClientFromSnapshot(s).Do(req)
+	if err != nil {
+		return ActionResult{Success: false, Message: fmt.Sprintf("Gagal mengosongkan inbox Mailpit: %v", err)}
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return ActionResult{Success: false, Message: fmt.Sprintf("Mailpit menolak penghapusan inbox (HTTP %d)", resp.StatusCode)}
+	}
+
+	return ActionResult{
+		Success: true,
+		Message: "Seluruh pesan Mailpit berhasil dihapus",
+	}
 }

@@ -13,8 +13,10 @@ import (
     "net"
     "net/http"
     "net/http/httptest"
+    "net/url"
     "os"
     "path/filepath"
+    "strconv"
     "strings"
     "sync"
     "sync/atomic"
@@ -22,6 +24,7 @@ import (
     "time"
 
     "havenamp/internal/config"
+    "havenamp/internal/core"
     "havenamp/internal/drivers"
     "havenamp/internal/installer"
     "havenamp/internal/project"
@@ -1582,4 +1585,359 @@ func TestAppMailpitInstallAndReleaseURL(t *testing.T) {
     if !fake.running || fake.stopCalls != 2 || fake.startCalls != 2 {
         t.Fatalf("Mailpit harus dinyalakan kembali bila instalasi gagal saat awalnya aktif: running=%v stop=%d start=%d", fake.running, fake.stopCalls, fake.startCalls)
     }
+}
+
+func serverPortFromURL(t *testing.T, rawURL string) int {
+	t.Helper()
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", rawURL, err)
+	}
+	port, err := strconv.Atoi(parsed.Port())
+	if err != nil || port <= 0 {
+		t.Fatalf("invalid server port in %q: %v", rawURL, err)
+	}
+	return port
+}
+
+func TestAppMailpitStatusMultiInboxAndNoBodyLeak(t *testing.T) {
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	app := newAppWithRuntimeRoot(runtimeRoot)
+
+	var apiCalls atomic.Int32
+	var apiFail atomic.Bool
+	bigBody := strings.Repeat("<p>Huge HTML body chunk</p>", 512)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls.Add(1)
+		if r.URL.Path != "/api/v1/messages" || r.URL.Query().Get("limit") != "50" {
+			t.Fatalf("unexpected Mailpit API request: %s", r.URL.String())
+		}
+		if apiFail.Load() {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"total":  3,
+			"unread": 2,
+			"messages": []map[string]any{
+				{
+					"ID":          "m1",
+					"Read":        false,
+					"HTML":        bigBody,
+					"Text":        bigBody,
+					"Attachments": []string{"a.pdf", "b.zip"},
+					"To": []map[string]string{
+						{"Address": "Bob@example.test", "Name": "Bob"},
+					},
+					"Cc": []map[string]string{
+						{"Address": "bob@example.test", "Name": "Bob Dup"},
+						{"Address": "carol@example.test", "Name": ""},
+					},
+				},
+				{
+					"ID":   "m2",
+					"Read": false,
+					"To": []map[string]string{
+						{"Address": "alice@example.test", "Name": "Alice"},
+						{"Address": "bob@example.test", "Name": ""},
+					},
+				},
+				{
+					"ID":   "m3",
+					"Read": true,
+					"Bcc": []map[string]string{
+						{"Address": "ALICE@example.test", "Name": "Alice Alt"},
+						{"Address": "zoe@example.test", "Name": "Zoe"},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	port := serverPortFromURL(t, srv.URL)
+	fake := &fakeMailpitService{installed: true, running: false, port: port}
+	app.stateMu.Lock()
+	app.mailpit = fake
+	app.mailpitHTTPClient = srv.Client()
+	app.stateMu.Unlock()
+
+	// Saat Mailpit berhenti, GetMailpitStatus tidak boleh memanggil API lokal.
+	stoppedSt := app.GetMailpitStatus()
+	if !stoppedSt.Installed || stoppedSt.Running || apiCalls.Load() != 0 {
+		t.Fatalf("status saat berhenti tidak sesuai: %+v calls=%d", stoppedSt, apiCalls.Load())
+	}
+	if stoppedSt.WebmailURL != "http://mail.test" || stoppedSt.DirectWebURL != srv.URL {
+		t.Fatalf("URL status berhenti tidak sesuai: webmail=%q direct=%q", stoppedSt.WebmailURL, stoppedSt.DirectWebURL)
+	}
+	if stoppedSt.Recipients == nil || len(stoppedSt.Recipients) != 0 {
+		t.Fatalf("Recipients saat berhenti harus slice kosong non-nil: %#v", stoppedSt.Recipients)
+	}
+
+	// Saat Mailpit berjalan, agregasi penerima harus case-insensitive dan terurut deterministik.
+	fake.running = true
+	st := app.GetMailpitStatus()
+	if !st.Running || st.StatusError != "" || st.TotalMessages != 3 || st.UnreadMessages != 2 {
+		t.Fatalf("status running tidak sesuai: %+v", st)
+	}
+	if len(st.Recipients) != 4 {
+		t.Fatalf("expected 4 unique recipients, got %d: %+v", len(st.Recipients), st.Recipients)
+	}
+	// bob: unread 2, total 2 -> #1
+	// alice: unread 1, total 2 -> #2 (tie unread=1 dengan carol, menang total=2)
+	// carol: unread 1, total 1 -> #3
+	// zoe: unread 0, total 1 -> #4
+	wantOrder := []MailpitRecipientSummary{
+		{Address: "Bob@example.test", Name: "Bob", Total: 2, Unread: 2},
+		{Address: "alice@example.test", Name: "Alice", Total: 2, Unread: 1},
+		{Address: "carol@example.test", Name: "", Total: 1, Unread: 1},
+		{Address: "zoe@example.test", Name: "Zoe", Total: 1, Unread: 0},
+	}
+	for i, want := range wantOrder {
+		got := st.Recipients[i]
+		if got != want {
+			t.Fatalf("recipient[%d] = %+v, want %+v", i, got, want)
+		}
+	}
+
+	// Ketika sertifikat SSL mail.test ada, WebmailURL otomatis memakai https://mail.test.
+	if _, err := app.sslMgr.EnsureDomainCert(vhost.DefaultMailpitDomain); err != nil {
+		t.Fatalf("EnsureDomainCert(mail.test): %v", err)
+	}
+	sslSt := app.GetMailpitStatus()
+	if sslSt.WebmailURL != "https://mail.test" {
+		t.Fatalf("WebmailURL dengan SSL aktif = %q, harap https://mail.test", sslSt.WebmailURL)
+	}
+
+	// Saat API gagal sementara, StatusError terisi tanpa panic.
+	apiFail.Store(true)
+	errSt := app.GetMailpitStatus()
+	if errSt.StatusError == "" || !errSt.Running {
+		t.Fatalf("StatusError harus terisi saat API error: %+v", errSt)
+	}
+}
+
+func TestAppOpenMailpitOnDemandAndFilterURL(t *testing.T) {
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	app := newAppWithRuntimeRoot(runtimeRoot)
+
+	// 1. Belum terpasang -> ditolak tanpa membuka browser.
+	if res := app.OpenMailpit(""); res.Success {
+		t.Fatalf("OpenMailpit saat belum terpasang seharusnya gagal: %+v", res)
+	}
+
+	// 2. Tolak karakter kontrol/newline pada filter penerima.
+	if res := app.OpenMailpit("alice@example.test\nBcc:evil"); res.Success {
+		t.Fatalf("OpenMailpit harus menolak newline pada recipientFilter")
+	}
+
+	// 3. Siapkan stub mailpit.exe + fakeMailpitService mati -> menyala on-demand, render vhost, buka URL ter-escape.
+	mailpitBin := app.paths.MailpitBinary()
+	if err := os.MkdirAll(filepath.Dir(mailpitBin), 0o755); err != nil {
+		t.Fatalf("mkdir mailpit bin: %v", err)
+	}
+	if err := os.WriteFile(mailpitBin, []byte("MZ"), 0o644); err != nil {
+		t.Fatalf("write stub mailpit.exe: %v", err)
+	}
+
+	fake := &fakeMailpitService{installed: true, running: false, port: 8025}
+	var openedURLs []string
+	var syncedDomains []string
+	app.stateMu.Lock()
+	app.mailpit = fake
+	app.hostsHelperPath = filepath.Join(app.paths.BinDir, "havenamp-hosts.exe")
+	app.runHostsHelper = func(_ context.Context, _ string, _ string, domains []string) error {
+		syncedDomains = append([]string(nil), domains...)
+		return nil
+	}
+	app.openURLFn = func(_ context.Context, target string) error {
+		openedURLs = append(openedURLs, target)
+		return nil
+	}
+	app.stateMu.Unlock()
+
+	res := app.OpenMailpit("alice+dev@example.test")
+	if !fake.running || fake.startCalls != 1 {
+		t.Fatalf("OpenMailpit harus menyalakan Mailpit secara on-demand: %+v", fake)
+	}
+	if len(openedURLs) != 1 || openedURLs[0] != "http://mail.test/search?q=to%3Aalice%2Bdev%40example.test" {
+		t.Fatalf("URL OpenMailpit tidak sesuai: %+v (res=%+v)", openedURLs, res)
+	}
+	if _, statErr := os.Stat(filepath.Join(runtimeRoot, "etc", "nginx", "sites-enabled", "auto.mail.test.conf")); statErr != nil {
+		t.Fatalf("auto.mail.test.conf harus tercipta saat OpenMailpit: %v", statErr)
+	}
+	foundMailDomain := false
+	for _, d := range syncedDomains {
+		if d == vhost.DefaultMailpitDomain {
+			foundMailDomain = true
+		}
+	}
+	if !foundMailDomain {
+		t.Fatalf("collectManagedDomains harus menyertakan mail.test saat Mailpit terpasang: %+v", syncedDomains)
+	}
+
+	// 4. Ketika sertifikat mail.test ada, OpenMailpit memakai https://mail.test.
+	if _, err := app.sslMgr.EnsureDomainCert(vhost.DefaultMailpitDomain); err != nil {
+		t.Fatalf("EnsureDomainCert(mail.test): %v", err)
+	}
+	_ = app.OpenMailpit("")
+	if len(openedURLs) != 2 || openedURLs[1] != "https://mail.test" {
+		t.Fatalf("URL OpenMailpit HTTPS tidak sesuai: %+v", openedURLs)
+	}
+}
+
+func TestAppClearMailpitInbox(t *testing.T) {
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	app := newAppWithRuntimeRoot(runtimeRoot)
+
+	var deleteCalls atomic.Int32
+	var failDelete atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete || r.URL.Path != "/api/v1/messages" {
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		deleteCalls.Add(1)
+		if failDelete.Load() {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	port := serverPortFromURL(t, srv.URL)
+	fake := &fakeMailpitService{installed: false, running: false, port: port}
+	app.stateMu.Lock()
+	app.mailpit = fake
+	app.mailpitHTTPClient = srv.Client()
+	app.stateMu.Unlock()
+
+	if res := app.ClearMailpitInbox(); res.Success {
+		t.Fatalf("ClearMailpitInbox saat belum terpasang seharusnya gagal")
+	}
+
+	fake.installed = true
+	if res := app.ClearMailpitInbox(); res.Success {
+		t.Fatalf("ClearMailpitInbox saat Mailpit mati seharusnya gagal")
+	}
+
+	fake.running = true
+	if res := app.ClearMailpitInbox(); !res.Success || deleteCalls.Load() != 1 {
+		t.Fatalf("ClearMailpitInbox sukses gagal: res=%+v calls=%d", res, deleteCalls.Load())
+	}
+
+	failDelete.Store(true)
+	if res := app.ClearMailpitInbox(); res.Success || deleteCalls.Load() != 2 {
+		t.Fatalf("ClearMailpitInbox pada HTTP 500 seharusnya gagal: res=%+v calls=%d", res, deleteCalls.Load())
+	}
+}
+
+func TestAppSyncProjectMailEnv(t *testing.T) {
+	baseDir := t.TempDir()
+	runtimeRoot := filepath.Join(baseDir, "runtime")
+	app := newAppWithRuntimeRoot(runtimeRoot)
+
+	if res := app.SyncProjectMailEnv("missing-id"); res.Success {
+		t.Fatalf("SyncProjectMailEnv untuk ID tidak dikenal seharusnya gagal")
+	}
+
+	projDir := filepath.Join(baseDir, "projects", "mail-app")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatalf("mkdir proj: %v", err)
+	}
+	envPath := filepath.Join(projDir, ".env")
+	initialEnv := "APP_KEY=base64:XYZ123==\nDB_DATABASE=mail_db\n# MAIL_HOST=127.0.0.1\nMAIL_PORT=2525\n"
+	if err := os.WriteFile(envPath, []byte(initialEnv), 0o644); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+
+	addRes, err := app.AddProject(projDir, "")
+	if err != nil || addRes.Project == nil {
+		t.Fatalf("AddProject gagal: %v", err)
+	}
+
+	app.stateMu.Lock()
+	app.cfg.MailpitSMTPPort = 1029
+	app.stateMu.Unlock()
+
+	syncRes := app.SyncProjectMailEnv(addRes.Project.ID)
+	if !syncRes.Success {
+		t.Fatalf("SyncProjectMailEnv gagal: %+v", syncRes)
+	}
+	raw, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("read .env: %v", err)
+	}
+	got := string(raw)
+	for _, want := range []string{
+		"APP_KEY=base64:XYZ123==",
+		"DB_DATABASE=mail_db",
+		"MAIL_MAILER=smtp",
+		"MAIL_HOST=127.0.0.1",
+		"MAIL_PORT=1029",
+		"MAIL_USERNAME=null",
+		"MAIL_PASSWORD=null",
+		"MAIL_ENCRYPTION=null",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf(".env proyek tidak memuat %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestAppMailpitDiagnosticsAndPortConflictsConditional(t *testing.T) {
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	app := newAppWithRuntimeRoot(runtimeRoot)
+
+	snap, err := app.snapshot()
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	for _, d := range collectManagedDomains(snap.registry, snap.paths, snap.mailpit) {
+		if d == vhost.DefaultMailpitDomain {
+			t.Fatalf("mail.test tidak boleh masuk managed domains saat Mailpit belum terpasang")
+		}
+	}
+	if shouldAuditMailpitSSL(snap.mailpit, snap.sslMgr) {
+		t.Fatalf("shouldAuditMailpitSSL harus false saat Mailpit belum terpasang")
+	}
+
+	fake := &fakeMailpitService{installed: true, port: 8025}
+	for _, d := range collectManagedDomains(snap.registry, snap.paths, fake) {
+		if d == vhost.DefaultMailpitDomain {
+			goto foundMailDomain
+		}
+	}
+	t.Fatalf("mail.test harus masuk managed domains saat Mailpit terpasang")
+
+foundMailDomain:
+	if _, err := app.sslMgr.EnsureDomainCert(vhost.DefaultMailpitDomain); err != nil {
+		t.Fatalf("EnsureDomainCert(mail.test): %v", err)
+	}
+	if !shouldAuditMailpitSSL(fake, snap.sslMgr) {
+		t.Fatalf("shouldAuditMailpitSSL harus true saat Mailpit terpasang dan cert mail.test ada")
+	}
+
+	conflicts, err := detectMailpitPortConflicts(snap.cfg, nil, core.DefaultRuntimeBinDirs(snap.paths.BinDir), func(ports []int) ([]core.PortStatus, error) {
+		out := make([]core.PortStatus, 0, len(ports))
+		for _, p := range ports {
+			switch p {
+			case snap.cfg.MailpitSMTPPort:
+				out = append(out, core.PortStatus{Port: p, InUse: true, PID: 99991, ProcessName: "smtp-other.exe"})
+			case snap.cfg.MailpitHTTPPort:
+				out = append(out, core.PortStatus{Port: p, InUse: true, PID: 99992, ProcessName: "http-other.exe"})
+			default:
+				out = append(out, core.PortStatus{Port: p, InUse: false})
+			}
+		}
+		return out, nil
+	})
+	if err != nil {
+		t.Fatalf("detectMailpitPortConflicts: %v", err)
+	}
+	if len(conflicts) != 2 || conflicts[0].ServiceID != "mailpit-smtp" || conflicts[1].ServiceID != "mailpit-http" {
+		t.Fatalf("konflik port Mailpit tidak sesuai: %+v", conflicts)
+	}
 }

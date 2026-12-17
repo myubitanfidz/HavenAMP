@@ -567,8 +567,9 @@ func (a *App) CreateProject(req project.CreateRequest) (project.CreateResult, er
 			curNginx := a.nginx
 			curPaths := a.paths
 			curRunHosts := a.runHostsHelper
+			curMailpit := a.mailpit
 			a.stateMu.RUnlock()
-			syncRes := a.syncVHostsAndHosts(curReg, curVHostGen, curNginx, curPaths, curRunHosts)
+			syncRes := a.syncVHostsAndHosts(curReg, curVHostGen, curNginx, curPaths, curRunHosts, curMailpit)
 			return syncRes.HostsSynced, syncRes.NginxReload, syncRes.Warning
 		},
 		OnProgress: func(ev project.CreateProgressEvent) {

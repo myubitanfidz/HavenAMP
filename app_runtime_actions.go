@@ -602,8 +602,8 @@ func (a *App) GetPortConflicts() ([]core.PortConflictInfo, error) {
 	}
 	cfg, paths, php, nginx, mysql, registry := s.cfg, s.paths, s.php, s.nginx, s.mysql, s.registry
 
-	checkHTTPS := false
-	if registry != nil {
+	checkHTTPS := isMailpitSSLActive(s.mailpit, s.sslMgr)
+	if !checkHTTPS && registry != nil {
 		for _, p := range registry.List() {
 			if p.SSLEnabled {
 				checkHTTPS = true
@@ -611,17 +611,107 @@ func (a *App) GetPortConflicts() ([]core.PortConflictInfo, error) {
 			}
 		}
 	}
+	ownPIDs := a.ownServicePIDs(nginx, php, mysql)
+	runtimeBinDirs := core.DefaultRuntimeBinDirs(paths.BinDir)
 	phpPorts := activePHPWorkerPortsForSnapshot(s)
-	return core.DetectPortConflictsWithRuntime(
+	conflicts, err := core.DetectPortConflictsWithRuntime(
 		cfg.Ports.HTTP,
 		cfg.Ports.HTTPS,
 		cfg.Ports.MySQL,
 		checkHTTPS,
 		phpPorts,
-		a.ownServicePIDs(nginx, php, mysql),
-		core.DefaultRuntimeBinDirs(paths.BinDir),
+		ownPIDs,
+		runtimeBinDirs,
 		nil,
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	if s.mailpit != nil && s.mailpit.IsInstalled() {
+		mailpitConflicts, mpErr := detectMailpitPortConflicts(cfg, ownPIDs, runtimeBinDirs, nil)
+		if mpErr != nil {
+			return nil, mpErr
+		}
+		conflicts = append(conflicts, mailpitConflicts...)
+	}
+
+	return conflicts, nil
+}
+
+func detectMailpitPortConflicts(
+	cfg config.AppConfig,
+	ownPIDs map[int]bool,
+	runtimeBinDirs []string,
+	inspect func([]int) ([]core.PortStatus, error),
+) ([]core.PortConflictInfo, error) {
+	smtpPort := cfg.MailpitSMTPPort
+	if smtpPort <= 0 {
+		smtpPort = config.DefaultMailpitSMTPPort
+	}
+	httpPort := cfg.MailpitHTTPPort
+	if httpPort <= 0 {
+		httpPort = config.DefaultMailpitHTTPPort
+	}
+
+	if inspect == nil {
+		inspect = core.InspectPorts
+		if len(ownPIDs) > 0 {
+			ownPIDs = core.ExpandOwnPIDsWithChildren(ownPIDs)
+		}
+	}
+
+	statuses, err := inspect([]int{smtpPort, httpPort})
+	if err != nil {
+		return nil, err
+	}
+	statusByPort := make(map[int]core.PortStatus, len(statuses))
+	for _, st := range statuses {
+		statusByPort[st.Port] = st
+	}
+
+	reserved := reservedCorePortsMap(cfg)
+	reserved[smtpPort] = true
+	reserved[httpPort] = true
+
+	targets := []struct {
+		serviceID   string
+		serviceName string
+		port        int
+	}{
+		{serviceID: "mailpit-smtp", serviceName: "Mailpit SMTP", port: smtpPort},
+		{serviceID: "mailpit-http", serviceName: "Mailpit HTTP", port: httpPort},
+	}
+
+	var conflicts []core.PortConflictInfo
+	for _, target := range targets {
+		st, ok := statusByPort[target.port]
+		if !ok || !st.InUse || (ownPIDs != nil && ownPIDs[st.PID]) {
+			continue
+		}
+		if reclaimed, recErr := core.ReclaimOrphanPort(st, runtimeBinDirs); recErr == nil && reclaimed {
+			continue
+		}
+
+		suggested := core.SuggestSafePortForService(target.serviceID, target.port, reserved, inspect)
+		if suggested > 0 {
+			reserved[suggested] = true
+		}
+		procName := strings.TrimSpace(st.ProcessName)
+		if procName == "" {
+			procName = "proses lain"
+		}
+		conflicts = append(conflicts, core.PortConflictInfo{
+			ServiceID:     target.serviceID,
+			ServiceName:   target.serviceName,
+			Port:          target.port,
+			PID:           st.PID,
+			ProcessName:   procName,
+			SuggestedPort: suggested,
+			Message:       core.FormatPortConflictMessage(target.serviceName, target.port, st.PID, procName, suggested),
+		})
+	}
+	return conflicts, nil
 }
 
 // SwitchToSafePorts memindahkan port layanan yang bentrok ke port aman yang tersedia,

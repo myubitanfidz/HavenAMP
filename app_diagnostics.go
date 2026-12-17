@@ -97,6 +97,9 @@ func (a *App) diagnosticsEngine(s appSnapshot) *diagnostics.Engine {
 					sslDomains = append(sslDomains, p.Domain)
 				}
 			}
+			if shouldAuditMailpitSSL(s.mailpit, s.sslMgr) {
+				sslDomains = append(sslDomains, vhost.DefaultMailpitDomain)
+			}
 			snap := diagnostics.ProbeSSLWindows(
 				s.sslMgr.RootCertPath(),
 				s.sslMgr.RootKeyPath(),
@@ -127,7 +130,7 @@ func (a *App) diagnosticsEngine(s appSnapshot) *diagnostics.Engine {
 		},
 		diagnostics.CheckIDHostsHelper: func(ctx context.Context) (diagnostics.CheckItem, error) {
 			helperPath := a.cachedHostsHelperPath(s.paths.BinDir)
-			domains := collectManagedDomains(s.registry, s.paths)
+			domains := collectManagedDomains(s.registry, s.paths, s.mailpit)
 			return diagnostics.ProbeHostsAndHelper(helperPath, vhost.DefaultWindowsHostsPath, domains), nil
 		},
 	}
@@ -168,10 +171,19 @@ func (a *App) diagnosticsEngine(s appSnapshot) *diagnostics.Engine {
 					}
 				}
 			}
+			if s.mailpit != nil && s.mailpit.IsInstalled() {
+				if _, certErr := s.sslMgr.EnsureDomainCert(vhost.DefaultMailpitDomain); certErr != nil {
+					return "", certErr
+				}
+			}
 			if err := vhost.RunTrustCAElevated(ctx, helperPath, pair.CertPath); err != nil {
 				return "", mapDiagnosticUACError(err)
 			}
 			s.sslMgr.InvalidateTrustCache()
+			if s.mailpit != nil && s.mailpit.IsInstalled() {
+				vhostGen := a.refreshMailpitVHostGenLocked()
+				_ = syncVHosts(s.registry, vhostGen, s.nginx, true)
+			}
 			return "Root CA dan sertifikat SSL lokal berhasil dipasang ulang", nil
 		},
 		diagnostics.CheckIDPortConflicts: func(ctx context.Context) (string, error) {
@@ -228,7 +240,7 @@ func (a *App) diagnosticsEngine(s appSnapshot) *diagnostics.Engine {
 			if runHosts == nil {
 				runHosts = vhost.RunHostsHelperElevated
 			}
-			domains := collectManagedDomains(s.registry, s.paths)
+			domains := collectManagedDomains(s.registry, s.paths, s.mailpit)
 			if err := runHosts(ctx, helperPath, s.paths.TmpDir, domains); err != nil {
 				return "", mapDiagnosticUACError(err)
 			}

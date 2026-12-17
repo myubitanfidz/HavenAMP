@@ -7,6 +7,7 @@ import (
     "errors"
     "fmt"
     "math"
+    "net/http"
     "os"
     "path/filepath"
     "strings"
@@ -113,6 +114,7 @@ type App struct {
     pickDBRestoreFileFn func(ctx context.Context, targetDB string) (string, error)
     dbBackupRunningFn   func() bool
     installMailpitFn    func(ctx context.Context, destBinaryPath string, opts installer.MailpitInstallOptions) (installer.MailpitInstallResult, error)
+    mailpitHTTPClient   *http.Client
     createMu            sync.Mutex
     createCancel        context.CancelFunc
 }
@@ -141,8 +143,9 @@ type appSnapshot struct {
     versionCache     *drivers.BinaryVersionCache
     globalPHPVersion string
     globalPHPPort    int
-    runHosts         func(ctx context.Context, helperExePath string, tmpDir string, domains []string) error
-    installMailpitFn func(ctx context.Context, destBinaryPath string, opts installer.MailpitInstallOptions) (installer.MailpitInstallResult, error)
+    runHosts          func(ctx context.Context, helperExePath string, tmpDir string, domains []string) error
+    installMailpitFn  func(ctx context.Context, destBinaryPath string, opts installer.MailpitInstallOptions) (installer.MailpitInstallResult, error)
+    mailpitHTTPClient *http.Client
 }
 
 func (a *App) snapshot() (appSnapshot, error) {
@@ -170,8 +173,9 @@ func (a *App) snapshot() (appSnapshot, error) {
         versionCache:     a.versionCache,
         globalPHPVersion: a.globalPHPVersion,
         globalPHPPort:    a.globalPHPPort,
-        runHosts:         a.runHostsHelper,
-        installMailpitFn: a.installMailpitFn,
+        runHosts:          a.runHostsHelper,
+        installMailpitFn:  a.installMailpitFn,
+        mailpitHTTPClient: a.mailpitHTTPClient,
     }, nil
 }
 
@@ -538,13 +542,16 @@ func (a *App) initializeLocked() error {
     if a.phpPools == nil {
         a.phpPools = drivers.NewPHPPoolManager(a.pm, a.paths)
     }
-
-    if err := a.refreshPHPStateLocked(); err != nil {
-        return err
-    }
     a.mailpit = a.newMailpitDriverLocked()
     if a.installMailpitFn == nil {
         a.installMailpitFn = installer.InstallLatestMailpit
+    }
+    if a.mailpitHTTPClient == nil {
+        a.mailpitHTTPClient = newMailpitHTTPClient()
+    }
+
+    if err := a.refreshPHPStateLocked(); err != nil {
+        return err
     }
     return nil
 }
@@ -570,6 +577,10 @@ func (a *App) rebuildVHostGeneratorWithPortsLocked(globalPort int, versionPorts 
         SSLDir:              filepath.Join(a.paths.EtcDir, "ssl"),
         AdminerDir:          adminerDirForPaths(a.paths),
         AdminerDomain:       vhost.DefaultAdminerDomain,
+        MailpitBinaryPath:   a.paths.MailpitBinary(),
+        MailpitDomain:       vhost.DefaultMailpitDomain,
+        MailpitHTTPPort:     a.cfg.MailpitHTTPPort,
+        MailpitSSLEnabled:   isMailpitSSLActive(a.mailpit, a.sslMgr),
         HTTPPort:            a.cfg.Ports.HTTP,
         HTTPSPort:           a.cfg.Ports.HTTPS,
         GlobalFastCGIPort:   globalPort,

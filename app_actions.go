@@ -7,6 +7,7 @@ import (
     "errors"
     "fmt"
     "net/url"
+    "os"
     "os/exec"
     "path/filepath"
     "strings"
@@ -16,6 +17,7 @@ import (
 
     "havenamp/internal/config"
     "havenamp/internal/drivers"
+    "havenamp/internal/project"
     "havenamp/internal/setup"
     "havenamp/internal/share"
     "havenamp/internal/ssl"
@@ -316,6 +318,13 @@ func (a *App) TrustLocalRootCA() (ssl.Status, error) {
     }
 
     sslMgr.InvalidateTrustCache()
+    if s.mailpit != nil && s.mailpit.IsInstalled() {
+        if _, err := sslMgr.EnsureDomainCert(vhost.DefaultMailpitDomain); err != nil {
+            return ssl.Status{}, err
+        }
+        vhostGen := a.refreshMailpitVHostGenLocked()
+        _ = syncVHosts(s.registry, vhostGen, s.nginx, true)
+    }
     return sslMgr.Status(), nil
 }
 
@@ -460,7 +469,7 @@ func (a *App) AddProject(rootPath string, customDomain string) (ProjectSyncResul
         return ProjectSyncResult{}, err
     }
 
-    result := a.syncVHostsAndHosts(s.registry, s.vhostGen, s.nginx, s.paths, s.runHosts)
+    result := a.syncVHostsAndHosts(s.registry, s.vhostGen, s.nginx, s.paths, s.runHosts, s.mailpit)
     result.Project = &project
     return result, nil
 }
@@ -480,7 +489,7 @@ func (a *App) RelocateProject(id string, newRootPath string) (ProjectSyncResult,
         return ProjectSyncResult{}, err
     }
 
-    result := a.syncVHostsAndHosts(s.registry, s.vhostGen, s.nginx, s.paths, s.runHosts)
+    result := a.syncVHostsAndHosts(s.registry, s.vhostGen, s.nginx, s.paths, s.runHosts, s.mailpit)
     result.Project = &project
     return result, nil
 }
@@ -505,7 +514,7 @@ func (a *App) RemoveProject(id string) (ProjectSyncResult, error) {
         return ProjectSyncResult{}, err
     }
 
-    result := a.syncVHostsAndHosts(s.registry, s.vhostGen, s.nginx, s.paths, s.runHosts)
+    result := a.syncVHostsAndHosts(s.registry, s.vhostGen, s.nginx, s.paths, s.runHosts, s.mailpit)
     result.Project = &removed
     return result, nil
 }
@@ -520,7 +529,56 @@ func (a *App) SyncAllVHostsAndHosts() (ProjectSyncResult, error) {
         return ProjectSyncResult{}, err
     }
 
-    return a.syncVHostsAndHosts(s.registry, s.vhostGen, s.nginx, s.paths, s.runHosts), nil
+    vhostGen := a.ensureMailpitVHostConfigLocked(s)
+    return a.syncVHostsAndHosts(s.registry, vhostGen, s.nginx, s.paths, s.runHosts, s.mailpit), nil
+}
+
+// SyncProjectMailEnv memperbarui konfigurasi MAIL_* pada berkas .env proyek agar mengarah ke SMTP Mailpit lokal.
+func (a *App) SyncProjectMailEnv(projectID string) ActionResult {
+    a.opMu.Lock()
+    defer a.opMu.Unlock()
+
+    s, err := a.snapshot()
+    if err != nil {
+        return ActionResult{Success: false, Message: err.Error()}
+    }
+    if s.registry == nil {
+        return ActionResult{Success: false, Message: "Registry proyek belum siap"}
+    }
+
+    trimmedID := strings.TrimSpace(projectID)
+    if trimmedID == "" {
+        return ActionResult{Success: false, Message: "ID proyek tidak boleh kosong"}
+    }
+
+    proj, ok := s.registry.Get(trimmedID)
+    if !ok {
+        return ActionResult{Success: false, Message: fmt.Sprintf("Proyek dengan ID %q tidak ditemukan", trimmedID)}
+    }
+
+    rootPath := strings.TrimSpace(proj.RootPath)
+    if rootPath == "" {
+        return ActionResult{Success: false, Message: fmt.Sprintf("Path root proyek %s kosong", proj.Name)}
+    }
+    info, statErr := os.Stat(rootPath)
+    if statErr != nil || !info.IsDir() {
+        return ActionResult{Success: false, Message: fmt.Sprintf("Folder proyek %s tidak ditemukan di %s", proj.Name, rootPath)}
+    }
+
+    smtpPort := s.cfg.MailpitSMTPPort
+    if smtpPort <= 0 {
+        smtpPort = config.DefaultMailpitSMTPPort
+    }
+
+    envPath := filepath.Join(rootPath, ".env")
+    if err := project.PatchProjectMailEnv(envPath, smtpPort); err != nil {
+        return ActionResult{Success: false, Message: fmt.Sprintf("Gagal menyinkronkan .env proyek %s: %v", proj.Name, err)}
+    }
+
+    return ActionResult{
+        Success: true,
+        Message: fmt.Sprintf("Konfigurasi MAIL_* di %s disinkronkan ke 127.0.0.1:%d", envPath, smtpPort),
+    }
 }
 
 // OpenProjectInBrowser membuka domain proyek di browser default Windows dengan skema HTTP atau HTTPS.
@@ -601,7 +659,7 @@ func (a *App) OpenAdminer() (ActionResult, error) {
 
     needHostsSync := !vhost.HasManagedDomain(vhost.DefaultWindowsHostsPath, vhost.DefaultAdminerDomain)
     helperPath := a.cachedHostsHelperPath(paths.BinDir)
-    domains := collectManagedDomains(registry, paths)
+    domains := collectManagedDomains(registry, paths, s.mailpit)
 
     if needHostsSync {
         if helperPath == "" {
@@ -644,10 +702,13 @@ func adminerDirForPaths(paths drivers.RuntimePaths) string {
     return filepath.Join(paths.BinDir, "adminer")
 }
 
-func collectManagedDomains(registry *vhost.Registry, paths drivers.RuntimePaths) []string {
+func collectManagedDomains(registry *vhost.Registry, paths drivers.RuntimePaths, mailpit drivers.ServiceDriver) []string {
     domains := registry.Domains()
     if vhost.HasAdminerBinary(adminerDirForPaths(paths)) {
         domains = append(domains, vhost.DefaultAdminerDomain)
+    }
+    if mailpit != nil && mailpit.IsInstalled() {
+        domains = append(domains, vhost.DefaultMailpitDomain)
     }
     return domains
 }
@@ -665,7 +726,9 @@ func syncVHosts(registry *vhost.Registry, vhostGen *vhost.NginxGenerator, nginx 
     if err != nil {
         warnings = append(warnings, fmt.Sprintf("Generator vhost Nginx gagal: %v", err))
     } else if (!reloadOnlyIfChanged || changed) && nginx.Status().Running {
-        if err := nginx.Reload(); err != nil {
+        if err := nginx.EnsureWebSocketMap(); err != nil {
+            warnings = append(warnings, fmt.Sprintf("Perbarui map WebSocket nginx.conf gagal: %v", err))
+        } else if err := nginx.Reload(); err != nil {
             warnings = append(warnings, fmt.Sprintf("Reload Nginx gagal: %v", err))
         } else {
             reloaded = true
@@ -686,6 +749,7 @@ func (a *App) syncVHostsAndHosts(
     nginx *drivers.NginxDriver,
     paths drivers.RuntimePaths,
     runHosts func(ctx context.Context, helperExePath string, tmpDir string, domains []string) error,
+    mailpit drivers.ServiceDriver,
 ) ProjectSyncResult {
     result := syncVHostsOnly(registry, vhostGen, nginx)
     result.HostsSynced = false
@@ -703,7 +767,7 @@ func (a *App) syncVHostsAndHosts(
             runHosts = vhost.RunHostsHelperElevated
         }
         ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-        err := runHosts(ctx, helperPath, paths.TmpDir, collectManagedDomains(registry, paths))
+        err := runHosts(ctx, helperPath, paths.TmpDir, collectManagedDomains(registry, paths, mailpit))
         cancel()
 
         if err == nil {
@@ -724,6 +788,13 @@ func formatHTTPURL(domain string, httpPort int) string {
         return fmt.Sprintf("http://%s:%d", domain, httpPort)
     }
     return fmt.Sprintf("http://%s", domain)
+}
+
+func formatHTTPSURL(domain string, httpsPort int) string {
+    if httpsPort > 0 && httpsPort != 443 {
+        return fmt.Sprintf("https://%s:%d", domain, httpsPort)
+    }
+    return fmt.Sprintf("https://%s", domain)
 }
 
 func (a *App) launchURL(ctx context.Context, url string) error {
