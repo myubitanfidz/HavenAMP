@@ -29,24 +29,6 @@ type envEntry struct {
 // when envPath does not exist), uncommenting Laravel 11/12 commented DB_* lines in-place and
 // writing atomically while preserving existing comments, blank lines, and line endings.
 func PatchLaravelEnv(envPath string, params LaravelEnvParams) error {
-	trimmedPath := strings.TrimSpace(envPath)
-	if trimmedPath == "" {
-		return errors.New("path file .env tidak boleh kosong")
-	}
-
-	for _, s := range []string{
-		params.AppURL,
-		params.DBConnection,
-		params.DBHost,
-		params.DBDatabase,
-		params.DBUsername,
-		params.DBPassword,
-	} {
-		if strings.ContainsAny(s, "\r\n") {
-			return errors.New("nilai parameter .env tidak boleh mengandung newline")
-		}
-	}
-
 	port := params.DBPort
 	if port <= 0 {
 		port = 3306
@@ -62,8 +44,42 @@ func PatchLaravelEnv(envPath string, params LaravelEnvParams) error {
 		{key: "DB_PASSWORD", value: params.DBPassword},
 	}
 
+	return patchEnvKeys(envPath, entries)
+}
+
+// PatchProjectMailEnv updates MAIL_* SMTP keys in envPath to point at local Mailpit
+// while preserving APP_KEY, DB_* settings, comments, blank lines, and line endings.
+func PatchProjectMailEnv(envPath string, smtpPort int) error {
+	if smtpPort <= 0 {
+		smtpPort = 1025
+	}
+	if smtpPort > 65535 {
+		return fmt.Errorf("port SMTP Mailpit %d tidak valid", smtpPort)
+	}
+
+	entries := []envEntry{
+		{key: "MAIL_MAILER", value: "smtp"},
+		{key: "MAIL_HOST", value: "127.0.0.1"},
+		{key: "MAIL_PORT", value: strconv.Itoa(smtpPort)},
+		{key: "MAIL_USERNAME", value: "null"},
+		{key: "MAIL_PASSWORD", value: "null"},
+		{key: "MAIL_ENCRYPTION", value: "null"},
+	}
+
+	return patchEnvKeys(envPath, entries)
+}
+
+func patchEnvKeys(envPath string, entries []envEntry) error {
+	trimmedPath := strings.TrimSpace(envPath)
+	if trimmedPath == "" {
+		return errors.New("path file .env tidak boleh kosong")
+	}
+
 	targetMap := make(map[string]string, len(entries))
 	for _, e := range entries {
+		if strings.ContainsAny(e.key, "\r\n") || strings.ContainsAny(e.value, "\r\n") {
+			return errors.New("nilai parameter .env tidak boleh mengandung newline")
+		}
 		targetMap[e.key] = e.value
 	}
 
