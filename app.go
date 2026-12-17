@@ -76,8 +76,9 @@ type App struct {
     nginx           *drivers.NginxDriver
     php             *drivers.PHPDriver
     phpPools        *drivers.PHPPoolManager
-    mysql               *drivers.MySQLDriver
-    dbMgr               *db.MySQLManager
+    mysql           *drivers.MySQLDriver
+    mailpit         drivers.ServiceDriver
+    dbMgr           *db.MySQLManager
     dbBackupMgr         *dbbackup.Manager
     registry            *vhost.Registry
     vhostGen        *vhost.NginxGenerator
@@ -128,6 +129,7 @@ type appSnapshot struct {
     php          *drivers.PHPDriver
     phpPools     *drivers.PHPPoolManager
     mysql        *drivers.MySQLDriver
+    mailpit      drivers.ServiceDriver
     dbMgr        *db.MySQLManager
     dbBackupMgr  *dbbackup.Manager
     registry     *vhost.Registry
@@ -155,6 +157,7 @@ func (a *App) snapshot() (appSnapshot, error) {
         php:              a.php,
         phpPools:         a.phpPools,
         mysql:            a.mysql,
+        mailpit:          a.mailpit,
         dbMgr:            a.dbMgr,
         dbBackupMgr:      a.dbBackupMgr,
         registry:         a.registry,
@@ -535,7 +538,18 @@ func (a *App) initializeLocked() error {
     if err := a.refreshPHPStateLocked(); err != nil {
         return err
     }
+    a.mailpit = a.newMailpitDriverLocked()
     return nil
+}
+
+func (a *App) newMailpitDriverLocked() *drivers.MailpitDriver {
+    return drivers.NewMailpitDriver(a.pm, drivers.MailpitConfig{
+        Paths:       a.paths,
+        SMTPPort:    a.cfg.MailpitSMTPPort,
+        HTTPPort:    a.cfg.MailpitHTTPPort,
+        StorageMode: a.cfg.MailpitStorageMode,
+        MaxMessages: a.cfg.MailpitMaxMessages,
+    })
 }
 
 func (a *App) rebuildVHostGeneratorLocked() error {
@@ -1003,7 +1017,11 @@ func (a *App) StopAllServices() (ActionResult, error) {
         return ActionResult{}, err
     }
     shareMgr := s.shareMgr
-    ordered := []drivers.ServiceDriver{s.nginx, s.php, s.mysql}
+    ordered := make([]drivers.ServiceDriver, 0, 4)
+    ordered = append(ordered, s.nginx, s.php, s.mysql)
+    if s.mailpit != nil {
+        ordered = append(ordered, s.mailpit)
+    }
     pm := s.pm
 
     slotWarnings := make([]string, 1+len(ordered))
@@ -1021,6 +1039,9 @@ func (a *App) StopAllServices() (ActionResult, error) {
     for i, drv := range ordered {
         go func(idx int, d drivers.ServiceDriver) {
             defer wg.Done()
+            if d == nil {
+                return
+            }
             if d.ID() == "php" {
                 if err := stopPHPPoolsForSnapshot(s); err != nil {
                     slotWarnings[1+idx] = fmt.Sprintf("%s: %v", d.DisplayName(), err)
@@ -1056,7 +1077,7 @@ func (a *App) StopAllServices() (ActionResult, error) {
     }, nil
 }
 
-// StartService menyalakan satu layanan spesifik (nginx, php, atau mysql).
+// StartService menyalakan satu layanan spesifik (nginx, php, mysql, atau mailpit).
 func (a *App) StartService(serviceID string) error {
     a.opMu.Lock()
     defer a.opMu.Unlock()
@@ -1150,6 +1171,11 @@ func (a *App) getDriverLocked(serviceID string) (drivers.ServiceDriver, error) {
         return a.php, nil
     case "mysql":
         return a.mysql, nil
+    case "mailpit":
+        if a.mailpit == nil {
+            return nil, fmt.Errorf("layanan %q belum diinisialisasi", serviceID)
+        }
+        return a.mailpit, nil
     default:
         return nil, fmt.Errorf("layanan %q tidak dikenali", serviceID)
     }
@@ -1264,6 +1290,7 @@ func (a *App) ownServicePIDs(nginx *drivers.NginxDriver, php *drivers.PHPDriver,
     }
     a.stateMu.RLock()
     phpPools := a.phpPools
+    mailpit := a.mailpit
     a.stateMu.RUnlock()
     if phpPools != nil {
         for _, pid := range phpPools.AllPIDs() {
@@ -1274,6 +1301,13 @@ func (a *App) ownServicePIDs(nginx *drivers.NginxDriver, php *drivers.PHPDriver,
     }
     if mysql != nil {
         for _, pid := range mysql.Status().PIDs {
+            if pid > 0 {
+                pids[pid] = true
+            }
+        }
+    }
+    if mailpit != nil {
+        for _, pid := range mailpit.Status().PIDs {
             if pid > 0 {
                 pids[pid] = true
             }

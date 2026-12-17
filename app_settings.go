@@ -26,6 +26,10 @@ type SettingsPayload struct {
     StartMinimized      bool   `json:"startMinimized,omitempty"`
     AutoStartServices   bool   `json:"autoStartServices,omitempty"`
     SkipMySQLOnStartAll bool   `json:"skipMysqlOnStartAll,omitempty"`
+    MailpitSMTPPort     int    `json:"mailpitSmtpPort,omitempty"`
+    MailpitHTTPPort     int    `json:"mailpitHttpPort,omitempty"`
+    MailpitStorageMode  string `json:"mailpitStorageMode,omitempty"`
+    MailpitMaxMessages  int    `json:"mailpitMaxMessages,omitempty"`
 }
 
 // SettingsResult merangkum konfigurasi tersimpan beserta layanan yang direstart otomatis.
@@ -73,6 +77,18 @@ func (a *App) UpdateSettings(input SettingsPayload) (SettingsResult, error) {
     nextCfg.StartMinimized = input.StartMinimized
     nextCfg.AutoStartServices = input.AutoStartServices
     nextCfg.SkipMySQLOnStartAll = input.SkipMySQLOnStartAll
+    if input.MailpitSMTPPort != 0 {
+        nextCfg.MailpitSMTPPort = input.MailpitSMTPPort
+    }
+    if input.MailpitHTTPPort != 0 {
+        nextCfg.MailpitHTTPPort = input.MailpitHTTPPort
+    }
+    if trimmedMode := strings.TrimSpace(input.MailpitStorageMode); trimmedMode != "" {
+        nextCfg.MailpitStorageMode = strings.ToLower(trimmedMode)
+    }
+    if input.MailpitMaxMessages != 0 {
+        nextCfg.MailpitMaxMessages = input.MailpitMaxMessages
+    }
 
     return a.applyConfigUpdateLocked(nextCfg, false)
 }
@@ -82,7 +98,7 @@ func (a *App) applyConfigUpdateLocked(nextCfg config.AppConfig, forceStartChange
     if err != nil {
         return SettingsResult{}, err
     }
-    prevCfg, paths, prevNginx, prevPHP, prevPHPPools, prevMySQL, registry := s.cfg, s.paths, s.nginx, s.php, s.phpPools, s.mysql, s.registry
+    prevCfg, paths, prevNginx, prevPHP, prevPHPPools, prevMySQL, prevMailpit, registry := s.cfg, s.paths, s.nginx, s.php, s.phpPools, s.mysql, s.mailpit, s.registry
 
     if err := config.Validate(nextCfg); err != nil {
         return SettingsResult{}, err
@@ -92,6 +108,9 @@ func (a *App) applyConfigUpdateLocked(nextCfg config.AppConfig, forceStartChange
     nextCfg.MemoryProfile = normalizeMemoryProfileValue(nextCfg.MemoryProfile)
     profileChanged := prevProfile != nextCfg.MemoryProfile
 
+    prevMailpitMode := normalizeMailpitStorageModeValue(prevCfg.MailpitStorageMode)
+    nextCfg.MailpitStorageMode = normalizeMailpitStorageModeValue(nextCfg.MailpitStorageMode)
+
     phpChanged := prevCfg.Ports.PHPCGIBase != nextCfg.Ports.PHPCGIBase ||
         prevCfg.PHPPoolWorkers != nextCfg.PHPPoolWorkers ||
         profileChanged
@@ -100,15 +119,21 @@ func (a *App) applyConfigUpdateLocked(nextCfg config.AppConfig, forceStartChange
         phpChanged
     mysqlChanged := prevCfg.Ports.MySQL != nextCfg.Ports.MySQL ||
         profileChanged
+    mailpitChanged := prevCfg.MailpitSMTPPort != nextCfg.MailpitSMTPPort ||
+        prevCfg.MailpitHTTPPort != nextCfg.MailpitHTTPPort ||
+        prevMailpitMode != nextCfg.MailpitStorageMode ||
+        prevCfg.MailpitMaxMessages != nextCfg.MailpitMaxMessages
     pathToggleChanged := prevCfg.SyncUserPath != nextCfg.SyncUserPath
 
     nginxWasRunning := prevNginx != nil && prevNginx.Status().Running
     phpWasRunning := isAnyPHPActive(s)
     mysqlWasRunning := prevMySQL != nil && prevMySQL.Status().Running
+    mailpitWasRunning := prevMailpit != nil && prevMailpit.Status().Running
 
     restartNginx := nginxChanged && (nginxWasRunning || forceStartChanged)
     restartPHP := phpChanged && phpWasRunning
     restartMySQL := mysqlChanged && (mysqlWasRunning || forceStartChanged)
+    restartMailpit := mailpitChanged && mailpitWasRunning
 
     warnings := make([]string, 0)
     if nginxChanged && nginxWasRunning {
@@ -133,6 +158,11 @@ func (a *App) applyConfigUpdateLocked(nextCfg config.AppConfig, forceStartChange
             warnings = append(warnings, fmt.Sprintf("Stop MySQL: %v", err))
         }
     }
+    if mailpitChanged && mailpitWasRunning {
+        if err := prevMailpit.Stop(); err != nil {
+            warnings = append(warnings, fmt.Sprintf("Stop Mailpit: %v", err))
+        }
+    }
 
     cfgPath := filepath.Join(paths.Root, "config", "app.json")
     if err := config.Save(cfgPath, nextCfg); err != nil {
@@ -145,9 +175,13 @@ func (a *App) applyConfigUpdateLocked(nextCfg config.AppConfig, forceStartChange
         a.stateMu.Unlock()
         return SettingsResult{}, err
     }
+    if mailpitChanged || a.mailpit == nil {
+        a.mailpit = a.newMailpitDriverLocked()
+    }
     nginx := a.nginx
     php := a.php
     mysql := a.mysql
+    mailpit := a.mailpit
     vhostGen := a.vhostGen
     a.stateMu.Unlock()
 
@@ -198,7 +232,7 @@ func (a *App) applyConfigUpdateLocked(nextCfg config.AppConfig, forceStartChange
         }
     }
 
-    restarted := make([]string, 0, 3)
+    restarted := make([]string, 0, 4)
     if restartPHP {
         if updatedSnap, snapErr := a.snapshot(); snapErr == nil {
             if err := startPHPPoolsForSnapshot(updatedSnap); err != nil {
@@ -220,6 +254,13 @@ func (a *App) applyConfigUpdateLocked(nextCfg config.AppConfig, forceStartChange
             warnings = append(warnings, fmt.Sprintf("Start ulang MySQL gagal: %v", err))
         } else {
             restarted = append(restarted, "MySQL")
+        }
+    }
+    if restartMailpit && mailpit != nil && mailpit.IsInstalled() {
+        if err := mailpit.Start(); err != nil {
+            warnings = append(warnings, fmt.Sprintf("Start ulang Mailpit gagal: %v", err))
+        } else {
+            restarted = append(restarted, "Mailpit")
         }
     }
 
@@ -249,7 +290,18 @@ func (a *App) ResetDefaultSettings() (SettingsResult, error) {
         StartMinimized:      def.StartMinimized,
         AutoStartServices:   def.AutoStartServices,
         SkipMySQLOnStartAll: def.SkipMySQLOnStartAll,
+        MailpitSMTPPort:     def.MailpitSMTPPort,
+        MailpitHTTPPort:     def.MailpitHTTPPort,
+        MailpitStorageMode:  def.MailpitStorageMode,
+        MailpitMaxMessages:  def.MailpitMaxMessages,
     })
+}
+
+func normalizeMailpitStorageModeValue(mode string) string {
+    if strings.EqualFold(strings.TrimSpace(mode), config.MailpitStorageEphemeral) {
+        return config.MailpitStorageEphemeral
+    }
+    return config.MailpitStoragePersistent
 }
 
 func normalizeMemoryProfileValue(profile string) string {

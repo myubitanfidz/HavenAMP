@@ -21,6 +21,7 @@ import (
     "time"
 
     "havenamp/internal/config"
+    "havenamp/internal/drivers"
     "havenamp/internal/project"
     "havenamp/internal/sys"
     "havenamp/internal/updater"
@@ -1304,5 +1305,192 @@ func TestAppSkipMySQLOnStartAllAndOnDemandAdminer(t *testing.T) {
     }
     if !hasMySQLWarn {
         t.Fatalf("OpenAdminer harus memberi warning MySQL bila binary MySQL belum terpasang: %+v", adminerRes.Warnings)
+    }
+}
+
+type fakeMailpitService struct {
+    installed  bool
+    running    bool
+    port       int
+    pid        int
+    startCalls int
+    stopCalls  int
+}
+
+func (f *fakeMailpitService) ID() string          { return "mailpit" }
+func (f *fakeMailpitService) DisplayName() string { return "Mailpit" }
+func (f *fakeMailpitService) IsInstalled() bool   { return f.installed }
+func (f *fakeMailpitService) ValidateBinary() error {
+    return nil
+}
+func (f *fakeMailpitService) InitIfNeeded() error { return nil }
+func (f *fakeMailpitService) Start() error {
+    f.startCalls++
+    f.running = true
+    return nil
+}
+func (f *fakeMailpitService) Stop() error {
+    f.stopCalls++
+    f.running = false
+    return nil
+}
+func (f *fakeMailpitService) Reload() error { return f.Stop() }
+func (f *fakeMailpitService) Status() drivers.ServiceStatus {
+    var pids []int
+    if f.running && f.pid > 0 {
+        pids = []int{f.pid}
+    }
+    return drivers.ServiceStatus{
+        ID:        "mailpit",
+        Name:      "Mailpit",
+        Installed: f.installed,
+        Running:   f.running,
+        Port:      f.port,
+        PIDs:      pids,
+    }
+}
+func (f *fakeMailpitService) LogFiles() []string { return nil }
+
+func TestAppMailpitOnDemandLifecycleAndSettings(t *testing.T) {
+    runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+    app := newAppWithRuntimeRoot(runtimeRoot)
+
+    // 1. StartAllServices dan GetDashboardState tetap melewati Mailpit (on-demand).
+    dash, err := app.GetDashboardState()
+    if err != nil {
+        t.Fatalf("GetDashboardState gagal: %v", err)
+    }
+    if len(dash.Services) != 3 {
+        t.Fatalf("GetDashboardState.Services harus tetap 3 layanan inti, dapat %d", len(dash.Services))
+    }
+    for _, id := range dash.MissingBinaries {
+        if id == "mailpit" {
+            t.Fatalf("MissingBinaries tidak boleh berisi mailpit: %+v", dash.MissingBinaries)
+        }
+    }
+
+    startAllRes, err := app.StartAllServices()
+    if err != nil {
+        t.Fatalf("StartAllServices gagal: %v", err)
+    }
+    if len(startAllRes.Warnings) != 3 {
+        t.Fatalf("StartAllServices tanpa binary harus tetap 3 warning (PHP, Nginx, MySQL), dapat %d: %+v", len(startAllRes.Warnings), startAllRes.Warnings)
+    }
+    for _, w := range startAllRes.Warnings {
+        if strings.Contains(strings.ToLower(w), "mailpit") {
+            t.Fatalf("StartAllServices tidak boleh menyentuh Mailpit: %+v", startAllRes.Warnings)
+        }
+    }
+
+    // StartService("mailpit") diarahkan ke MailpitDriver (bukan layanan tak dikenal).
+    if err := app.StartService("mailpit"); err == nil || strings.Contains(err.Error(), "tidak dikenali") {
+        t.Fatalf("StartService(\"mailpit\") tanpa binary harus gagal karena belum terpasang, dapat: %v", err)
+    }
+
+    // 2. Uji StartService("mailpit"), ownServicePIDs(), StopAllServices(), dan restart saat UpdateSettings.
+    fake := &fakeMailpitService{installed: true, port: 8025, pid: 42424}
+    app.stateMu.Lock()
+    app.mailpit = fake
+    app.stateMu.Unlock()
+
+    if err := app.StartService("mailpit"); err != nil {
+        t.Fatalf("StartService(\"mailpit\") gagal: %v", err)
+    }
+    if !fake.running || fake.startCalls != 1 {
+        t.Fatalf("StartService(\"mailpit\") tidak menyalakan driver: %+v", fake)
+    }
+
+    snap, err := app.snapshot()
+    if err != nil {
+        t.Fatalf("snapshot gagal: %v", err)
+    }
+    if owned := app.ownServicePIDs(snap.nginx, snap.php, snap.mysql); !owned[42424] {
+        t.Fatalf("ownServicePIDs harus menyertakan PID Mailpit aktif (42424): %+v", owned)
+    }
+
+    stopRes, err := app.StopAllServices()
+    if err != nil || !stopRes.Success {
+        t.Fatalf("StopAllServices gagal: %+v (%v)", stopRes, err)
+    }
+    if fake.running || fake.stopCalls != 1 {
+        t.Fatalf("StopAllServices harus menghentikan Mailpit aktif: %+v", fake)
+    }
+
+    // Nyalakan kembali Mailpit sebelum mengubah pengaturan agar dihentikan & dibangun ulang.
+    if err := app.StartService("mailpit"); err != nil {
+        t.Fatalf("StartService(\"mailpit\") ulang gagal: %v", err)
+    }
+    cur, err := app.GetSettings()
+    if err != nil {
+        t.Fatalf("GetSettings gagal: %v", err)
+    }
+
+    updRes, err := app.UpdateSettings(SettingsPayload{
+        HTTPPort:            cur.Ports.HTTP,
+        HTTPSPort:           cur.Ports.HTTPS,
+        MySQLPort:           cur.Ports.MySQL,
+        PHPCGIBasePort:      cur.Ports.PHPCGIBase,
+        PHPPoolWorkers:      cur.PHPPoolWorkers,
+        MemoryProfile:       cur.MemoryProfile,
+        SyncUserPath:        cur.SyncUserPath,
+        MinimizeToTray:      cur.MinimizeToTray,
+        MailpitSMTPPort:     1026,
+        MailpitHTTPPort:     8026,
+        MailpitStorageMode:  config.MailpitStorageEphemeral,
+        MailpitMaxMessages:  1200,
+    })
+    if err != nil {
+        t.Fatalf("UpdateSettings Mailpit gagal: %v", err)
+    }
+    if fake.stopCalls != 2 || fake.running {
+        t.Fatalf("UpdateSettings saat Mailpit berjalan harus menghentikan driver lama dulu: stopCalls=%d running=%v", fake.stopCalls, fake.running)
+    }
+    if updRes.Config.MailpitSMTPPort != 1026 ||
+        updRes.Config.MailpitHTTPPort != 8026 ||
+        updRes.Config.MailpitStorageMode != config.MailpitStorageEphemeral ||
+        updRes.Config.MailpitMaxMessages != 1200 {
+        t.Fatalf("konfigurasi Mailpit hasil UpdateSettings tidak cocok: %+v", updRes.Config)
+    }
+
+    app.stateMu.RLock()
+    rebuiltDrv, ok := app.mailpit.(*drivers.MailpitDriver)
+    app.stateMu.RUnlock()
+    if !ok || rebuiltDrv == nil {
+        t.Fatalf("a.mailpit seharusnya dibangun ulang sebagai *drivers.MailpitDriver")
+    }
+    if ports := rebuiltDrv.Ports(); len(ports) != 2 || ports[0] != 1026 || ports[1] != 8026 {
+        t.Fatalf("port driver Mailpit hasil rebuild = %v, harap [1026 8026]", ports)
+    }
+
+    // Pemanggil lama yang mengirim field Mailpit nol/kosong tidak boleh mereset konfigurasi Mailpit.
+    legacyRes, err := app.UpdateSettings(SettingsPayload{
+        HTTPPort:       cur.Ports.HTTP,
+        HTTPSPort:      cur.Ports.HTTPS,
+        MySQLPort:      cur.Ports.MySQL,
+        PHPCGIBasePort: cur.Ports.PHPCGIBase,
+        PHPPoolWorkers: cur.PHPPoolWorkers,
+        SyncUserPath:   cur.SyncUserPath,
+        MinimizeToTray: cur.MinimizeToTray,
+    })
+    if err != nil {
+        t.Fatalf("UpdateSettings tanpa field Mailpit gagal: %v", err)
+    }
+    if legacyRes.Config.MailpitSMTPPort != 1026 ||
+        legacyRes.Config.MailpitHTTPPort != 8026 ||
+        legacyRes.Config.MailpitStorageMode != config.MailpitStorageEphemeral ||
+        legacyRes.Config.MailpitMaxMessages != 1200 {
+        t.Fatalf("UpdateSettings lama mereset konfigurasi Mailpit: %+v", legacyRes.Config)
+    }
+
+    // ResetDefaultSettings mengembalikan keempat pengaturan Mailpit ke default.
+    resetRes, err := app.ResetDefaultSettings()
+    if err != nil {
+        t.Fatalf("ResetDefaultSettings gagal: %v", err)
+    }
+    if resetRes.Config.MailpitSMTPPort != config.DefaultMailpitSMTPPort ||
+        resetRes.Config.MailpitHTTPPort != config.DefaultMailpitHTTPPort ||
+        resetRes.Config.MailpitStorageMode != config.MailpitStoragePersistent ||
+        resetRes.Config.MailpitMaxMessages != config.DefaultMailpitMaxMessages {
+        t.Fatalf("ResetDefaultSettings tidak mengembalikan default Mailpit: %+v", resetRes.Config)
     }
 }
