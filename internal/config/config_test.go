@@ -355,3 +355,118 @@ func TestLightweightBehaviorFlagsBackwardCompatAndRoundTrip(t *testing.T) {
         t.Fatalf("round-trip flag Mode Ringan bernilai false gagal: %+v", loadedDisabled)
     }
 }
+
+func TestMailpitConfigBackwardCompatRoundTripAndValidation(t *testing.T) {
+    def := DefaultAppConfig()
+    if def.MailpitSMTPPort != DefaultMailpitSMTPPort ||
+        def.MailpitHTTPPort != DefaultMailpitHTTPPort ||
+        def.MailpitStorageMode != MailpitStoragePersistent ||
+        def.MailpitMaxMessages != DefaultMailpitMaxMessages {
+        t.Fatalf("default Mailpit tidak sesuai: %+v", def)
+    }
+
+    tmpDir := t.TempDir()
+    legacyPath := filepath.Join(tmpDir, "config", "legacy-mailpit.json")
+    if err := os.MkdirAll(filepath.Dir(legacyPath), 0o755); err != nil {
+        t.Fatalf("gagal membuat direktori uji: %v", err)
+    }
+    legacyJSON := `{"version":"1.0.0","activeWebServer":"nginx","ports":{"http":80,"https":443,"mysql":3306,"phpCgiBase":9001},"phpPoolWorkers":4}`
+    if err := os.WriteFile(legacyPath, []byte(legacyJSON), 0o600); err != nil {
+        t.Fatalf("gagal menulis legacy-mailpit.json: %v", err)
+    }
+
+    loadedLegacy, err := Load(legacyPath)
+    if err != nil {
+        t.Fatalf("Load legacy-mailpit.json gagal: %v", err)
+    }
+    if loadedLegacy.MailpitSMTPPort != DefaultMailpitSMTPPort ||
+        loadedLegacy.MailpitHTTPPort != DefaultMailpitHTTPPort ||
+        loadedLegacy.MailpitStorageMode != MailpitStoragePersistent ||
+        loadedLegacy.MailpitMaxMessages != DefaultMailpitMaxMessages {
+        t.Fatalf("app.json lama gagal normalisasi default Mailpit: %+v", loadedLegacy)
+    }
+    if err := Validate(loadedLegacy); err != nil {
+        t.Fatalf("hasil Load app.json lama harus valid: %v", err)
+    }
+
+    zeroPath := filepath.Join(tmpDir, "config", "zero-mailpit.json")
+    zeroJSON := `{"mailpitSmtpPort":0,"mailpitHttpPort":0,"mailpitStorageMode":"  ","mailpitMaxMessages":0}`
+    if err := os.WriteFile(zeroPath, []byte(zeroJSON), 0o600); err != nil {
+        t.Fatalf("gagal menulis zero-mailpit.json: %v", err)
+    }
+    loadedZero, err := Load(zeroPath)
+    if err != nil {
+        t.Fatalf("Load zero-mailpit.json gagal: %v", err)
+    }
+    if loadedZero.MailpitSMTPPort != DefaultMailpitSMTPPort ||
+        loadedZero.MailpitHTTPPort != DefaultMailpitHTTPPort ||
+        loadedZero.MailpitStorageMode != MailpitStoragePersistent ||
+        loadedZero.MailpitMaxMessages != DefaultMailpitMaxMessages {
+        t.Fatalf("field nol/kosong Mailpit gagal normalisasi default: %+v", loadedZero)
+    }
+
+    custom := DefaultAppConfig()
+    custom.MailpitSMTPPort = 1026
+    custom.MailpitHTTPPort = 8026
+    custom.MailpitStorageMode = "  EPHEMERAL  "
+    custom.MailpitMaxMessages = 2000
+    if err := Validate(custom); err != nil {
+        t.Fatalf("konfigurasi Mailpit valid ditolak: %v", err)
+    }
+
+    customPath := filepath.Join(tmpDir, "config", "custom-mailpit.json")
+    if err := Save(customPath, custom); err != nil {
+        t.Fatalf("Save custom Mailpit gagal: %v", err)
+    }
+    loadedCustom, err := Load(customPath)
+    if err != nil {
+        t.Fatalf("Load custom Mailpit gagal: %v", err)
+    }
+    if loadedCustom.MailpitSMTPPort != 1026 ||
+        loadedCustom.MailpitHTTPPort != 8026 ||
+        loadedCustom.MailpitStorageMode != MailpitStorageEphemeral ||
+        loadedCustom.MailpitMaxMessages != 2000 {
+        t.Fatalf("round-trip Mailpit tidak cocok: %+v", loadedCustom)
+    }
+
+    invalidCases := []struct {
+        name string
+        edit func(*AppConfig)
+    }{
+        {"smtp-zero", func(c *AppConfig) { c.MailpitSMTPPort = 0 }},
+        {"smtp-overflow", func(c *AppConfig) { c.MailpitSMTPPort = 65536 }},
+        {"http-zero", func(c *AppConfig) { c.MailpitHTTPPort = 0 }},
+        {"http-overflow", func(c *AppConfig) { c.MailpitHTTPPort = 65536 }},
+        {"smtp-equals-http", func(c *AppConfig) { c.MailpitHTTPPort = c.MailpitSMTPPort }},
+        {"clash-http", func(c *AppConfig) { c.MailpitHTTPPort = c.Ports.HTTP }},
+        {"clash-https", func(c *AppConfig) { c.MailpitHTTPPort = c.Ports.HTTPS }},
+        {"clash-mysql", func(c *AppConfig) { c.MailpitSMTPPort = c.Ports.MySQL }},
+        {"clash-php-active", func(c *AppConfig) { c.MailpitSMTPPort = c.Ports.PHPCGIBase }},
+        {"clash-php-max-range", func(c *AppConfig) { c.MailpitHTTPPort = c.Ports.PHPCGIBase + MaxPHPWorkers - 1 }},
+        {"invalid-storage-mode", func(c *AppConfig) { c.MailpitStorageMode = "memory" }},
+        {"max-messages-zero", func(c *AppConfig) { c.MailpitMaxMessages = 0 }},
+        {"max-messages-over-limit", func(c *AppConfig) { c.MailpitMaxMessages = MaxMailpitMaxMessages + 1 }},
+    }
+    for _, tc := range invalidCases {
+        c := DefaultAppConfig()
+        tc.edit(&c)
+        if err := Validate(c); err == nil {
+            t.Fatalf("%s: Validate seharusnya menolak konfigurasi tidak valid: %+v", tc.name, c)
+        }
+    }
+
+    for _, mode := range []string{"", MailpitStoragePersistent, MailpitStorageEphemeral, " EPHEMERAL "} {
+        c := DefaultAppConfig()
+        c.MailpitStorageMode = mode
+        if err := Validate(c); err != nil {
+            t.Fatalf("mode %q seharusnya valid, dapat error: %v", mode, err)
+        }
+    }
+    for _, maxMsg := range []int{1, MaxMailpitMaxMessages} {
+        c := DefaultAppConfig()
+        c.MailpitMaxMessages = maxMsg
+        if err := Validate(c); err != nil {
+            t.Fatalf("MailpitMaxMessages %d seharusnya valid, dapat error: %v", maxMsg, err)
+        }
+    }
+}

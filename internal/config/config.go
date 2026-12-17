@@ -34,6 +34,13 @@ const (
     MaxValidPort  = 65535
     MinPHPWorkers = 1
     MaxPHPWorkers = 16
+
+    DefaultMailpitSMTPPort    = 1025
+    DefaultMailpitHTTPPort    = 8025
+    MailpitStoragePersistent  = "persistent"
+    MailpitStorageEphemeral   = "ephemeral"
+    DefaultMailpitMaxMessages = 500
+    MaxMailpitMaxMessages     = 50000
 )
 
 // PortsConfig menyimpan daftar port TCP yang dipakai layanan inti HavenAMP.
@@ -61,7 +68,11 @@ type AppConfig struct {
     AutoStartServices   bool        `json:"autoStartServices,omitempty"`
     SkipMySQLOnStartAll bool        `json:"skipMysqlOnStartAll,omitempty"`
     ShareProvider       string      `json:"shareProvider"`
-    ngrokAuthToken    string
+    MailpitSMTPPort     int         `json:"mailpitSmtpPort,omitempty"`
+    MailpitHTTPPort     int         `json:"mailpitHttpPort,omitempty"`
+    MailpitStorageMode  string      `json:"mailpitStorageMode,omitempty"`
+    MailpitMaxMessages  int         `json:"mailpitMaxMessages,omitempty"`
+    ngrokAuthToken      string
 }
 
 // NgrokAuthToken mengembalikan authtoken ngrok yang hanya tersedia di sisi backend Go.
@@ -99,9 +110,13 @@ func DefaultAppConfig() AppConfig {
         },
         PHPPoolWorkers: DefaultPHPWorkers,
         MemoryProfile:  MemoryProfileBalanced,
-        SyncUserPath:   true,
-        MinimizeToTray: true,
-        ShareProvider:  ProviderCloudflare,
+        SyncUserPath:       true,
+        MinimizeToTray:     true,
+        ShareProvider:      ProviderCloudflare,
+        MailpitSMTPPort:    DefaultMailpitSMTPPort,
+        MailpitHTTPPort:    DefaultMailpitHTTPPort,
+        MailpitStorageMode: MailpitStoragePersistent,
+        MailpitMaxMessages: DefaultMailpitMaxMessages,
     }
 }
 
@@ -119,6 +134,12 @@ func Validate(cfg AppConfig) error {
     if err := validatePortRange("PHP-CGI awal", cfg.Ports.PHPCGIBase); err != nil {
         return err
     }
+    if err := validatePortRange("Mailpit SMTP", cfg.MailpitSMTPPort); err != nil {
+        return err
+    }
+    if err := validatePortRange("Mailpit HTTP", cfg.MailpitHTTPPort); err != nil {
+        return err
+    }
 
     if cfg.PHPPoolWorkers < MinPHPWorkers || cfg.PHPPoolWorkers > MaxPHPWorkers {
         return fmt.Errorf("jumlah worker PHP harus di antara %d sampai %d", MinPHPWorkers, MaxPHPWorkers)
@@ -129,7 +150,7 @@ func Validate(cfg AppConfig) error {
         return fmt.Errorf("rentang port PHP-CGI (%d-%d) melebihi batas port %d", cfg.Ports.PHPCGIBase, lastPHPPort, MaxValidPort)
     }
 
-    used := make(map[int]string, 3+cfg.PHPPoolWorkers)
+    used := make(map[int]string, 5+cfg.PHPPoolWorkers)
     register := func(port int, owner string) error {
         if existing, clash := used[port]; clash {
             return fmt.Errorf("port %d bentrok antara %s dan %s", port, existing, owner)
@@ -152,6 +173,28 @@ func Validate(cfg AppConfig) error {
         if err := register(port, fmt.Sprintf("PHP worker #%d", i+1)); err != nil {
             return err
         }
+    }
+    if err := register(cfg.MailpitSMTPPort, "Mailpit SMTP"); err != nil {
+        return err
+    }
+    if err := register(cfg.MailpitHTTPPort, "Mailpit HTTP"); err != nil {
+        return err
+    }
+
+    phpRangeEnd := cfg.Ports.PHPCGIBase + MaxPHPWorkers - 1
+    if cfg.MailpitSMTPPort >= cfg.Ports.PHPCGIBase && cfg.MailpitSMTPPort <= phpRangeEnd {
+        return fmt.Errorf("port Mailpit SMTP (%d) bentrok dengan rentang port worker PHP (%d-%d)", cfg.MailpitSMTPPort, cfg.Ports.PHPCGIBase, phpRangeEnd)
+    }
+    if cfg.MailpitHTTPPort >= cfg.Ports.PHPCGIBase && cfg.MailpitHTTPPort <= phpRangeEnd {
+        return fmt.Errorf("port Mailpit HTTP (%d) bentrok dengan rentang port worker PHP (%d-%d)", cfg.MailpitHTTPPort, cfg.Ports.PHPCGIBase, phpRangeEnd)
+    }
+
+    storageMode := strings.ToLower(strings.TrimSpace(cfg.MailpitStorageMode))
+    if storageMode != "" && storageMode != MailpitStoragePersistent && storageMode != MailpitStorageEphemeral {
+        return fmt.Errorf("mode penyimpanan Mailpit %q tidak dikenali (gunakan %q atau %q)", cfg.MailpitStorageMode, MailpitStoragePersistent, MailpitStorageEphemeral)
+    }
+    if cfg.MailpitMaxMessages < 1 || cfg.MailpitMaxMessages > MaxMailpitMaxMessages {
+        return fmt.Errorf("batas pesan Mailpit harus di antara 1 sampai %d", MaxMailpitMaxMessages)
     }
 
     provider := strings.ToLower(strings.TrimSpace(cfg.ShareProvider))
@@ -296,6 +339,19 @@ func normalizeDefaults(cfg *AppConfig) {
     cfg.ShareProvider = strings.ToLower(strings.TrimSpace(cfg.ShareProvider))
     if cfg.ShareProvider == "" {
         cfg.ShareProvider = ProviderCloudflare
+    }
+    if cfg.MailpitSMTPPort <= 0 {
+        cfg.MailpitSMTPPort = DefaultMailpitSMTPPort
+    }
+    if cfg.MailpitHTTPPort <= 0 {
+        cfg.MailpitHTTPPort = DefaultMailpitHTTPPort
+    }
+    cfg.MailpitStorageMode = strings.ToLower(strings.TrimSpace(cfg.MailpitStorageMode))
+    if cfg.MailpitStorageMode == "" {
+        cfg.MailpitStorageMode = MailpitStoragePersistent
+    }
+    if cfg.MailpitMaxMessages <= 0 {
+        cfg.MailpitMaxMessages = DefaultMailpitMaxMessages
     }
 }
 
