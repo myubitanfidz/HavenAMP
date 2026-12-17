@@ -158,7 +158,26 @@ func (d *NginxDriver) InitIfNeeded() error {
     if !fileExists(d.cfg.Paths.NginxConfFile()) {
         return d.WriteConfig()
     }
-    return nil
+    return d.EnsureWebSocketMap()
+}
+
+// EnsureWebSocketMap memastikan nginx.conf memuat map $connection_upgrade untuk proxy WebSocket Mailpit.
+func (d *NginxDriver) EnsureWebSocketMap() error {
+    confFile := d.cfg.Paths.NginxConfFile()
+    if !fileExists(confFile) {
+        if !d.IsInstalled() {
+            return nil
+        }
+        return d.WriteConfig()
+    }
+    raw, err := os.ReadFile(confFile)
+    if err != nil {
+        return fmt.Errorf("gagal membaca konfigurasi Nginx %s: %w", confFile, err)
+    }
+    if strings.Contains(string(raw), "$connection_upgrade") {
+        return nil
+    }
+    return d.WriteConfig()
 }
 
 // WriteConfig mencetak ulang file nginx.conf sesuai port aktif dan pool PHP-CGI terbaru.
@@ -383,6 +402,11 @@ http {
     fastcgi_temp_path     "%s/fastcgi";
     uwsgi_temp_path       "%s/uwsgi";
     scgi_temp_path        "%s/scgi";
+
+    map $http_upgrade $connection_upgrade {
+        default upgrade;
+        ''      close;
+    }
 
     upstream havenamp_php_pool {
 %s    }

@@ -74,10 +74,29 @@ func TestNginxDriverInitGeneratesConfigAndSupportFiles(t *testing.T) {
         "combined buffer=32k flush=2s;",
         "gzip            on;",
         "text/plain text/css application/json application/javascript text/xml application/xml image/svg+xml",
+        "map $http_upgrade $connection_upgrade",
+        "default upgrade;",
+        "''      close;",
     } {
         if !strings.Contains(conf, expected) {
             t.Fatalf("nginx.conf tidak memuat %q:\n%s", expected, conf)
         }
+    }
+
+    // Pastikan EnsureWebSocketMap memperbarui nginx.conf lama yang belum memiliki $connection_upgrade.
+    legacyConf := "http {\n    server { listen 127.0.0.1:8080; }\n}\n"
+    if err := os.WriteFile(paths.NginxConfFile(), []byte(legacyConf), 0o644); err != nil {
+        t.Fatalf("gagal menulis legacy nginx.conf: %v", err)
+    }
+    if err := driver.EnsureWebSocketMap(); err != nil {
+        t.Fatalf("EnsureWebSocketMap gagal: %v", err)
+    }
+    upgradedRaw, err := os.ReadFile(paths.NginxConfFile())
+    if err != nil {
+        t.Fatalf("gagal membaca nginx.conf setelah upgrade: %v", err)
+    }
+    if !strings.Contains(string(upgradedRaw), "map $http_upgrade $connection_upgrade") {
+        t.Fatalf("nginx.conf seharusnya diperbarui dengan map WebSocket:\n%s", string(upgradedRaw))
     }
 
     if !fileExists(filepath.Join(paths.NginxConfDir(), "mime.types")) {
