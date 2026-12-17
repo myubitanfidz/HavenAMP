@@ -374,8 +374,9 @@ func checkUserPath(paths drivers.RuntimePaths, cfg config.AppConfig, skipRegistr
 }
 
 func checkCorePorts(in HealthCheckInput) HealthCheckItem {
+    effectiveWorkers := config.EffectivePHPWorkers(in.Config)
     ports := []int{in.Config.Ports.HTTP, in.Config.Ports.HTTPS, in.Config.Ports.MySQL}
-    for i := 0; i < in.Config.PHPPoolWorkers; i++ {
+    for i := 0; i < effectiveWorkers; i++ {
         ports = append(ports, in.Config.Ports.PHPCGIBase+i)
     }
 
@@ -435,7 +436,7 @@ func checkCorePorts(in HealthCheckInput) HealthCheckItem {
             continue
         }
         if st.Port >= in.Config.Ports.PHPCGIBase &&
-            st.Port < in.Config.Ports.PHPCGIBase+in.Config.PHPPoolWorkers &&
+            st.Port < in.Config.Ports.PHPCGIBase+effectiveWorkers &&
             phpRunning && strings.EqualFold(st.ProcessName, "php-cgi.exe") {
             continue
         }
@@ -456,7 +457,7 @@ func checkCorePorts(in HealthCheckInput) HealthCheckItem {
         Key:     "core_ports",
         Title:   "Ketersediaan Port TCP Inti",
         Status:  "ok",
-        Message: fmt.Sprintf("Port HTTP %d, HTTPS %d, MySQL %d, dan %d worker PHP aman tanpa bentrok", in.Config.Ports.HTTP, in.Config.Ports.HTTPS, in.Config.Ports.MySQL, in.Config.PHPPoolWorkers),
+        Message: fmt.Sprintf("Port HTTP %d, HTTPS %d, MySQL %d, dan %d worker PHP aman tanpa bentrok", in.Config.Ports.HTTP, in.Config.Ports.HTTPS, in.Config.Ports.MySQL, effectiveWorkers),
     }
 }
 

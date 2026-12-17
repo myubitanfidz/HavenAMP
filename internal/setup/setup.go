@@ -100,7 +100,7 @@ func Run(opts Options) (Report, error) {
     phpDriver := drivers.NewPHPDriver(pm, drivers.PHPConfig{
         Paths:       paths,
         BasePort:    cfg.Ports.PHPCGIBase,
-        WorkerCount: cfg.PHPPoolWorkers,
+        WorkerCount: config.EffectivePHPWorkers(cfg),
     })
     nginxDriver := drivers.NewNginxDriver(pm, drivers.NginxConfig{
         Paths:          paths,
@@ -138,8 +138,9 @@ func Run(opts Options) (Report, error) {
 
     // 3. Deteksi & inisialisasi MySQL
     mysqlDriver := drivers.NewMySQLDriver(pm, drivers.MySQLConfig{
-        Paths: paths,
-        Port:  cfg.Ports.MySQL,
+        Paths:         paths,
+        Port:          cfg.Ports.MySQL,
+        MemoryProfile: cfg.MemoryProfile,
     })
 
     mysqlReady := false
@@ -232,7 +233,7 @@ func setupPHP(paths drivers.RuntimePaths, pm *core.ProcessManager, cfg config.Ap
     phpDriver := drivers.NewPHPDriver(pm, drivers.PHPConfig{
         Paths:       paths,
         BasePort:    cfg.Ports.PHPCGIBase,
-        WorkerCount: cfg.PHPPoolWorkers,
+        WorkerCount: config.EffectivePHPWorkers(cfg),
     })
     if err := phpDriver.InitIfNeeded(); err != nil {
         return false, "", StepResult{

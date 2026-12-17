@@ -3,8 +3,11 @@
 package setup
 
 import (
+    "fmt"
+    "net"
     "os"
     "path/filepath"
+    "strings"
     "testing"
 
     "havenamp/internal/config"
@@ -119,5 +122,77 @@ func TestRuntimeSizeCacheTTLAndInvalidation(t *testing.T) {
     binFresh, totalFresh := calculateRuntimeSizesMB(rootDir, binDir, "")
     if binFresh != 1.0 || totalFresh != 3.0 {
         t.Fatalf("ukuran pasca-invalidasi salah: bin=%.2f total=%.2f (ingin 1.0 dan 3.0)", binFresh, totalFresh)
+    }
+}
+
+func TestCheckCorePortsLowMemoryUsesEffectivePHPWorkers(t *testing.T) {
+    reserveFreePort := func() int {
+        ln, err := net.Listen("tcp4", "127.0.0.1:0")
+        if err != nil {
+            t.Fatalf("gagal mencari port bebas: %v", err)
+        }
+        port := ln.Addr().(*net.TCPAddr).Port
+        _ = ln.Close()
+        return port
+    }
+
+    // Cari blok 4 port berurutan yang bebas agar port worker ke-3 (phpBase+2) dapat diuji terisolasi.
+    var phpBase int
+    var thirdWorkerLn net.Listener
+    for attempt := 0; attempt < 25; attempt++ {
+        candidate := reserveFreePort()
+        if candidate > 65500 {
+            continue
+        }
+        l0, err0 := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", candidate))
+        l1, err1 := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", candidate+1))
+        l2, err2 := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", candidate+2))
+        l3, err3 := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", candidate+3))
+        if err0 == nil && err1 == nil && err2 == nil && err3 == nil {
+            _ = l0.Close()
+            _ = l1.Close()
+            _ = l3.Close()
+            phpBase = candidate
+            thirdWorkerLn = l2
+            break
+        }
+        for _, ln := range []net.Listener{l0, l1, l2, l3} {
+            if ln != nil {
+                _ = ln.Close()
+            }
+        }
+    }
+    if thirdWorkerLn == nil {
+        t.Skip("tidak menemukan 4 port TCP lokal berurutan yang bebas untuk pengujian")
+    }
+    t.Cleanup(func() {
+        _ = thirdWorkerLn.Close()
+    })
+
+    cfg := config.DefaultAppConfig()
+    cfg.Ports = config.PortsConfig{
+        HTTP:       reserveFreePort(),
+        HTTPS:      reserveFreePort(),
+        MySQL:      reserveFreePort(),
+        PHPCGIBase: phpBase,
+    }
+    cfg.PHPPoolWorkers = 4
+    cfg.MemoryProfile = config.MemoryProfileLow
+
+    lowItem := checkCorePorts(HealthCheckInput{Config: cfg})
+    if lowItem.Status != "ok" {
+        t.Fatalf("mode low tidak boleh memeriksa port worker ke-3 (%d), dapat status=%s msg=%q", phpBase+2, lowItem.Status, lowItem.Message)
+    }
+    if !strings.Contains(lowItem.Message, "2 worker PHP") || strings.Contains(lowItem.Message, "4 worker PHP") {
+        t.Fatalf("pesan checkCorePorts mode low harus menyebut 2 worker PHP: %q", lowItem.Message)
+    }
+    if cfg.PHPPoolWorkers != 4 {
+        t.Fatalf("cfg.PHPPoolWorkers tidak boleh berubah, dapat %d harap 4", cfg.PHPPoolWorkers)
+    }
+
+    cfg.MemoryProfile = config.MemoryProfileBalanced
+    balancedItem := checkCorePorts(HealthCheckInput{Config: cfg})
+    if balancedItem.Status != "warning" || !strings.Contains(balancedItem.Message, fmt.Sprintf("%d", phpBase+2)) {
+        t.Fatalf("mode balanced harus mendeteksi bentrok di port worker ke-3 (%d): %+v", phpBase+2, balancedItem)
     }
 }
