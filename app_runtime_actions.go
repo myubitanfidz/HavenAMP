@@ -206,6 +206,61 @@ func (a *App) ExportDatabaseSQL(dbName string, outFilePath string) error {
 	return mgr.ExportSQL(context.Background(), dbName, outFilePath)
 }
 
+// DuplicateDatabase menggandakan database MySQL secara streaming (stdout mysqldump -> stdin mysql)
+// tanpa menulis file .sql sementara ke disk.
+func (a *App) DuplicateDatabase(sourceName string, targetName string) ActionResult {
+	source := strings.TrimSpace(sourceName)
+	target := strings.TrimSpace(targetName)
+	if err := db.ValidateDatabaseName(source); err != nil {
+		return ActionResult{Success: false, Message: fmt.Sprintf("Database sumber tidak valid: %v", err)}
+	}
+	if err := db.ValidateDatabaseName(target); err != nil {
+		return ActionResult{Success: false, Message: fmt.Sprintf("Database target tidak valid: %v", err)}
+	}
+	if strings.EqualFold(source, target) {
+		return ActionResult{
+			Success: false,
+			Message: fmt.Sprintf("Database target %q tidak boleh sama dengan database sumber %q", target, source),
+		}
+	}
+
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+
+	s, err := a.snapshot()
+	if err != nil {
+		return ActionResult{Success: false, Message: err.Error()}
+	}
+	if s.mysql == nil || !s.mysql.Status().Running {
+		return ActionResult{
+			Success: false,
+			Message: "MySQL sedang berhenti; nyalakan layanan MySQL terlebih dahulu",
+		}
+	}
+	if s.dbMgr == nil {
+		return ActionResult{
+			Success: false,
+			Message: "Manajer database MySQL belum siap",
+		}
+	}
+
+	baseCtx := s.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if err := s.dbMgr.CloneDatabaseStreaming(baseCtx, source, target); err != nil {
+		return ActionResult{
+			Success: false,
+			Message: fmt.Sprintf("Gagal menggandakan database %s ke %s: %v", source, target, err),
+		}
+	}
+
+	return ActionResult{
+		Success: true,
+		Message: fmt.Sprintf("Database %s berhasil diduplikasi ke %s secara streaming", source, target),
+	}
+}
+
 func (a *App) requireRunningDBManager() (*db.MySQLManager, error) {
 	s, err := a.snapshot()
 	if err != nil {

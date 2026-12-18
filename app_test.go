@@ -2352,3 +2352,33 @@ func TestAppStopExternalPortProcess(t *testing.T) {
 		}
 	}
 }
+
+func TestAppDuplicateDatabaseValidationAndMySQLGuard(t *testing.T) {
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	app := newAppWithRuntimeRoot(runtimeRoot)
+
+	// 1. Tolak nama invalid, skema sistem, dan duplikasi nama yang sama.
+	invalidCases := [][2]string{
+		{"", "app_copy"},
+		{"app_db", ""},
+		{"mysql", "app_copy"},
+		{"app_db", "sys"},
+		{"app_db", "INFORMATION_SCHEMA"},
+		{"bad-name", "app_copy"},
+		{"app_db", "bad;drop"},
+		{"app_db", "app_db"},
+		{"app_db", "APP_DB"},
+	}
+	for _, tc := range invalidCases {
+		res := app.DuplicateDatabase(tc[0], tc[1])
+		if res.Success || strings.TrimSpace(res.Message) == "" {
+			t.Fatalf("DuplicateDatabase(%q, %q) seharusnya ditolak dengan pesan jelas, dapat: %+v", tc[0], tc[1], res)
+		}
+	}
+
+	// 2. Tolak saat layanan MySQL belum berjalan.
+	resStopped := app.DuplicateDatabase("app_db", "app_db_copy")
+	if resStopped.Success || !strings.Contains(strings.ToLower(resStopped.Message), "mysql") {
+		t.Fatalf("DuplicateDatabase saat MySQL berhenti harus gagal dengan pesan MySQL, dapat: %+v", resStopped)
+	}
+}
