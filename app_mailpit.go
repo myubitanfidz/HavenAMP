@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -33,14 +34,23 @@ const (
 	mailpitMessagesFetchLimit   = 50
 )
 
-var defaultMailpitHTTPClient = newMailpitHTTPClient()
+var (
+	defaultMailpitHTTPClient = newMailpitHTTPClient()
 
-// MailpitRecipientSummary merangkum total dan pesan belum terbaca untuk satu alamat penerima.
+	mailpitOTPKeywordBeforeRe = regexp.MustCompile(`(?i)\b(?:otp|kode|code|verifikasi|verification|pin|token|passcode|auth)\b[^\d\r\n]{0,40}?\b(\d{4,8})\b`)
+	mailpitOTPKeywordAfterRe  = regexp.MustCompile(`(?i)\b(\d{4,8})\b[^\d\r\n]{0,40}?\b(?:otp|kode|code|verifikasi|verification|pin|token|passcode|auth)\b`)
+	mailpitOTPStandaloneRe    = regexp.MustCompile(`\b(\d{4,8})\b`)
+	mailpitDateSuffixRe       = regexp.MustCompile(`^[-/.]\d{1,2}[-/.]\d{1,2}(?:\b|$)`)
+	mailpitDatePrefixRe       = regexp.MustCompile(`(?:^|\b)\d{1,2}[-/.]\d{1,2}[-/.]$`)
+)
+
+// MailpitRecipientSummary merangkum total, pesan belum terbaca, dan OTP terbaru untuk satu alamat penerima.
 type MailpitRecipientSummary struct {
-	Address string `json:"address"`
-	Name    string `json:"name"`
-	Total   int    `json:"total"`
-	Unread  int    `json:"unread"`
+	Address   string `json:"address"`
+	Name      string `json:"name"`
+	Total     int    `json:"total"`
+	Unread    int    `json:"unread"`
+	LatestOTP string `json:"latestOtp,omitempty"`
 }
 
 // MailpitStatus merangkum status runtime, URL webmail, konfigurasi, dan ringkasan inbox Mailpit.
@@ -69,11 +79,13 @@ type mailpitMessagesPayload struct {
 }
 
 type mailpitMessageMeta struct {
-	ID   string               `json:"ID"`
-	Read bool                 `json:"Read"`
-	To   []mailpitAddressMeta `json:"To"`
-	Cc   []mailpitAddressMeta `json:"Cc"`
-	Bcc  []mailpitAddressMeta `json:"Bcc"`
+	ID      string               `json:"ID"`
+	Read    bool                 `json:"Read"`
+	Subject string               `json:"Subject"`
+	Snippet string               `json:"Snippet"`
+	To      []mailpitAddressMeta `json:"To"`
+	Cc      []mailpitAddressMeta `json:"Cc"`
+	Bcc     []mailpitAddressMeta `json:"Bcc"`
 }
 
 type mailpitAddressMeta struct {
@@ -378,6 +390,78 @@ func (a *App) GetMailpitStatus() MailpitStatus {
 	return out
 }
 
+func isMailpitDateToken(text string, start, end int) bool {
+	if end-start != 4 {
+		return false
+	}
+	return mailpitDateSuffixRe.MatchString(text[end:]) || mailpitDatePrefixRe.MatchString(text[:start])
+}
+
+func isExcludedFallbackOTP(code string) bool {
+	switch code {
+	case "1025", "8025", "3306", "8080":
+		return true
+	}
+	if len(code) == 4 && code >= "2020" && code <= "2035" {
+		return true
+	}
+	if len(code) == 8 &&
+		code[:4] >= "2020" && code[:4] <= "2035" &&
+		code[4:6] >= "01" && code[4:6] <= "12" &&
+		code[6:8] >= "01" && code[6:8] <= "31" {
+		return true
+	}
+	return false
+}
+
+func matchContextualOTP(text string) string {
+	for _, re := range []*regexp.Regexp{mailpitOTPKeywordBeforeRe, mailpitOTPKeywordAfterRe} {
+		for _, m := range re.FindAllStringSubmatchIndex(text, -1) {
+			if len(m) >= 4 && m[2] >= 0 && m[3] > m[2] && !isMailpitDateToken(text, m[2], m[3]) {
+				return text[m[2]:m[3]]
+			}
+		}
+	}
+	return ""
+}
+
+func matchStandaloneOTP(text string) string {
+	for _, m := range mailpitOTPStandaloneRe.FindAllStringSubmatchIndex(text, -1) {
+		if len(m) < 4 || m[2] < 0 || m[3] <= m[2] {
+			continue
+		}
+		if isMailpitDateToken(text, m[2], m[3]) {
+			continue
+		}
+		code := text[m[2]:m[3]]
+		if isExcludedFallbackOTP(code) {
+			continue
+		}
+		return code
+	}
+	return ""
+}
+
+// extractLatestOTP mengekstrak kode OTP 4-8 digit dari Subject dan Snippet pesan Mailpit tanpa memuat body HTML.
+func extractLatestOTP(subject string, snippet string) string {
+	sub := strings.TrimSpace(subject)
+	snip := strings.TrimSpace(snippet)
+
+	if otp := matchContextualOTP(sub); otp != "" {
+		return otp
+	}
+	if otp := matchContextualOTP(snip); otp != "" {
+		return otp
+	}
+	if otp := matchStandaloneOTP(sub); otp != "" {
+		return otp
+	}
+	if otp := matchStandaloneOTP(snip); otp != "" {
+		return otp
+	}
+	return ""
+}
+
 func populateMailpitInboxSummary(out *MailpitStatus, client *http.Client, httpPort int) error {
 	endpoint := fmt.Sprintf("http://127.0.0.1:%d/api/v1/messages?limit=%d", httpPort, mailpitMessagesFetchLimit)
 	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
@@ -407,10 +491,11 @@ func populateMailpitInboxSummary(out *MailpitStatus, client *http.Client, httpPo
 
 	unreadFromMeta := 0
 	type recipientAgg struct {
-		Address string
-		Name    string
-		Total   int
-		Unread  int
+		Address   string
+		Name      string
+		Total     int
+		Unread    int
+		LatestOTP string
 	}
 	byAddr := make(map[string]*recipientAgg)
 
@@ -418,6 +503,7 @@ func populateMailpitInboxSummary(out *MailpitStatus, client *http.Client, httpPo
 		if !msg.Read {
 			unreadFromMeta++
 		}
+		msgOTP := extractLatestOTP(msg.Subject, msg.Snippet)
 		seenInMsg := make(map[string]struct{}, len(msg.To)+len(msg.Cc)+len(msg.Bcc))
 		for _, group := range [][]mailpitAddressMeta{msg.To, msg.Cc, msg.Bcc} {
 			for _, rec := range group {
@@ -447,6 +533,9 @@ func populateMailpitInboxSummary(out *MailpitStatus, client *http.Client, httpPo
 				if !msg.Read {
 					agg.Unread++
 				}
+				if agg.LatestOTP == "" && msgOTP != "" {
+					agg.LatestOTP = msgOTP
+				}
 			}
 		}
 	}
@@ -454,10 +543,11 @@ func populateMailpitInboxSummary(out *MailpitStatus, client *http.Client, httpPo
 	recipients := make([]MailpitRecipientSummary, 0, len(byAddr))
 	for _, agg := range byAddr {
 		recipients = append(recipients, MailpitRecipientSummary{
-			Address: agg.Address,
-			Name:    agg.Name,
-			Total:   agg.Total,
-			Unread:  agg.Unread,
+			Address:   agg.Address,
+			Name:      agg.Name,
+			Total:     agg.Total,
+			Unread:    agg.Unread,
+			LatestOTP: agg.LatestOTP,
 		})
 	}
 	sort.Slice(recipients, func(i, j int) bool {

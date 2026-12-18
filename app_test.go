@@ -1719,6 +1719,205 @@ func TestAppMailpitStatusMultiInboxAndNoBodyLeak(t *testing.T) {
 	}
 }
 
+func TestExtractLatestOTP(t *testing.T) {
+	cases := []struct {
+		name    string
+		subject string
+		snippet string
+		want    string
+	}{
+		{
+			name:    "indonesian keyword before 6 digit",
+			subject: "Masuk Akun",
+			snippet: "Kode verifikasi Anda adalah 482910. Jangan bagikan.",
+			want:    "482910",
+		},
+		{
+			name:    "indonesian keyword after 6 digit",
+			subject: "918273 adalah kode OTP login Anda",
+			snippet: "",
+			want:    "918273",
+		},
+		{
+			name:    "indonesian pin 4 digit",
+			subject: "PIN masuk: 4829",
+			snippet: "",
+			want:    "4829",
+		},
+		{
+			name:    "english verification code 6 digit",
+			subject: "Login",
+			snippet: "Your verification code is 839201",
+			want:    "839201",
+		},
+		{
+			name:    "english passcode 8 digit after",
+			subject: "",
+			snippet: "12345678 is your passcode",
+			want:    "12345678",
+		},
+		{
+			name:    "auth token hash prefix",
+			subject: "Auth token #556677",
+			snippet: "",
+			want:    "556677",
+		},
+		{
+			name:    "snippet keyword beats subject standalone",
+			subject: "Order 9911",
+			snippet: "Verification code: 482910",
+			want:    "482910",
+		},
+		{
+			name:    "ignore calendar year 2026 without context",
+			subject: "Laporan tahun 2026",
+			snippet: "Ringkasan 2020 sampai 2035",
+			want:    "",
+		},
+		{
+			name:    "allow 2026 when explicit otp context present",
+			subject: "Kode OTP: 2026",
+			snippet: "",
+			want:    "2026",
+		},
+		{
+			name:    "ignore date formats",
+			subject: "Invoice 2026-04-12",
+			snippet: "Tagihan 12/04/2026 Batch 20260412",
+			want:    "",
+		},
+		{
+			name:    "skip date before keyword match",
+			subject: "",
+			snippet: "Verification on 2026-04-12: code 839201",
+			want:    "839201",
+		},
+		{
+			name:    "ignore common ports",
+			subject: "SMTP 1025 HTTP 8025",
+			snippet: "MySQL 3306 Alt 8080",
+			want:    "",
+		},
+		{
+			name:    "standalone fallback without keyword",
+			subject: "",
+			snippet: "Gunakan 738291 untuk lanjut",
+			want:    "738291",
+		},
+		{
+			name:    "reject 3 digit and 9 digit",
+			subject: "Code: 123",
+			snippet: "Code: 123456789",
+			want:    "",
+		},
+		{
+			name:    "empty subject and snippet",
+			subject: "   ",
+			snippet: "",
+			want:    "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractLatestOTP(tc.subject, tc.snippet); got != tc.want {
+				t.Fatalf("extractLatestOTP(%q, %q) = %q, want %q", tc.subject, tc.snippet, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAppMailpitStatusExtractsLatestOTPPerRecipient(t *testing.T) {
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	app := newAppWithRuntimeRoot(runtimeRoot)
+
+	var apiCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"total":  5,
+			"unread": 3,
+			"messages": []map[string]any{
+				{
+					"ID":      "m1",
+					"Read":    false,
+					"Subject": "Kode OTP Login",
+					"Snippet": "Kode verifikasi Anda adalah 654321",
+					"To": []map[string]string{
+						{"Address": "bob@example.test", "Name": "Bob"},
+					},
+				},
+				{
+					"ID":      "m2",
+					"Read":    false,
+					"Subject": "Old OTP",
+					"Snippet": "Your verification code is 111111",
+					"To": []map[string]string{
+						{"Address": "bob@example.test", "Name": "Bob"},
+					},
+				},
+				{
+					"ID":      "m3",
+					"Read":    false,
+					"Subject": "Welcome 2026",
+					"Snippet": "Connected on port 8025",
+					"To": []map[string]string{
+						{"Address": "alice@example.test", "Name": "Alice"},
+					},
+				},
+				{
+					"ID":      "m4",
+					"Read":    true,
+					"Subject": "PIN Akses",
+					"Snippet": "Gunakan PIN 4829 untuk masuk",
+					"To": []map[string]string{
+						{"Address": "alice@example.test", "Name": "Alice"},
+					},
+				},
+				{
+					"ID":      "m5",
+					"Read":    true,
+					"Subject": "Newsletter 2026",
+					"Snippet": "Edisi 2026-04-12 port 3306",
+					"To": []map[string]string{
+						{"Address": "carol@example.test", "Name": "Carol"},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	port := serverPortFromURL(t, srv.URL)
+	app.stateMu.Lock()
+	app.mailpit = &fakeMailpitService{installed: true, running: true, port: port}
+	app.mailpitHTTPClient = srv.Client()
+	app.stateMu.Unlock()
+
+	st := app.GetMailpitStatus()
+	if st.StatusError != "" {
+		t.Fatalf("unexpected StatusError: %s", st.StatusError)
+	}
+	if apiCalls.Load() != 1 {
+		t.Fatalf("expected 1 Mailpit API call, got %d", apiCalls.Load())
+	}
+
+	gotOTP := make(map[string]string, len(st.Recipients))
+	for _, rec := range st.Recipients {
+		gotOTP[rec.Address] = rec.LatestOTP
+	}
+	if gotOTP["bob@example.test"] != "654321" {
+		t.Fatalf("bob LatestOTP = %q, want 654321", gotOTP["bob@example.test"])
+	}
+	if gotOTP["alice@example.test"] != "4829" {
+		t.Fatalf("alice LatestOTP = %q, want 4829", gotOTP["alice@example.test"])
+	}
+	if gotOTP["carol@example.test"] != "" {
+		t.Fatalf("carol LatestOTP = %q, want empty", gotOTP["carol@example.test"])
+	}
+}
+
 func TestAppOpenMailpitOnDemandAndFilterURL(t *testing.T) {
 	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
 	app := newAppWithRuntimeRoot(runtimeRoot)
