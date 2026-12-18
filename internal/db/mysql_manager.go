@@ -23,9 +23,11 @@ const (
     defaultMySQLPort          = 3306
     defaultMySQLUser          = "root"
     maxDBNameLength           = 64
-    dbQueryTimeout            = 15 * time.Second
-    sqlImportTimeout          = 10 * time.Minute
-    sqlExportTimeout          = 10 * time.Minute
+    dbQueryTimeout         = 15 * time.Second
+    sqlImportTimeout       = 10 * time.Minute
+    sqlExportTimeout       = 10 * time.Minute
+    sqlCloneTimeout        = 10 * time.Minute
+    maxCapturedStderrBytes = 64 << 10
 )
 
 var (
@@ -57,7 +59,15 @@ type MySQLManagerConfig struct {
 // MySQLManager mengeksekusi operasi CRUD database dan streaming impor/ekspor SQL
 // langsung melalui binary resmi mysql.exe dan mysqldump.exe.
 type MySQLManager struct {
-    cfg MySQLManagerConfig
+    cfg        MySQLManagerConfig
+    cmdContext func(ctx context.Context, name string, args ...string) *exec.Cmd
+}
+
+func (m *MySQLManager) commandContext(ctx context.Context, name string, args ...string) *exec.Cmd {
+    if m != nil && m.cmdContext != nil {
+        return m.cmdContext(ctx, name, args...)
+    }
+    return exec.CommandContext(ctx, name, args...)
 }
 
 // NewMySQLManager membuat pengelola database MySQL dengan nilai bawaan aman untuk lokal.
@@ -197,7 +207,7 @@ func (m *MySQLManager) ImportSQL(ctx context.Context, dbName string, sqlFilePath
     defer cancel()
 
     args := append(m.baseClientArgs(), "--default-character-set=utf8mb4", strings.TrimSpace(dbName))
-    cmd := exec.CommandContext(runCtx, mysqlBin, args...)
+    cmd := m.commandContext(runCtx, mysqlBin, args...)
     cmd.SysProcAttr = &syscall.SysProcAttr{
         HideWindow:    true,
         CreationFlags: createNoWindowFlag,
@@ -253,7 +263,7 @@ func (m *MySQLManager) ExportSQL(ctx context.Context, dbName string, outFilePath
         "--default-character-set=utf8mb4",
         strings.TrimSpace(dbName),
     )
-    cmd := exec.CommandContext(runCtx, dumpBin, args...)
+    cmd := m.commandContext(runCtx, dumpBin, args...)
     cmd.SysProcAttr = &syscall.SysProcAttr{
         HideWindow:    true,
         CreationFlags: createNoWindowFlag,
@@ -279,6 +289,229 @@ func (m *MySQLManager) ExportSQL(ctx context.Context, dbName string, outFilePath
         return fmt.Errorf("gagal menyimpan file ekspor %s: %w", cleanedOut, err)
     }
     return nil
+}
+
+// CloneDatabaseStreaming menggandakan database secara streaming dari stdout mysqldump langsung
+// ke stdin mysql tanpa menulis berkas .sql sementara ke disk. Jika gagal di tengah aliran,
+// database target dibersihkan kembali lewat DROP DATABASE IF EXISTS.
+func (m *MySQLManager) CloneDatabaseStreaming(ctx context.Context, sourceDB string, targetDB string) error {
+    source := strings.TrimSpace(sourceDB)
+    target := strings.TrimSpace(targetDB)
+    if err := ValidateDatabaseName(source); err != nil {
+        return fmt.Errorf("database sumber tidak valid: %w", err)
+    }
+    if err := ValidateDatabaseName(target); err != nil {
+        return fmt.Errorf("database target tidak valid: %w", err)
+    }
+    if strings.EqualFold(source, target) {
+        return fmt.Errorf("database target %q tidak boleh sama dengan database sumber %q", target, source)
+    }
+
+    mysqlBin := m.mysqlExe()
+    if !fileExists(mysqlBin) {
+        return fmt.Errorf("binary mysql.exe tidak ditemukan di %s", mysqlBin)
+    }
+    dumpBin := m.mysqldumpExe()
+    if !fileExists(dumpBin) {
+        return fmt.Errorf("binary mysqldump.exe tidak ditemukan di %s", dumpBin)
+    }
+
+    charset, collation, err := m.inspectCloneSourceAndTarget(ctx, source, target)
+    if err != nil {
+        return err
+    }
+
+    createCtx, cancelCreate := ensureTimeout(ctx, dbQueryTimeout)
+    createSQL := fmt.Sprintf("CREATE DATABASE `%s` CHARACTER SET %s COLLATE %s;", target, charset, collation)
+    createArgs := append(m.baseClientArgs(), "-e", createSQL)
+    _, createStderr, createErr := m.runCLI(createCtx, mysqlBin, createArgs...)
+    cancelCreate()
+    if createErr != nil {
+        return fmt.Errorf("gagal membuat database target %q (%s): %w", target, friendlyMySQLError(createStderr), createErr)
+    }
+
+    rollbackTarget := func() error {
+        rbCtx, cancelRB := context.WithTimeout(context.Background(), dbQueryTimeout)
+        defer cancelRB()
+        dropSQL := fmt.Sprintf("DROP DATABASE IF EXISTS `%s`;", target)
+        dropArgs := append(m.baseClientArgs(), "-e", dropSQL)
+        _, dropStderr, dropErr := m.runCLI(rbCtx, mysqlBin, dropArgs...)
+        if dropErr != nil {
+            return fmt.Errorf("%s: %w", friendlyMySQLError(dropStderr), dropErr)
+        }
+        return nil
+    }
+
+    runCtx, cancelRun := ensureTimeout(ctx, sqlCloneTimeout)
+    defer cancelRun()
+    pipeCtx, cancelPipe := context.WithCancel(runCtx)
+    defer cancelPipe()
+
+    dumpArgs := append(
+        m.baseClientArgs(),
+        "--single-transaction",
+        "--routines",
+        "--triggers",
+        "--events",
+        "--no-create-db",
+        "--default-character-set=utf8mb4",
+        source,
+    )
+    mysqlArgs := append(m.baseClientArgs(), "--default-character-set=utf8mb4", target)
+
+    dumpCmd := m.commandContext(pipeCtx, dumpBin, dumpArgs...)
+    dumpCmd.SysProcAttr = &syscall.SysProcAttr{
+        HideWindow:    true,
+        CreationFlags: createNoWindowFlag,
+    }
+    dumpStderr := &limitedBuffer{max: maxCapturedStderrBytes}
+    dumpCmd.Stderr = dumpStderr
+
+    dumpStdout, err := dumpCmd.StdoutPipe()
+    if err != nil {
+        rbErr := rollbackTarget()
+        return joinRollbackErr(fmt.Errorf("gagal membuka pipa stdout mysqldump: %w", err), rbErr)
+    }
+
+    mysqlCmd := m.commandContext(pipeCtx, mysqlBin, mysqlArgs...)
+    mysqlCmd.SysProcAttr = &syscall.SysProcAttr{
+        HideWindow:    true,
+        CreationFlags: createNoWindowFlag,
+    }
+    mysqlCmd.Stdin = dumpStdout
+    mysqlStderr := &limitedBuffer{max: maxCapturedStderrBytes}
+    mysqlCmd.Stderr = mysqlStderr
+
+    if err := dumpCmd.Start(); err != nil {
+        _ = dumpStdout.Close()
+        rbErr := rollbackTarget()
+        return joinRollbackErr(fmt.Errorf("gagal menjalankan mysqldump untuk %q: %w", source, err), rbErr)
+    }
+    if err := mysqlCmd.Start(); err != nil {
+        cancelPipe()
+        _ = dumpStdout.Close()
+        _ = dumpCmd.Wait()
+        rbErr := rollbackTarget()
+        return joinRollbackErr(fmt.Errorf("gagal menjalankan mysql untuk %q: %w", target, err), rbErr)
+    }
+    // Tutup handle baca di parent agar EOF tetap terpropagasi saat mysqldump selesai.
+    _ = dumpStdout.Close()
+
+    dumpDone := make(chan error, 1)
+    mysqlDone := make(chan error, 1)
+    go func() { dumpDone <- dumpCmd.Wait() }()
+    go func() { mysqlDone <- mysqlCmd.Wait() }()
+
+    var dumpErr, mysqlErr error
+    select {
+    case dumpErr = <-dumpDone:
+        if dumpErr != nil {
+            cancelPipe()
+        }
+        mysqlErr = <-mysqlDone
+    case mysqlErr = <-mysqlDone:
+        if mysqlErr != nil {
+            cancelPipe()
+        }
+        dumpErr = <-dumpDone
+    }
+
+    if dumpErr != nil || mysqlErr != nil {
+        var baseErr error
+        if dumpErr != nil {
+            baseErr = fmt.Errorf("ekspor streaming %q gagal (%s): %w", source, friendlyMySQLError(dumpStderr.String()), dumpErr)
+        } else {
+            baseErr = fmt.Errorf("impor streaming ke %q gagal (%s): %w", target, friendlyMySQLError(mysqlStderr.String()), mysqlErr)
+        }
+        rbErr := rollbackTarget()
+        return joinRollbackErr(baseErr, rbErr)
+    }
+
+    return nil
+}
+
+func (m *MySQLManager) inspectCloneSourceAndTarget(ctx context.Context, source string, target string) (string, string, error) {
+    queryCtx, cancel := ensureTimeout(ctx, dbQueryTimeout)
+    defer cancel()
+
+    query := fmt.Sprintf(
+        "SELECT SCHEMA_NAME, DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME "+
+            "FROM information_schema.SCHEMATA "+
+            "WHERE LOWER(SCHEMA_NAME) IN ('%s', '%s');",
+        strings.ToLower(source),
+        strings.ToLower(target),
+    )
+    args := append(m.baseClientArgs(), "--batch", "--skip-column-names", "-e", query)
+    stdout, stderr, err := m.runCLI(queryCtx, m.mysqlExe(), args...)
+    if err != nil {
+        return "", "", fmt.Errorf("gagal memeriksa skema database (%s): %w", friendlyMySQLError(stderr), err)
+    }
+
+    sourceFound := false
+    charset := "utf8mb4"
+    collation := "utf8mb4_unicode_ci"
+
+    normalized := strings.ReplaceAll(stdout, "\r\n", "\n")
+    for _, line := range strings.Split(strings.TrimSpace(normalized), "\n") {
+        trimmed := strings.TrimSpace(line)
+        if trimmed == "" {
+            continue
+        }
+        cols := strings.Split(trimmed, "\t")
+        rowName := strings.TrimSpace(cols[0])
+        if strings.EqualFold(rowName, target) {
+            return "", "", fmt.Errorf("database target %q sudah ada", target)
+        }
+        if strings.EqualFold(rowName, source) {
+            sourceFound = true
+            if len(cols) >= 2 {
+                if cs := strings.TrimSpace(cols[1]); validDBNamePattern.MatchString(cs) {
+                    charset = cs
+                }
+            }
+            if len(cols) >= 3 {
+                if col := strings.TrimSpace(cols[2]); validDBNamePattern.MatchString(col) {
+                    collation = col
+                }
+            }
+        }
+    }
+
+    if !sourceFound {
+        return "", "", fmt.Errorf("database sumber %q tidak ditemukan", source)
+    }
+    return charset, collation, nil
+}
+
+func joinRollbackErr(baseErr error, rbErr error) error {
+    if rbErr == nil {
+        return baseErr
+    }
+    return fmt.Errorf("%w (rollback DROP DATABASE gagal: %v)", baseErr, rbErr)
+}
+
+type limitedBuffer struct {
+    buf bytes.Buffer
+    max int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+    if b.max <= 0 {
+        return len(p), nil
+    }
+    rem := b.max - b.buf.Len()
+    if rem > 0 {
+        if len(p) <= rem {
+            _, _ = b.buf.Write(p)
+        } else {
+            _, _ = b.buf.Write(p[:rem])
+        }
+    }
+    return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+    return b.buf.String()
 }
 
 func (m *MySQLManager) mysqlExe() string {
@@ -308,7 +541,7 @@ func (m *MySQLManager) runCLI(ctx context.Context, binary string, args ...string
         return "", "", fmt.Errorf("binary %s tidak ditemukan", binary)
     }
 
-    cmd := exec.CommandContext(ctx, binary, args...)
+    cmd := m.commandContext(ctx, binary, args...)
     cmd.SysProcAttr = &syscall.SysProcAttr{
         HideWindow:    true,
         CreationFlags: createNoWindowFlag,

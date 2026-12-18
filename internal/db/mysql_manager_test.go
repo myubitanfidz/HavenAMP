@@ -4,19 +4,88 @@ package db
 
 import (
     "context"
+    "fmt"
     "io"
     "os"
+    "os/exec"
     "path/filepath"
     "strings"
     "testing"
 )
 
 func TestMain(m *testing.M) {
+    if scenario := os.Getenv("HAVENAMP_MYSQL_CLONE_SCENARIO"); scenario != "" {
+        runFakeMySQLCloneBinary(scenario)
+        return
+    }
     if outPath := os.Getenv("HAVENAMP_MYSQL_HELPER_ARGS_FILE"); outPath != "" {
         _ = os.WriteFile(outPath, []byte(strings.Join(os.Args[1:], "\n")), 0o644)
         os.Exit(0)
     }
     os.Exit(m.Run())
+}
+
+func runFakeMySQLCloneBinary(scenario string) {
+    exeName := strings.ToLower(os.Getenv("HAVENAMP_MYSQL_CLONE_ROLE"))
+    if exeName == "" {
+        exeName = strings.ToLower(filepath.Base(os.Args[0]))
+    }
+    logPath := os.Getenv("HAVENAMP_MYSQL_CLONE_LOG")
+    if logPath != "" {
+        if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+            _, _ = fmt.Fprintf(f, "%s|%s\n", exeName, strings.Join(os.Args[1:], " "))
+            _ = f.Close()
+        }
+    }
+
+    if strings.Contains(exeName, "mysqldump") {
+        switch scenario {
+        case "dump_fail":
+            _, _ = os.Stdout.WriteString("-- partial dump\nCREATE TABLE t1 (id INT);\n")
+            _, _ = os.Stderr.WriteString("mysqldump: simulated stream error")
+            os.Exit(2)
+        case "mysql_fail":
+            _, _ = os.Stdout.WriteString(strings.Repeat("-- padding payload line\n", 128))
+            os.Exit(0)
+        default:
+            _, _ = os.Stdout.WriteString("-- streamed dump payload\nCREATE TABLE items (id INT);\n")
+            os.Exit(0)
+        }
+    }
+
+    // Fake mysql.exe: check if invoked with -e <query/stmt>
+    sqlArg := ""
+    for i := 1; i < len(os.Args)-1; i++ {
+        if os.Args[i] == "-e" {
+            sqlArg = os.Args[i+1]
+            break
+        }
+    }
+    if sqlArg != "" {
+        if strings.Contains(sqlArg, "information_schema.SCHEMATA") {
+            switch scenario {
+            case "target_exists":
+                _, _ = os.Stdout.WriteString("app_db\tutf8mb4\tutf8mb4_unicode_ci\napp_db_copy\tutf8mb4\tutf8mb4_unicode_ci\n")
+            case "dump_fail":
+                _, _ = os.Stdout.WriteString("app_db\t\t\n")
+            default:
+                _, _ = os.Stdout.WriteString("app_db\tutf8mb4\tutf8mb4_0900_ai_ci\n")
+            }
+            os.Exit(0)
+        }
+        os.Exit(0)
+    }
+
+    // Streaming import invocation (no -e)
+    data, _ := io.ReadAll(os.Stdin)
+    if outPath := os.Getenv("HAVENAMP_MYSQL_CLONE_STDIN_OUT"); outPath != "" {
+        _ = os.WriteFile(outPath, data, 0o644)
+    }
+    if scenario == "mysql_fail" {
+        _, _ = os.Stderr.WriteString("ERROR 1064 (42000): simulated import failure")
+        os.Exit(1)
+    }
+    os.Exit(0)
 }
 
 func TestValidateDatabaseNameSafety(t *testing.T) {
@@ -138,5 +207,189 @@ func TestCreateDatabaseIfNotExists(t *testing.T) {
     }
     if !strings.Contains(string(rawArgs), "--ssl-mode=DISABLED") {
         t.Fatalf("argumen CLI MySQL seharusnya menyertakan --ssl-mode=DISABLED, dapat:\n%s", string(rawArgs))
+    }
+}
+
+func setupFakeCloneManager(t *testing.T) (*MySQLManager, string) {
+    t.Helper()
+    binDir := t.TempDir()
+    selfExe, err := os.Executable()
+    if err != nil {
+        t.Fatalf("os.Executable gagal: %v", err)
+    }
+    for _, name := range []string{"mysql.exe", "mysqldump.exe"} {
+        if err := os.WriteFile(filepath.Join(binDir, name), []byte{}, 0o644); err != nil {
+            t.Fatalf("buat stub %s gagal: %v", name, err)
+        }
+    }
+    mgr := NewMySQLManager(MySQLManagerConfig{MySQLBinDir: binDir})
+    mgr.cmdContext = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+        cmd := exec.CommandContext(ctx, selfExe, args...)
+        cmd.Env = append(os.Environ(), "HAVENAMP_MYSQL_CLONE_ROLE="+strings.ToLower(filepath.Base(name)))
+        return cmd
+    }
+    return mgr, binDir
+}
+
+func TestValidateDatabaseNameCaseAndLength(t *testing.T) {
+    for _, sysName := range []string{"MYSQL", "INFORMATION_SCHEMA", "Performance_Schema", "SYS"} {
+        if err := ValidateDatabaseName(sysName); err == nil {
+            t.Fatalf("database sistem %q seharusnya ditolak case-insensitive", sysName)
+        }
+    }
+    if err := ValidateDatabaseName(strings.Repeat("a", 65)); err == nil {
+        t.Fatalf("nama >64 karakter seharusnya ditolak")
+    }
+    if err := ValidateDatabaseName(strings.Repeat("a", 64)); err != nil {
+        t.Fatalf("nama 64 karakter seharusnya valid, dapat: %v", err)
+    }
+}
+
+func TestCloneDatabaseStreamingValidation(t *testing.T) {
+    mgr := NewMySQLManager(MySQLManagerConfig{MySQLBinDir: t.TempDir()})
+    cases := []struct {
+        src string
+        dst string
+    }{
+        {"", "app_copy"},
+        {"app_db", ""},
+        {"mysql", "app_copy"},
+        {"app_db", "sys"},
+        {"app_db", "INFORMATION_SCHEMA"},
+        {"app-bad", "app_copy"},
+        {"app_db", "app;DROP"},
+        {"app_db", "app_db"},
+        {"app_db", "APP_DB"},
+    }
+    for _, tc := range cases {
+        if err := mgr.CloneDatabaseStreaming(context.Background(), tc.src, tc.dst); err == nil {
+            t.Fatalf("CloneDatabaseStreaming(%q, %q) seharusnya gagal", tc.src, tc.dst)
+        }
+    }
+}
+
+func TestCloneDatabaseStreamingSuccessAndCharset(t *testing.T) {
+    mgr, binDir := setupFakeCloneManager(t)
+
+    logPath := filepath.Join(t.TempDir(), "clone.log")
+    stdinOut := filepath.Join(t.TempDir(), "streamed.payload")
+    t.Setenv("HAVENAMP_MYSQL_CLONE_SCENARIO", "success")
+    t.Setenv("HAVENAMP_MYSQL_CLONE_LOG", logPath)
+    t.Setenv("HAVENAMP_MYSQL_CLONE_STDIN_OUT", stdinOut)
+
+    if err := mgr.CloneDatabaseStreaming(context.Background(), "app_db", "app_db_copy"); err != nil {
+        t.Fatalf("CloneDatabaseStreaming sukses gagal: %v", err)
+    }
+
+    logBytes, err := os.ReadFile(logPath)
+    if err != nil {
+        t.Fatalf("gagal membaca log eksekusi: %v", err)
+    }
+    logText := string(logBytes)
+
+    if !strings.Contains(logText, "CREATE DATABASE `app_db_copy` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;") {
+        t.Fatalf("CREATE DATABASE harus memakai charset/collation sumber, log:\n%s", logText)
+    }
+    for _, flag := range []string{
+        "--single-transaction",
+        "--routines",
+        "--triggers",
+        "--events",
+        "--no-create-db",
+        "--default-character-set=utf8mb4",
+    } {
+        if !strings.Contains(logText, flag) {
+            t.Fatalf("argumen mysqldump kurang %s, log:\n%s", flag, logText)
+        }
+    }
+    if strings.Contains(logText, "DROP DATABASE") {
+        t.Fatalf("tidak boleh ada rollback DROP DATABASE saat sukses, log:\n%s", logText)
+    }
+
+    streamed, err := os.ReadFile(stdinOut)
+    if err != nil {
+        t.Fatalf("gagal membaca payload stdin mysql: %v", err)
+    }
+    if !strings.Contains(string(streamed), "CREATE TABLE items (id INT);") {
+        t.Fatalf("payload streaming ke stdin mysql tidak cocok: %q", string(streamed))
+    }
+
+    // Pastikan tidak ada file .sql sementara dibuat di binDir.
+    entries, err := os.ReadDir(binDir)
+    if err != nil {
+        t.Fatalf("ReadDir binDir: %v", err)
+    }
+    for _, e := range entries {
+        if strings.HasSuffix(strings.ToLower(e.Name()), ".sql") {
+            t.Fatalf("ditemukan file .sql sementara %s di disk", e.Name())
+        }
+    }
+}
+
+func TestCloneDatabaseStreamingRejectsExistingTarget(t *testing.T) {
+    mgr, _ := setupFakeCloneManager(t)
+
+    logPath := filepath.Join(t.TempDir(), "clone.log")
+    t.Setenv("HAVENAMP_MYSQL_CLONE_SCENARIO", "target_exists")
+    t.Setenv("HAVENAMP_MYSQL_CLONE_LOG", logPath)
+
+    err := mgr.CloneDatabaseStreaming(context.Background(), "app_db", "app_db_copy")
+    if err == nil || !strings.Contains(err.Error(), "sudah ada") {
+        t.Fatalf("target sudah ada seharusnya ditolak, dapat: %v", err)
+    }
+
+    logBytes, err := os.ReadFile(logPath)
+    if err != nil {
+        t.Fatalf("gagal membaca log: %v", err)
+    }
+    logText := string(logBytes)
+    if strings.Contains(logText, "CREATE DATABASE") || strings.Contains(logText, "mysqldump") || strings.Contains(logText, "DROP DATABASE") {
+        t.Fatalf("tidak boleh mengeksekusi CREATE/dump/DROP saat target sudah ada, log:\n%s", logText)
+    }
+}
+
+func TestCloneDatabaseStreamingRollbackOnDumpFailure(t *testing.T) {
+    mgr, _ := setupFakeCloneManager(t)
+
+    logPath := filepath.Join(t.TempDir(), "clone.log")
+    t.Setenv("HAVENAMP_MYSQL_CLONE_SCENARIO", "dump_fail")
+    t.Setenv("HAVENAMP_MYSQL_CLONE_LOG", logPath)
+
+    err := mgr.CloneDatabaseStreaming(context.Background(), "app_db", "app_db_copy")
+    if err == nil {
+        t.Fatalf("CloneDatabaseStreaming seharusnya gagal saat mysqldump error")
+    }
+
+    logBytes, err := os.ReadFile(logPath)
+    if err != nil {
+        t.Fatalf("gagal membaca log: %v", err)
+    }
+    logText := string(logBytes)
+    if !strings.Contains(logText, "CREATE DATABASE `app_db_copy` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;") {
+        t.Fatalf("fallback charset/collation tidak diterapkan, log:\n%s", logText)
+    }
+    if !strings.Contains(logText, "DROP DATABASE IF EXISTS `app_db_copy`;") {
+        t.Fatalf("rollback DROP DATABASE IF EXISTS tidak dijalankan saat mysqldump gagal, log:\n%s", logText)
+    }
+}
+
+func TestCloneDatabaseStreamingRollbackOnMySQLFailure(t *testing.T) {
+    mgr, _ := setupFakeCloneManager(t)
+
+    logPath := filepath.Join(t.TempDir(), "clone.log")
+    t.Setenv("HAVENAMP_MYSQL_CLONE_SCENARIO", "mysql_fail")
+    t.Setenv("HAVENAMP_MYSQL_CLONE_LOG", logPath)
+
+    err := mgr.CloneDatabaseStreaming(context.Background(), "app_db", "app_db_copy")
+    if err == nil || !strings.Contains(err.Error(), "simulated import failure") {
+        t.Fatalf("CloneDatabaseStreaming seharusnya gagal dengan stderr mysql, dapat: %v", err)
+    }
+
+    logBytes, err := os.ReadFile(logPath)
+    if err != nil {
+        t.Fatalf("gagal membaca log: %v", err)
+    }
+    if !strings.Contains(string(logBytes), "DROP DATABASE IF EXISTS `app_db_copy`;") {
+        t.Fatalf("rollback DROP DATABASE IF EXISTS tidak dijalankan saat mysql gagal, log:\n%s", string(logBytes))
     }
 }
