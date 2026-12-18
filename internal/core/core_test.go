@@ -537,3 +537,45 @@ func TestMailpitPortSuggestionAndManagedOrphanBinary(t *testing.T) {
         t.Fatalf("mailpit.exe di runtime\\bin\\mailpit seharusnya diakui sebagai binary terkelola")
     }
 }
+
+func TestKillOnCloseJobTerminatesAssignedProcess(t *testing.T) {
+    job, err := NewKillOnCloseJob()
+    if err != nil {
+        t.Fatalf("NewKillOnCloseJob: %v", err)
+    }
+    defer func() { _ = job.Close() }()
+
+    cmd := newHiddenCommand(context.Background(), "cmd.exe", "/c", "ping", "-n", "30", "127.0.0.1")
+    if err := cmd.Start(); err != nil {
+        t.Fatalf("start child process: %v", err)
+    }
+    t.Cleanup(func() {
+        if cmd.Process != nil {
+            _ = cmd.Process.Kill()
+        }
+    })
+
+    if err := job.AssignPID(cmd.Process.Pid); err != nil {
+        t.Fatalf("AssignPID(%d): %v", cmd.Process.Pid, err)
+    }
+
+    waitCh := make(chan error, 1)
+    go func() {
+        waitCh <- cmd.Wait()
+    }()
+
+    if err := job.Close(); err != nil {
+        t.Fatalf("job.Close: %v", err)
+    }
+    if err := job.Close(); err != nil {
+        t.Fatalf("second job.Close should be no-op: %v", err)
+    }
+
+    timer := time.NewTimer(4 * time.Second)
+    defer timer.Stop()
+    select {
+    case <-waitCh:
+    case <-timer.C:
+        t.Fatalf("assigned process PID %d did not exit after job.Close", cmd.Process.Pid)
+    }
+}

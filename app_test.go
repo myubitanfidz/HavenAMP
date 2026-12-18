@@ -28,6 +28,7 @@ import (
     "havenamp/internal/drivers"
     "havenamp/internal/installer"
     "havenamp/internal/project"
+    "havenamp/internal/runtimecontrol"
     "havenamp/internal/sys"
     "havenamp/internal/updater"
     "havenamp/internal/vhost"
@@ -2630,5 +2631,252 @@ func TestAppSyncProjectFullEnv(t *testing.T) {
 		if string(afterRaw) != unsafeContent {
 			t.Fatalf("SyncProjectFullEnv tidak boleh mengubah .env saat validasi DB_DATABASE=%q gagal", badDB)
 		}
+	}
+}
+
+type fakeQueueWorkerProc struct {
+	pid       int
+	doneCh    chan struct{}
+	closeOnce sync.Once
+	mu        sync.Mutex
+	waitErr   error
+	tail      string
+	stopCalls int
+}
+
+func newFakeQueueWorkerProc(pid int) *fakeQueueWorkerProc {
+	return &fakeQueueWorkerProc{
+		pid:    pid,
+		doneCh: make(chan struct{}),
+	}
+}
+
+func (f *fakeQueueWorkerProc) PID() int { return f.pid }
+
+func (f *fakeQueueWorkerProc) Wait() error {
+	<-f.doneCh
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.waitErr
+}
+
+func (f *fakeQueueWorkerProc) Stop() error {
+	f.mu.Lock()
+	f.stopCalls++
+	f.mu.Unlock()
+	f.closeOnce.Do(func() { close(f.doneCh) })
+	return nil
+}
+
+func (f *fakeQueueWorkerProc) Fail(err error, tail string) {
+	f.mu.Lock()
+	f.waitErr = err
+	f.tail = tail
+	f.mu.Unlock()
+	f.closeOnce.Do(func() { close(f.doneCh) })
+}
+
+func (f *fakeQueueWorkerProc) TailOutput() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.tail
+}
+
+func (f *fakeQueueWorkerProc) StopCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stopCalls
+}
+
+func TestAppProjectQueueWorkerLifecycle(t *testing.T) {
+	baseDir := t.TempDir()
+	runtimeRoot := filepath.Join(baseDir, "runtime")
+	php82Dir := filepath.Join(runtimeRoot, "bin", "php", "php-8.2")
+	php83Dir := filepath.Join(runtimeRoot, "bin", "php", "php-8.3")
+	for _, dir := range []string{php82Dir, php83Dir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+		for _, bin := range []string{"php.exe", "php-cgi.exe"} {
+			if err := os.WriteFile(filepath.Join(dir, bin), []byte("stub"), 0o644); err != nil {
+				t.Fatalf("write stub %s: %v", bin, err)
+			}
+		}
+	}
+
+	app := newAppWithRuntimeRoot(runtimeRoot)
+
+	// Proyek non-Laravel tanpa berkas artisan.
+	plainDir := filepath.Join(baseDir, "projects", "plain-site")
+	if err := os.MkdirAll(plainDir, 0o755); err != nil {
+		t.Fatalf("mkdir plain: %v", err)
+	}
+	plainRes, err := app.AddProject(plainDir, "")
+	if err != nil || plainRes.Project == nil {
+		t.Fatalf("AddProject plain gagal: %v", err)
+	}
+
+	// Proyek Laravel dengan artisan dan public/index.php.
+	laravelDir := filepath.Join(baseDir, "projects", "lara-queue")
+	if err := os.MkdirAll(filepath.Join(laravelDir, "public"), 0o755); err != nil {
+		t.Fatalf("mkdir laravel: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(laravelDir, "artisan"), []byte("<?php\n"), 0o644); err != nil {
+		t.Fatalf("write artisan: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(laravelDir, "public", "index.php"), []byte("<?php\n"), 0o644); err != nil {
+		t.Fatalf("write index.php: %v", err)
+	}
+	laraRes, err := app.AddProject(laravelDir, "")
+	if err != nil || laraRes.Project == nil {
+		t.Fatalf("AddProject laravel gagal: %v", err)
+	}
+	if _, err := app.registry.SetPHPVersion(laraRes.Project.ID, "php-8.2"); err != nil {
+		t.Fatalf("SetPHPVersion gagal: %v", err)
+	}
+
+	var mu sync.Mutex
+	var specs []queueWorkerSpec
+	var created []*fakeQueueWorkerProc
+	var failNext bool
+
+	app.stateMu.Lock()
+	app.nginxValidateFn = func(context.Context, appSnapshot) (runtimecontrol.NginxValidationResult, error) {
+		return runtimecontrol.NginxValidationResult{Valid: true}, nil
+	}
+	app.startQueueWorkerFn = func(spec queueWorkerSpec) (queueWorkerProcess, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		specs = append(specs, spec)
+		proc := newFakeQueueWorkerProc(4000 + len(specs))
+		created = append(created, proc)
+		if failNext {
+			proc.Fail(errors.New("exit status 1"), "SQLSTATE[HY000] [1049] Unknown database 'missing_db'")
+		}
+		return proc, nil
+	}
+	app.stateMu.Unlock()
+
+	// 1. Tolak proyek non-Laravel tanpa artisan.
+	if res := app.ToggleProjectQueueWorker(plainRes.Project.ID, true); res.Success {
+		t.Fatalf("ToggleProjectQueueWorker harus menolak proyek tanpa artisan: %+v", res)
+	}
+	mu.Lock()
+	if len(specs) != 0 {
+		t.Fatalf("starter tidak boleh dipanggil untuk proyek non-Laravel")
+	}
+	mu.Unlock()
+
+	// 2. Toggle ON proyek Laravel dan verifikasi argumen, versi PHP, serta status.
+	onRes := app.ToggleProjectQueueWorker(laraRes.Project.ID, true)
+	if !onRes.Success {
+		t.Fatalf("ToggleProjectQueueWorker ON gagal: %+v", onRes)
+	}
+	mu.Lock()
+	if len(specs) != 1 {
+		t.Fatalf("expected 1 started worker, got %d", len(specs))
+	}
+	gotSpec := specs[0]
+	firstProc := created[0]
+	mu.Unlock()
+
+	wantArgs := []string{"artisan", "queue:work", "--sleep=3", "--tries=3", "--max-time=3600", "--no-interaction"}
+	if strings.Join(gotSpec.Args, " ") != strings.Join(wantArgs, " ") {
+		t.Fatalf("argumen queue worker tidak sesuai: got %v, want %v", gotSpec.Args, wantArgs)
+	}
+	if !strings.EqualFold(filepath.Clean(gotSpec.PHPExePath), filepath.Clean(filepath.Join(php82Dir, "php.exe"))) {
+		t.Fatalf("PHPExePath=%q, want %q", gotSpec.PHPExePath, filepath.Join(php82Dir, "php.exe"))
+	}
+
+	statuses := app.GetProjectQueueStatuses()
+	st, ok := statuses[laraRes.Project.ID]
+	if !ok || !st.Running || st.PID != 4001 || st.PHPVersion != "php-8.2" || st.StartedAt == "" {
+		t.Fatalf("status worker aktif tidak sesuai: %+v (ok=%v)", st, ok)
+	}
+
+	// 3. Toggle ON kedua saat masih aktif bersifat idempoten (tidak menggandakan proses).
+	dupRes := app.ToggleProjectQueueWorker(laraRes.Project.ID, true)
+	if !dupRes.Success {
+		t.Fatalf("ToggleProjectQueueWorker ON kedua seharusnya idempoten sukses: %+v", dupRes)
+	}
+	mu.Lock()
+	if len(specs) != 1 {
+		t.Fatalf("worker tidak boleh digandakan, total start=%d", len(specs))
+	}
+	mu.Unlock()
+
+	// 4. Toggle OFF menghentikan worker secara bersih.
+	offRes := app.ToggleProjectQueueWorker(laraRes.Project.ID, false)
+	if !offRes.Success || firstProc.StopCount() == 0 {
+		t.Fatalf("ToggleProjectQueueWorker OFF gagal: res=%+v stopCalls=%d", offRes, firstProc.StopCount())
+	}
+	if stAfter := app.GetProjectQueueStatuses(); len(stAfter) != 0 {
+		t.Fatalf("status worker seharusnya kosong setelah OFF, dapat: %+v", stAfter)
+	}
+
+	// 5. Worker yang langsung keluar dini merekam LastError ke status & pesan hasil.
+	mu.Lock()
+	failNext = true
+	mu.Unlock()
+	failRes := app.ToggleProjectQueueWorker(laraRes.Project.ID, true)
+	if failRes.Success || !strings.Contains(failRes.Message, "Unknown database") {
+		t.Fatalf("worker crash dini harus gagal dan membawa tail error: %+v", failRes)
+	}
+	errStatuses := app.GetProjectQueueStatuses()
+	if errSt, hasErr := errStatuses[laraRes.Project.ID]; !hasErr || errSt.Running || !strings.Contains(errSt.LastError, "Unknown database") {
+		t.Fatalf("LastError tidak terekam pada status: %+v", errStatuses)
+	}
+
+	// 6. Mengubah versi PHP proyek otomatis menghentikan worker aktif.
+	mu.Lock()
+	failNext = false
+	mu.Unlock()
+	if res := app.ToggleProjectQueueWorker(laraRes.Project.ID, true); !res.Success {
+		t.Fatalf("restart worker sebelum pindah PHP gagal: %+v", res)
+	}
+	mu.Lock()
+	secondProc := created[len(created)-1]
+	mu.Unlock()
+	if _, err := app.SetDomainPHPVersion(laraRes.Project.ID, "php-8.3"); err != nil {
+		t.Fatalf("SetDomainPHPVersion gagal: %v", err)
+	}
+	if secondProc.StopCount() == 0 || app.GetProjectQueueStatuses()[laraRes.Project.ID].Running {
+		t.Fatalf("worker seharusnya berhenti otomatis saat versi PHP proyek berubah")
+	}
+
+	// 7. Menghapus proyek otomatis menghentikan worker aktif.
+	if res := app.ToggleProjectQueueWorker(laraRes.Project.ID, true); !res.Success {
+		t.Fatalf("start worker sebelum RemoveProject gagal: %+v", res)
+	}
+	mu.Lock()
+	thirdProc := created[len(created)-1]
+	mu.Unlock()
+	if _, err := app.RemoveProject(laraRes.Project.ID); err != nil {
+		t.Fatalf("RemoveProject gagal: %v", err)
+	}
+	if thirdProc.StopCount() == 0 || app.GetProjectQueueStatuses()[laraRes.Project.ID].Running {
+		t.Fatalf("worker seharusnya berhenti otomatis saat proyek dihapus")
+	}
+
+	// 8. App.shutdown membersihkan seluruh worker aktif.
+	lara2Dir := filepath.Join(baseDir, "projects", "lara-shutdown")
+	if err := os.MkdirAll(filepath.Join(lara2Dir, "public"), 0o755); err != nil {
+		t.Fatalf("mkdir lara2: %v", err)
+	}
+	_ = os.WriteFile(filepath.Join(lara2Dir, "artisan"), []byte("<?php\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(lara2Dir, "public", "index.php"), []byte("<?php\n"), 0o644)
+	add2, err := app.AddProject(lara2Dir, "")
+	if err != nil || add2.Project == nil {
+		t.Fatalf("AddProject 2 gagal: %v", err)
+	}
+	if res := app.ToggleProjectQueueWorker(add2.Project.ID, true); !res.Success {
+		t.Fatalf("start worker sebelum shutdown gagal: %+v", res)
+	}
+	mu.Lock()
+	shutdownProc := created[len(created)-1]
+	mu.Unlock()
+	app.shutdown(context.Background())
+	if shutdownProc.StopCount() == 0 || len(app.GetProjectQueueStatuses()) != 0 {
+		t.Fatalf("App.shutdown harus menghentikan dan membersihkan seluruh queue worker aktif")
 	}
 }

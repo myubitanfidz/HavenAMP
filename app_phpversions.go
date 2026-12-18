@@ -182,6 +182,8 @@ func (a *App) SetGlobalPHPVersion(versionID string) (PHPVersionSwitchResult, err
 		_ = nextSnap.phpPools.StopUnused(neededPHPVersionSet(nextVersions, target.ID, projects))
 	}
 
+	a.stopGlobalInheritedQueueWorkers(projects)
+
 	if a.versionCache != nil {
 		a.versionCache.Invalidate(filepath.Join(nextSnap.paths.PHPCurrentDir(), "php-cgi.exe"))
 		a.versionCache.Invalidate(target.CGIExePath)
@@ -332,6 +334,8 @@ func (a *App) SetDomainPHPVersion(projectID string, versionID string) (DomainPHP
 		globalID := effectiveGlobalPHPVersionID(nextVersions, nextSnap.cfg)
 		_ = nextSnap.phpPools.StopUnused(neededPHPVersionSet(nextVersions, globalID, projects))
 	}
+
+	_, _ = a.stopProjectQueueWorker(projectID)
 
 	a.refreshTrayTooltip()
 	finalSnap, err := a.snapshot()

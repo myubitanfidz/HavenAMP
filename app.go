@@ -124,6 +124,8 @@ type App struct {
     launchTerminalFn    func(projectDir string, prependedPaths []string) error
     mysqlRunningFn      func(s appSnapshot) bool
     createProjectDBFn   func(ctx context.Context, s appSnapshot, dbName string) error
+    queueMgr            *queueWorkerManager
+    startQueueWorkerFn  func(spec queueWorkerSpec) (queueWorkerProcess, error)
     createMu            sync.Mutex
     createCancel        context.CancelFunc
 }
@@ -164,6 +166,7 @@ type appSnapshot struct {
     launchTerminalFn    func(projectDir string, prependedPaths []string) error
     mysqlRunningFn      func(s appSnapshot) bool
     createProjectDBFn   func(ctx context.Context, s appSnapshot, dbName string) error
+    startQueueWorkerFn  func(spec queueWorkerSpec) (queueWorkerProcess, error)
 }
 
 func (a *App) snapshot() (appSnapshot, error) {
@@ -203,6 +206,7 @@ func (a *App) snapshot() (appSnapshot, error) {
         launchTerminalFn:    a.launchTerminalFn,
         mysqlRunningFn:      a.mysqlRunningFn,
         createProjectDBFn:   a.createProjectDBFn,
+        startQueueWorkerFn:  a.startQueueWorkerFn,
     }, nil
 }
 
@@ -392,6 +396,7 @@ func (a *App) shutdown(ctx context.Context) {
         tray.Close()
     }
 
+    a.stopAllProjectQueueWorkers()
     _, _ = a.StopAllServices()
 }
 
@@ -575,6 +580,9 @@ func (a *App) initializeLocked() error {
     }
     if a.mailpitHTTPClient == nil {
         a.mailpitHTTPClient = newMailpitHTTPClient()
+    }
+    if a.queueMgr == nil {
+        a.queueMgr = newQueueWorkerManager()
     }
 
     if err := a.refreshPHPStateLocked(); err != nil {

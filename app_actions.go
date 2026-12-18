@@ -492,6 +492,8 @@ func (a *App) RelocateProject(id string, newRootPath string) (ProjectSyncResult,
         return ProjectSyncResult{}, err
     }
 
+    _, _ = a.stopProjectQueueWorker(id)
+
     result := a.syncVHostsAndHosts(s.registry, s.vhostGen, s.nginx, s.paths, s.runHosts, s.mailpit)
     result.Project = &project
     return result, nil
@@ -511,6 +513,7 @@ func (a *App) RemoveProject(id string) (ProjectSyncResult, error) {
     if s.shareMgr != nil {
         _ = s.shareMgr.Stop(id)
     }
+    _, _ = a.stopProjectQueueWorker(id)
 
     removed, err := s.registry.Remove(id)
     if err != nil {
