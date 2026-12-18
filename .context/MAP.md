@@ -1,4 +1,4 @@
-# HavenAMP v1.9.3 — Repo Map
+# HavenAMP v1.10.0 — Repo Map
 
 Stack: Go 1.27.5 + Wails v2.17.1 + React 19.1 + TypeScript 5.6 + Vite 7 (Windows portable local web server).
 
@@ -7,12 +7,13 @@ Stack: Go 1.27.5 + Wails v2.17.1 + React 19.1 + TypeScript 5.6 + Vite 7 (Windows
 .
 ├── main.go                          # Wails entrypoint
 ├── app.go                           # App struct, lifecycle, service orchestration
-├── app_actions.go                   # VHost, DB, SSL, share, logs, installer, composer, scaffold, SyncProjectMailEnv
+├── app_actions.go                   # VHost, DB, SSL, share, OpenProjectTerminal, SyncProjectFullEnv, SyncProjectMailEnv
 ├── app_appearance.go                # Custom background & panel opacity IPC
 ├── app_dbbackup.go                  # Atomic .sql.gz snapshots & safe pre-restore backup
 ├── app_diagnostics.go               # System diagnostics & targeted self-heal IPC
 ├── app_mailpit.go                   # Local Mailpit lifecycle, status, multi-inbox + OTP extract, Open/Clear IPC
 ├── app_phpversions.go               # Multi-PHP version discovery & global/per-domain switching
+├── app_queue.go                     # On-demand Laravel Queue Worker under Windows Job Object (0 MB idle)
 ├── app_runtimecontrol.go            # Nginx config validation & PHP extension management
 ├── app_runtime_actions.go           # Runtime actions, Mailpit/Adminer, DuplicateDatabase, StopExternalPortProcess
 ├── app_settings.go                  # AppConfig, php.ini quick config, PATH, tray
@@ -24,7 +25,7 @@ Stack: Go 1.27.5 + Wails v2.17.1 + React 19.1 + TypeScript 5.6 + Vite 7 (Windows
 │   ├── appearance/                  # Custom media storage & contrast presets
 │   ├── composer/                    # Portable composer.phar management & execution
 │   ├── config/                      # AppConfig JSON load/save & port/Mailpit validation
-│   ├── core/                        # Process supervisor, Win32 port scanner, PID/orphan store, memory, logs
+│   ├── core/                        # Process supervisor, Win32 Job Object & port scanner, PID/orphan store, logs
 │   ├── db/                          # MySQL CLI wrapper (list/create/drop/import/export/streaming clone)
 │   ├── dbbackup/                    # Gzipped database snapshot & safe restore engine
 │   ├── diagnostics/                 # Diagnostic checks, system process guards & self-heal engine
@@ -58,4 +59,4 @@ Stack: Go 1.27.5 + Wails v2.17.1 + React 19.1 + TypeScript 5.6 + Vite 7 (Windows
 - Go vet & race tests: `go vet ./...` ; `go test -race -count=1 -p 4 ./...`
 - Dashboard benchmark: `go test -run '^$' -bench 'BenchmarkGetDashboardStateMultiPHP' -benchmem -count 3 .`
 - Frontend tests & build: `node --test "frontend/tests/*.test.mjs"` ; `cd frontend; npx tsc --noEmit; npm run build`
-- Release packaging: `.\build.ps1 -SkipTests -Version 1.9.3 -PackageRelease`
+- Release packaging: `.\build.ps1 -SkipTests -Version 1.10.0 -PackageRelease`

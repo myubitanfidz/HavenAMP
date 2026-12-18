@@ -8,12 +8,16 @@ Lingkungan pengembangan web lokal portabel untuk Windows 11 berbasis Go, Wails v
 
 * **Manajemen Layanan Terpadu & Profil Ringan (`v1.8.1`):** Kontrol cepat Nginx, PHP-CGI, dan MySQL dengan deteksi *orphan port*, pilihan **Memory Profile** (*Balanced* vs *Low Memory*), serta opsi *Start minimized to system tray*, *Auto-start services on launch*, dan *Skip MySQL on Start All (On-demand database)*.
 * **Multi-PHP Per-Domain & Kontrol Runtime (`v1.8.1`):** Pengaturan versi PHP global maupun per-domain `.test`, validasi `nginx -t` otomatis sebelum reload (*rollback* aman), serta manajemen ekstensi `php.ini` per versi langsung dari UI.
+* **Laravel Workspace Suite (`v1.10.0`):**
+  * **Terminal Terisolasi per Versi PHP:** Tombol **Terminal** pada kartu proyek membuka `pwsh.exe`/`powershell.exe` langsung di folder proyek dengan direktori `php.exe` proyek (serta `composer` bila tersedia) di-prepend ke `$env:PATH` sesi tanpa mengubah *Environment Variables* global Windows.
+  * **Sync Full `.env`:** Tombol satu klik untuk menyelaraskan `APP_URL`, blok `DB_*` (sekaligus `CREATE DATABASE IF NOT EXISTS` bila MySQL aktif), dan blok `MAIL_*` ke Mailpit secara aman sambil mempertahankan komentar dan kunci `.env` kustom pengguna.
+  * **Queue Worker On-Demand:** Sakelar **Queue Worker** (`php artisan queue:work --sleep=3 --tries=3 --max-time=3600 --no-interaction`) berjalan dengan **0 MB RAM** saat nonaktif, diikat ke **Windows Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) agar bebas proses yatim saat aplikasi ditutup/pindah PHP/hapus proyek, dan menangkap error ke *ring-buffer* memori 4 KB tanpa file log sementara.
 * **Local Mailpit On-Demand, Multi-Inbox & Copy OTP (`v1.9.3`):**
   * Berjalan *on-demand* dengan **0 MB RAM** saat berhenti dan biner `mailpit.exe` hanya diunduh saat diminta melalui verifikasi integritas **SHA-256** dari rilis resmi GitHub (`axllent/mailpit`).
   * Proxy Nginx otomatis pada `http://mail.test` (dukungan WebSocket live update dan **Auto-SSL** `https://mail.test` bila Local Root CA sudah dipercaya).
   * Sakelar mode penyimpanan **Keep History** (`persistent` SQLite lokal dengan batas pesan dapat diatur) vs **Clear on Stop** (`ephemeral` *in-memory*).
   * Ringkasan **Active Multi-Inbox** menampilkan pill penerima virtual (`email@domain.test (jumlah)`) beserta tombol **Copy OTP (`<kode>`)** satu klik langsung di kartu Mailpit (diekstrak hemat memori dari metadata `Subject` & `Snippet`).
-  * Tombol **Sync .env Mail** pada kartu proyek PHP/Laravel untuk menyelaraskan `MAIL_MAILER`, `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, dan `MAIL_ENCRYPTION` ke SMTP Mailpit lokal (`127.0.0.1:<smtpPort>`, bawaan `1025`).
+  * Tombol **Sync Full .env** (beserta kompatibilitas API `SyncProjectMailEnv`) pada kartu proyek PHP/Laravel untuk menyelaraskan `APP_URL`, `DB_*`, serta `MAIL_*` ke SMTP Mailpit lokal (`127.0.0.1:<smtpPort>`, bawaan `1025`).
 * **Database Instan, Streaming Quick Clone & Snapshot Aman (`v1.9.3`):** Akses cepat Adminer di `http://db.test`, tombol **Duplicate** untuk kloning database MySQL secara *streaming* (`mysqldump` stdout langsung ke `mysql` stdin tanpa file `.sql` sementara di disk + rollback `DROP DATABASE` bila gagal), serta fitur *Database Snapshots & Safe Restore* (`.sql.gz` atomik dengan *pre-restore backup* otomatis).
 * **Diagnostik & Port Conflict Self-Healing (`v1.9.2`):** Pemeriksaan kesehatan stack lokal, perbaikan otomatis di tab **Diagnostik**, serta tombol **Stop Process** berkonfirmasi dua langkah dengan pagar proteksi proses sistem Windows (`System`, `svchost.exe`, `lsass.exe`, dll.) dan validasi anti-PID-reuse.
 * **Tampilan Kustom & System Tray:** Dukungan latar gambar/video dengan preset kontras, serta berjalan rapi di System Tray Windows.
@@ -91,13 +95,13 @@ wails doctor
 
 ```powershell
 # Build biner lokal
-.\build.ps1 -Version "1.9.3"
+.\build.ps1 -Version "1.10.0"
 
 # Kemas paket Core ZIP + checksums.sha256
-.\build.ps1 -Version "1.9.3" -PackageRelease
+.\build.ps1 -Version "1.10.0" -PackageRelease
 
 # Kemas paket Full ZIP (memerlukan biner runtime di build\bin\runtime\bin)
-.\build.ps1 -Version "1.9.3" -PackageRelease -IncludeBinaries
+.\build.ps1 -Version "1.10.0" -PackageRelease -IncludeBinaries
 
 # Verifikasi unit test & benchmark
 go vet ./...
