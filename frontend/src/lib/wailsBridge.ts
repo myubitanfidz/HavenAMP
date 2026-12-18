@@ -159,6 +159,7 @@ interface WailsAppBindings {
   DeleteDatabaseSnapshot(snapshotFileName: string): Promise<void>;
   GetMailpitStatus(): Promise<MailpitStatus>;
   InstallMailpit(): Promise<ActionResult>;
+  ImportMailpitBinary(): Promise<ActionResult>;
   GetMailpitReleaseURL(): Promise<string>;
   OpenMailpit(recipientFilter: string): Promise<ActionResult>;
   ClearMailpitInbox(): Promise<ActionResult>;
@@ -665,6 +666,21 @@ export async function installMailpit(): Promise<ActionResult> {
   if (typeof fn !== "function") {
     throw new Error(
       "Runtime Wails belum siap untuk memasang Mailpit. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn();
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Imports a local Mailpit .zip archive or mailpit.exe binary via native file picker. */
+export async function importMailpitBinary(): Promise<ActionResult> {
+  const fn = typeof window !== "undefined" ? window.go?.main?.App?.ImportMailpitBinary : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk mengimpor biner Mailpit lokal. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
     );
   }
   try {

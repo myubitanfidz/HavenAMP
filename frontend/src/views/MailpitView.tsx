@@ -14,6 +14,7 @@ import {
   getMailpitReleaseUrl,
   getMailpitStatus,
   havenampApi,
+  importMailpitBinary,
   installMailpit,
   openMailpit,
 } from "../lib/wailsBridge";
@@ -133,6 +134,31 @@ export const MailpitView = memo(function MailpitView({
         onNotify("warn", `${res.message} (${res.warnings.join(" | ")})`);
       } else {
         onNotify(res.success ? "ok" : "err", res.message);
+      }
+    } catch (err) {
+      onNotify("err", formatError(err));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleImportBinary = async () => {
+    if (busyKey !== null) {
+      return;
+    }
+    setBusyKey("import");
+    try {
+      const res = await importMailpitBinary();
+      if (res.success) {
+        await Promise.all([loadStatus(false, true), onRefreshDashboard()]);
+        if (res.warnings?.length) {
+          onNotify("warn", `${res.message} (${res.warnings.join(" | ")})`);
+        } else {
+          onNotify("ok", res.message);
+        }
+      } else if (res.message && !/batal|cancel/i.test(res.message)) {
+        await loadStatus(false, true);
+        onNotify("err", res.message);
       }
     } catch (err) {
       onNotify("err", formatError(err));
@@ -312,10 +338,10 @@ export const MailpitView = memo(function MailpitView({
                   memakan memori ketika berhenti.
                 </p>
               </div>
-              <div className="btn-row">
+              <div className="mailpit-action-bar">
                 <button
                   type="button"
-                  className="btn btn-primary"
+                  className="btn btn-primary mailpit-action-btn"
                   disabled={isBusy}
                   onClick={() => void handleInstall()}
                 >
@@ -330,7 +356,22 @@ export const MailpitView = memo(function MailpitView({
                 </button>
                 <button
                   type="button"
-                  className="btn btn-ghost"
+                  className="btn btn-ghost mailpit-action-btn"
+                  disabled={isBusy}
+                  onClick={() => void handleImportBinary()}
+                >
+                  {busyKey === "import" ? (
+                    <>
+                      <span className="diag-spinner" aria-hidden="true" />
+                      <span>Mengimpor...</span>
+                    </>
+                  ) : (
+                    "Import ZIP / EXE"
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost mailpit-action-btn"
                   disabled={isBusy}
                   onClick={() => void handleOpenReleases()}
                 >
@@ -356,6 +397,21 @@ export const MailpitView = memo(function MailpitView({
                   onClick={() => void handleClearInbox()}
                 >
                   {busyKey === "clear" ? "Clearing..." : "Clear Inbox"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost mailpit-action-btn"
+                  disabled={isBusy}
+                  onClick={() => void handleImportBinary()}
+                >
+                  {busyKey === "import" ? (
+                    <>
+                      <span className="diag-spinner" aria-hidden="true" />
+                      <span>Mengimpor...</span>
+                    </>
+                  ) : (
+                    "Import ZIP / EXE"
+                  )}
                 </button>
                 <button
                   type="button"
