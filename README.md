@@ -8,13 +8,13 @@ Lingkungan pengembangan web lokal portabel untuk Windows 11 berbasis Go, Wails v
 
 * **Manajemen Layanan Terpadu & Profil Ringan (`v1.8.1`):** Kontrol cepat Nginx, PHP-CGI, dan MySQL dengan deteksi *orphan port*, pilihan **Memory Profile** (*Balanced* vs *Low Memory*), serta opsi *Start minimized to system tray*, *Auto-start services on launch*, dan *Skip MySQL on Start All (On-demand database)*.
 * **Multi-PHP Per-Domain & Kontrol Runtime (`v1.8.1`):** Pengaturan versi PHP global maupun per-domain `.test`, validasi `nginx -t` otomatis sebelum reload (*rollback* aman), serta manajemen ekstensi `php.ini` per versi langsung dari UI.
-* **Local Mailpit On-Demand & Multi-Inbox (`v1.9.0`):**
+* **Local Mailpit On-Demand, Multi-Inbox & Copy OTP (`v1.9.3`):**
   * Berjalan *on-demand* dengan **0 MB RAM** saat berhenti dan biner `mailpit.exe` hanya diunduh saat diminta melalui verifikasi integritas **SHA-256** dari rilis resmi GitHub (`axllent/mailpit`).
   * Proxy Nginx otomatis pada `http://mail.test` (dukungan WebSocket live update dan **Auto-SSL** `https://mail.test` bila Local Root CA sudah dipercaya).
   * Sakelar mode penyimpanan **Keep History** (`persistent` SQLite lokal dengan batas pesan dapat diatur) vs **Clear on Stop** (`ephemeral` *in-memory*).
-  * Ringkasan **Active Multi-Inbox** menampilkan pill penerima virtual (`email@domain.test (jumlah)`) yang langsung membuka webmail tersaring untuk penerima terkait.
+  * Ringkasan **Active Multi-Inbox** menampilkan pill penerima virtual (`email@domain.test (jumlah)`) beserta tombol **Copy OTP (`<kode>`)** satu klik langsung di kartu Mailpit (diekstrak hemat memori dari metadata `Subject` & `Snippet`).
   * Tombol **Sync .env Mail** pada kartu proyek PHP/Laravel untuk menyelaraskan `MAIL_MAILER`, `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, dan `MAIL_ENCRYPTION` ke SMTP Mailpit lokal (`127.0.0.1:<smtpPort>`, bawaan `1025`).
-* **Database Instan & Snapshot Aman (`v1.8.1`):** Akses cepat Adminer di `http://db.test` serta fitur *Database Snapshots & Safe Restore* (`.sql.gz` atomik dengan *pre-restore backup* otomatis).
+* **Database Instan, Streaming Quick Clone & Snapshot Aman (`v1.9.3`):** Akses cepat Adminer di `http://db.test`, tombol **Duplicate** untuk kloning database MySQL secara *streaming* (`mysqldump` stdout langsung ke `mysql` stdin tanpa file `.sql` sementara di disk + rollback `DROP DATABASE` bila gagal), serta fitur *Database Snapshots & Safe Restore* (`.sql.gz` atomik dengan *pre-restore backup* otomatis).
 * **Diagnostik & Port Conflict Self-Healing (`v1.9.2`):** Pemeriksaan kesehatan stack lokal, perbaikan otomatis di tab **Diagnostik**, serta tombol **Stop Process** berkonfirmasi dua langkah dengan pagar proteksi proses sistem Windows (`System`, `svchost.exe`, `lsass.exe`, dll.) dan validasi anti-PID-reuse.
 * **Tampilan Kustom & System Tray:** Dukungan latar gambar/video dengan preset kontras, serta berjalan rapi di System Tray Windows.
 * **Pembaruan Otomatis Aman:** Pemeriksaan rilis GitHub otomatis dengan verifikasi integritas `checksums.sha256` (*fail-closed*).
@@ -91,13 +91,13 @@ wails doctor
 
 ```powershell
 # Build biner lokal
-.\build.ps1 -Version "1.9.2"
+.\build.ps1 -Version "1.9.3"
 
 # Kemas paket Core ZIP + checksums.sha256
-.\build.ps1 -Version "1.9.2" -PackageRelease
+.\build.ps1 -Version "1.9.3" -PackageRelease
 
 # Kemas paket Full ZIP (memerlukan biner runtime di build\bin\runtime\bin)
-.\build.ps1 -Version "1.9.2" -PackageRelease -IncludeBinaries
+.\build.ps1 -Version "1.9.3" -PackageRelease -IncludeBinaries
 
 # Verifikasi unit test & benchmark
 go vet ./...
