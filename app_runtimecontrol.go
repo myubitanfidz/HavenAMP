@@ -213,11 +213,6 @@ func buildPHPExtensionManager(s appSnapshot, target runtimecontrol.PHPVersionInf
 	}
 }
 
-func (a *App) phpExtensionManager(s appSnapshot) *runtimecontrol.PHPExtensionManager {
-	mgr, _, _ := a.phpExtensionManagerForVersion(s, "")
-	return mgr
-}
-
 func (a *App) phpExtensionManagerForVersion(s appSnapshot, versionID string) (*runtimecontrol.PHPExtensionManager, string, error) {
 	trimmed := strings.TrimSpace(versionID)
 	if trimmed == "" && a.phpExtMgrFn != nil {

@@ -601,10 +601,6 @@ func (a *App) newMailpitDriverLocked() *drivers.MailpitDriver {
     })
 }
 
-func (a *App) rebuildVHostGeneratorLocked() error {
-    return a.rebuildVHostGeneratorWithPortsLocked(0, nil)
-}
-
 func (a *App) rebuildVHostGeneratorWithPortsLocked(globalPort int, versionPorts map[string]int) error {
     gen, err := vhost.NewNginxGenerator(vhost.NginxGeneratorConfig{
         SitesEnabledDir:     a.paths.NginxSitesEnabledDir(),
@@ -640,10 +636,6 @@ func phpDriverMatchesConfig(drv *drivers.PHPDriver, cfg config.AppConfig) bool {
         return false
     }
     return true
-}
-
-func (a *App) rebuildDriversLocked() {
-    a.rebuildDriversWithVersionsLocked(nil, "")
 }
 
 func (a *App) rebuildDriversWithVersionsLocked(versions []runtimecontrol.PHPVersionInfo, globalID string) {
