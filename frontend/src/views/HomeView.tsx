@@ -265,6 +265,9 @@ export const HomeView = memo(function HomeView({
           setConflicts([]);
           await Promise.all([onRefresh(), loadConflicts()]);
         }}
+        onProcessStopped={async () => {
+          await Promise.all([onRefresh(), loadConflicts()]);
+        }}
         onNotify={onNotify}
       />
 

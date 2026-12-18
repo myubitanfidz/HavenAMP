@@ -1,6 +1,8 @@
 import { memo, useEffect, useId, useState } from "react";
 import { getStatusMeta } from "../lib/diagnosticsHelpers";
+import { portConflictKey } from "../lib/portConflictHelpers";
 import type { DiagnosticCheckID, DiagnosticCheckItem, DiagnosticStatus } from "../types/diagnostics";
+import { StopProcessAction } from "./StopProcessAction";
 
 export interface DiagnosticHealFeedback {
   tone: "ok" | "warn" | "err";
@@ -11,8 +13,10 @@ interface DiagnosticCardProps {
   item: DiagnosticCheckItem;
   healing: boolean;
   disabled: boolean;
+  busyConflictKey?: string | null;
   healFeedback?: DiagnosticHealFeedback | null;
   onSelfHeal: (checkId: DiagnosticCheckID) => void;
+  onStopConflictProcess?: (pid: number, port: number) => Promise<void> | void;
 }
 
 function StatusIcon({ status }: { status: DiagnosticStatus }) {
@@ -64,12 +68,15 @@ export const DiagnosticCard = memo(function DiagnosticCard({
   item,
   healing,
   disabled,
+  busyConflictKey = null,
   healFeedback,
   onSelfHeal,
+  onStopConflictProcess,
 }: DiagnosticCardProps) {
   const [expanded, setExpanded] = useState(
     () => item.status === "warning" || item.status === "critical"
   );
+  const [confirmConflictKey, setConfirmConflictKey] = useState<string | null>(null);
   const detailsId = useId();
   const statusMeta = getStatusMeta(item.status);
 
@@ -114,6 +121,42 @@ export const DiagnosticCard = memo(function DiagnosticCard({
       >
         <div className="diag-details-collapse-inner">
           <pre className="diag-details-box">{detailsText}</pre>
+          {item.id === "port_conflicts" && item.conflicts && item.conflicts.length > 0 ? (
+            <ul className="diag-conflict-list" aria-label="Proses eksternal pemegang port">
+              {item.conflicts.map((conflict) => {
+                const key = portConflictKey(conflict.port, conflict.pid);
+                const procLabel = conflict.processName?.trim() || "proses lain";
+                const pidLabel = conflict.pid > 0 ? `PID ${conflict.pid}` : "PID tidak diketahui";
+                return (
+                  <li key={`${conflict.serviceId}-${conflict.port}`} className="diag-conflict-row">
+                    <div className="diag-conflict-info">
+                      <strong>{conflict.serviceName}</strong>{" "}
+                      <span className="mono tabular">:{conflict.port}</span>{" "}
+                      <span className="subtle">&mdash;</span>{" "}
+                      <span className="mono" title={conflict.executablePath || procLabel}>
+                        {procLabel}
+                      </span>{" "}
+                      <span className="mono tabular subtle">({pidLabel})</span>
+                    </div>
+                    <StopProcessAction
+                      pid={conflict.pid}
+                      canTerminate={conflict.canTerminate}
+                      blockedReason={conflict.blockedReason}
+                      confirming={confirmConflictKey === key}
+                      busy={busyConflictKey === key}
+                      disabled={disabled || healing || busyConflictKey !== null}
+                      onRequestConfirm={() => setConfirmConflictKey(key)}
+                      onConfirm={() => {
+                        setConfirmConflictKey(null);
+                        void onStopConflictProcess?.(conflict.pid, conflict.port);
+                      }}
+                      onCancel={() => setConfirmConflictKey(null)}
+                    />
+                  </li>
+                );
+              })}
+            </ul>
+          ) : null}
         </div>
       </div>
 

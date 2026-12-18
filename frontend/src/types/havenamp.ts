@@ -365,6 +365,9 @@ export interface PortConflictInfo {
   port: number;
   pid: number;
   processName: string;
+  executablePath?: string;
+  canTerminate: boolean;
+  blockedReason?: string;
   suggestedPort?: number;
   message: string;
 }

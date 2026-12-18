@@ -522,6 +522,9 @@ export const SettingsView = memo(function SettingsView({
           <PortConflictBanner
             conflicts={conflicts}
             onResolved={handleConflictsResolved}
+            onProcessStopped={async () => {
+              await Promise.all([onRefreshDashboard(), runHealthCheck(), loadPortConflicts()]);
+            }}
             onNotify={onNotify}
           />
 

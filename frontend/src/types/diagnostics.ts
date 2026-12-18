@@ -6,12 +6,25 @@ export type DiagnosticCheckID =
 
 export type DiagnosticStatus = 'healthy' | 'warning' | 'critical';
 
+export interface DiagnosticPortConflict {
+  serviceId: string;
+  serviceName: string;
+  port: number;
+  pid: number;
+  processName: string;
+  executablePath?: string;
+  canTerminate: boolean;
+  blockedReason?: string;
+  suggestedPort?: number;
+}
+
 export interface DiagnosticCheckItem {
   id: DiagnosticCheckID;
   title: string;
   status: DiagnosticStatus;
   summary: string;
   details: string[];
+  conflicts?: DiagnosticPortConflict[];
   canSelfHeal: boolean;
   requiresAdmin: boolean;
   suggestedAction?: string;

@@ -1,6 +1,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { formatError, havenampApi } from "../lib/wailsBridge";
-import type { LogSource, PortStatus } from "../types/havenamp";
+import { StopProcessAction } from "../components/StopProcessAction";
+import { portConflictKey } from "../lib/portConflictHelpers";
+import { formatError, havenampApi, stopExternalPortProcess } from "../lib/wailsBridge";
+import type { LogSource, PortConflictInfo, PortStatus } from "../types/havenamp";
 
 const STACK_PROCESSES = new Set([
   "nginx",
@@ -9,6 +11,8 @@ const STACK_PROCESSES = new Set([
   "php-cgi.exe",
   "mysqld",
   "mysqld.exe",
+  "mailpit",
+  "mailpit.exe",
 ]);
 
 interface LogsPortsViewProps {
@@ -22,7 +26,9 @@ export const LogsPortsView = memo(function LogsPortsView({ onNotify, windowVisib
   const [lines, setLines] = useState<string[]>([]);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [ports, setPorts] = useState<PortStatus[]>([]);
-  const [busyPort, setBusyPort] = useState<number | null>(null);
+  const [conflicts, setConflicts] = useState<PortConflictInfo[]>([]);
+  const [confirmKey, setConfirmKey] = useState<string | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
   const logInFlightRef = useRef(false);
 
   const loadLog = useCallback(
@@ -53,8 +59,12 @@ export const LogsPortsView = memo(function LogsPortsView({ onNotify, windowVisib
 
   const loadPorts = useCallback(async () => {
     try {
-      const list = await havenampApi.InspectCorePorts();
-      setPorts(list);
+      const [portList, conflictList] = await Promise.all([
+        havenampApi.InspectCorePorts(),
+        havenampApi.GetPortConflicts().catch(() => [] as PortConflictInfo[]),
+      ]);
+      setPorts(Array.isArray(portList) ? portList : []);
+      setConflicts(Array.isArray(conflictList) ? conflictList : []);
     } catch (err) {
       onNotify("err", formatError(err));
     }
@@ -100,13 +110,46 @@ export const LogsPortsView = memo(function LogsPortsView({ onNotify, windowVisib
     [sources, activeSource]
   );
 
+  const conflictByPort = useMemo(() => {
+    const map = new Map<number, PortConflictInfo>();
+    for (const conflict of conflicts) {
+      map.set(conflict.port, conflict);
+    }
+    return map;
+  }, [conflicts]);
+
+  const displayedRows = useMemo(() => {
+    const rows = ports.map((item) => ({
+      port: item.port,
+      inUse: item.inUse,
+      pid: item.pid ?? 0,
+      processName: item.processName ?? "",
+      conflict: conflictByPort.get(item.port) ?? null,
+    }));
+    const seenPorts = new Set(rows.map((r) => r.port));
+    for (const conflict of conflicts) {
+      if (!seenPorts.has(conflict.port)) {
+        rows.push({
+          port: conflict.port,
+          inUse: true,
+          pid: conflict.pid,
+          processName: conflict.processName,
+          conflict,
+        });
+      }
+    }
+    return rows;
+  }, [conflictByPort, conflicts, ports]);
+
   const conflictCount = useMemo(
     () =>
-      ports.filter(
+      displayedRows.filter(
         (item) =>
-          item.inUse && !STACK_PROCESSES.has((item.processName ?? "").trim().toLowerCase())
+          item.inUse &&
+          (item.conflict !== null ||
+            !STACK_PROCESSES.has(item.processName.trim().toLowerCase()))
       ).length,
-    [ports]
+    [displayedRows]
   );
 
   const handleClearLog = async () => {
@@ -119,16 +162,26 @@ export const LogsPortsView = memo(function LogsPortsView({ onNotify, windowVisib
     }
   };
 
-  const handleFreePort = async (port: number) => {
-    setBusyPort(port);
+  const handleStopProcess = async (pid: number, port: number) => {
+    const key = portConflictKey(port, pid);
+    setBusyKey(key);
     try {
-      await havenampApi.FreeConflictingPort(port);
+      const res = await stopExternalPortProcess(pid, port);
+      if (res.success) {
+        setConfirmKey(null);
+        if (res.warnings?.length) {
+          onNotify("warn", `${res.message} ${res.warnings.join(" ")}`);
+        } else {
+          onNotify("ok", res.message);
+        }
+      } else {
+        onNotify("err", res.message);
+      }
       await loadPorts();
-      onNotify("ok", `Port ${port} berhasil dibebaskan.`);
     } catch (err) {
       onNotify("err", formatError(err));
     } finally {
-      setBusyPort(null);
+      setBusyKey(null);
     }
   };
 
@@ -230,11 +283,17 @@ export const LogsPortsView = memo(function LogsPortsView({ onNotify, windowVisib
               </tr>
             </thead>
             <tbody>
-              {ports.map((item) => {
-                const procName = (item.processName ?? "").trim().toLowerCase();
-                const isStack = STACK_PROCESSES.has(procName);
+              {displayedRows.map((item) => {
+                const procLabel = (item.conflict?.processName || item.processName || "").trim();
+                const isStack =
+                  item.conflict === null && STACK_PROCESSES.has(procLabel.toLowerCase());
                 const isConflict = item.inUse && !isStack;
-                const canKill = isConflict && (item.pid ?? 0) >= 5;
+                const rowPid = item.conflict?.pid ?? item.pid;
+                const rowKey = portConflictKey(item.port, rowPid);
+                const canTerminate = Boolean(item.conflict?.canTerminate) && rowPid > 4;
+                const blockedReason =
+                  item.conflict?.blockedReason ||
+                  (rowPid <= 4 ? "Proses sistem Windows atau reservasi port" : undefined);
 
                 return (
                   <tr key={item.port} className={isConflict ? "row-conflict" : undefined}>
@@ -248,18 +307,26 @@ export const LogsPortsView = memo(function LogsPortsView({ onNotify, windowVisib
                         <span className="pill pill-err">Conflict</span>
                       )}
                     </td>
-                    <td className="mono tabular">{item.pid || "-"}</td>
-                    <td className="mono">{item.processName || "-"}</td>
-                    <td>
-                      {canKill ? (
-                        <button
-                          type="button"
-                          className="btn btn-xs btn-danger-ghost"
-                          disabled={busyPort === item.port}
-                          onClick={() => handleFreePort(item.port)}
-                        >
-                          {busyPort === item.port ? "Stopping..." : "Kill Process"}
-                        </button>
+                    <td className="mono tabular">{rowPid > 0 ? rowPid : "-"}</td>
+                    <td
+                      className="mono"
+                      title={item.conflict?.executablePath || procLabel || undefined}
+                    >
+                      {procLabel || "-"}
+                    </td>
+                    <td className="ports-action-cell">
+                      {isConflict ? (
+                        <StopProcessAction
+                          pid={rowPid}
+                          canTerminate={canTerminate}
+                          blockedReason={blockedReason}
+                          confirming={confirmKey === rowKey}
+                          busy={busyKey === rowKey}
+                          disabled={busyKey !== null}
+                          onRequestConfirm={() => setConfirmKey(rowKey)}
+                          onConfirm={() => void handleStopProcess(rowPid, item.port)}
+                          onCancel={() => setConfirmKey(null)}
+                        />
                       ) : (
                         <span className="subtle">-</span>
                       )}

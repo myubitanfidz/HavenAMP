@@ -139,6 +139,7 @@ interface WailsAppBindings {
   GetPHPQuickConfig(): Promise<PHPQuickConfig>;
   UpdatePHPQuickConfig(input: PHPQuickConfig): Promise<PHPQuickConfig>;
   GetPortConflicts(): Promise<PortConflictInfo[]>;
+  StopExternalPortProcess(pid: number, port: number): Promise<ActionResult>;
   SwitchToSafePorts(): Promise<SettingsResult>;
   IsRootCATrusted(): Promise<boolean>;
   GetDefaultProjectsDir(): Promise<string>;
@@ -744,6 +745,22 @@ export async function syncProjectMailEnv(projectId: string): Promise<ActionResul
   }
   try {
     return await fn(projectId);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Stops a verified external process holding a managed HavenAMP port via Wails IPC. */
+export async function stopExternalPortProcess(pid: number, port: number): Promise<ActionResult> {
+  const fn =
+    typeof window !== "undefined" ? window.go?.main?.App?.StopExternalPortProcess : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk menghentikan proses eksternal pemegang port. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(pid, port);
   } catch (err) {
     throw new Error(formatError(err));
   }

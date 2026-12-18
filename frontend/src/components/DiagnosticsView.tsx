@@ -5,7 +5,12 @@ import {
   formatDiagnosticTime,
   summarizeStatusCounts,
 } from "../lib/diagnosticsHelpers";
-import { formatError, runDiagnosticSelfHeal } from "../lib/wailsBridge";
+import { portConflictKey } from "../lib/portConflictHelpers";
+import {
+  formatError,
+  runDiagnosticSelfHeal,
+  stopExternalPortProcess,
+} from "../lib/wailsBridge";
 import type { DiagnosticCheckID, DiagnosticReport, DiagnosticStatus } from "../types/diagnostics";
 import { DiagnosticCard, type DiagnosticHealFeedback } from "./DiagnosticCard";
 
@@ -40,6 +45,7 @@ export const DiagnosticsView = memo(function DiagnosticsView({
   onNotify,
 }: DiagnosticsViewProps) {
   const [healingId, setHealingId] = useState<DiagnosticCheckID | null>(null);
+  const [busyConflictKey, setBusyConflictKey] = useState<string | null>(null);
   const [feedbackById, setFeedbackById] = useState<
     Partial<Record<DiagnosticCheckID, DiagnosticHealFeedback>>
   >({});
@@ -115,6 +121,43 @@ export const DiagnosticsView = memo(function DiagnosticsView({
       onNotify("err", msg);
     } finally {
       setHealingId(null);
+    }
+  };
+
+  const handleStopConflictProcess = async (pid: number, port: number) => {
+    if (busyConflictKey !== null || healingId !== null || scanning) {
+      return;
+    }
+    const key = portConflictKey(port, pid);
+    setBusyConflictKey(key);
+    try {
+      const res = await stopExternalPortProcess(pid, port);
+      const tone: DiagnosticHealFeedback["tone"] = res.success
+        ? res.warnings?.length
+          ? "warn"
+          : "ok"
+        : "err";
+      const message = res.warnings?.length
+        ? `${res.message} ${res.warnings.join(" ")}`
+        : res.message;
+      setFeedbackById((prev) => ({
+        ...prev,
+        port_conflicts: { tone, message },
+      }));
+      onNotify(tone, message);
+      if (res.success) {
+        await onScan();
+        void onRefreshDashboard?.();
+      }
+    } catch (err) {
+      const msg = formatError(err);
+      setFeedbackById((prev) => ({
+        ...prev,
+        port_conflicts: { tone: "err", message: msg },
+      }));
+      onNotify("err", msg);
+    } finally {
+      setBusyConflictKey(null);
     }
   };
 
@@ -219,9 +262,11 @@ export const DiagnosticsView = memo(function DiagnosticsView({
                 key={item.id}
                 item={item}
                 healing={healingId === item.id}
-                disabled={scanning || healingId !== null}
+                disabled={scanning || healingId !== null || busyConflictKey !== null}
+                busyConflictKey={busyConflictKey}
                 healFeedback={feedbackById[item.id] ?? null}
                 onSelfHeal={(id) => void handleSelfHeal(id)}
+                onStopConflictProcess={handleStopConflictProcess}
               />
             ))}
           </section>
