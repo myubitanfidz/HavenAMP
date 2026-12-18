@@ -6,6 +6,8 @@ import {
   formatSnapshotTimestamp,
   isSystemDatabase,
   parseSnapshotFileName,
+  suggestCloneDatabaseName,
+  validateCloneTargetName,
 } from "../src/lib/dbBackupHelpers.ts";
 
 test("formatSnapshotSize formats bytes, KB, MB, GB, and invalid values", () => {
@@ -67,4 +69,29 @@ test("formatSnapshotTimestamp formats valid RFC3339 strings and guards invalid i
   assert.equal(formatSnapshotTimestamp("not-a-date"), "-");
   const formatted = formatSnapshotTimestamp("2026-12-16T11:14:15Z");
   assert.match(formatted, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+});
+
+test("suggestCloneDatabaseName appends _copy and clamps to 64 characters", () => {
+  assert.equal(suggestCloneDatabaseName("laravel_app"), "laravel_app_copy");
+  assert.equal(suggestCloneDatabaseName("  uks_db  "), "uks_db_copy");
+
+  const longSource = "a".repeat(64);
+  const suggested = suggestCloneDatabaseName(longSource);
+  assert.equal(suggested.length, 64);
+  assert.equal(suggested.endsWith("_copy"), true);
+});
+
+test("validateCloneTargetName validates syntax, length, system DBs, source match, and duplicates", () => {
+  const existing = ["laravel_app", "uks_db"];
+
+  assert.equal(validateCloneTargetName("laravel_app_copy", "laravel_app", existing), null);
+  assert.notEqual(validateCloneTargetName("", "laravel_app", existing), null);
+  assert.notEqual(validateCloneTargetName("   ", "laravel_app", existing), null);
+  assert.notEqual(validateCloneTargetName("bad-name", "laravel_app", existing), null);
+  assert.notEqual(validateCloneTargetName("bad;drop", "laravel_app", existing), null);
+  assert.notEqual(validateCloneTargetName("a".repeat(65), "laravel_app", existing), null);
+  assert.notEqual(validateCloneTargetName("mysql", "laravel_app", existing), null);
+  assert.notEqual(validateCloneTargetName("INFORMATION_SCHEMA", "laravel_app", existing), null);
+  assert.notEqual(validateCloneTargetName("LARAVEL_APP", "laravel_app", existing), null);
+  assert.notEqual(validateCloneTargetName("UKS_DB", "laravel_app", existing), null);
 });

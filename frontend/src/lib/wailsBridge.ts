@@ -122,6 +122,7 @@ interface WailsAppBindings {
   DropDatabase(name: string): Promise<void>;
   ImportDatabaseSQL(dbName: string, sqlFilePath: string): Promise<void>;
   ExportDatabaseSQL(dbName: string, outFilePath: string): Promise<void>;
+  DuplicateDatabase(sourceName: string, targetName: string): Promise<ActionResult>;
   OpenFolderInExplorer(path: string): Promise<void>;
   OpenRuntimeFolder(): Promise<void>;
   OpenTerminal(): Promise<void>;
@@ -761,6 +762,24 @@ export async function stopExternalPortProcess(pid: number, port: number): Promis
   }
   try {
     return await fn(pid, port);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Clones a local MySQL database via in-memory mysqldump -> mysql streaming pipe. */
+export async function duplicateDatabase(
+  sourceName: string,
+  targetName: string
+): Promise<ActionResult> {
+  const fn = typeof window !== "undefined" ? window.go?.main?.App?.DuplicateDatabase : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk menggandakan database MySQL. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(sourceName, targetName);
   } catch (err) {
     throw new Error(formatError(err));
   }

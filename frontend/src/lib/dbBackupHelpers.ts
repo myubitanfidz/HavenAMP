@@ -1,6 +1,8 @@
 import type { DatabaseSnapshotKind } from "../types/dbbackup";
 
 const VALID_DB_NAME_RE = /^[a-zA-Z0-9_$-]{1,64}$/;
+const CLONE_DB_NAME_RE = /^[a-zA-Z0-9_]{1,64}$/;
+const MAX_DB_NAME_LENGTH = 64;
 const PRE_RESTORE_NAME_RE = /^([a-zA-Z0-9_$-]+)-pre-restore-(\d{8}-\d{6})\.sql\.gz$/i;
 const MANUAL_SNAPSHOT_NAME_RE = /^([a-zA-Z0-9_$-]+)-(\d{8}-\d{6})\.sql\.gz$/i;
 
@@ -103,4 +105,43 @@ export function formatSnapshotTimestamp(isoString: string): string {
   return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(
     dt.getHours()
   )}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+}
+
+/** Suggests a valid target database name (<source>_copy) clamped to 64 characters. */
+export function suggestCloneDatabaseName(sourceName: string): string {
+  const suffix = "_copy";
+  const maxPrefixLen = MAX_DB_NAME_LENGTH - suffix.length;
+  const cleaned = sourceName.trim().replace(/[^a-zA-Z0-9_]/g, "_");
+  const prefix = cleaned.slice(0, maxPrefixLen) || "db";
+  return `${prefix}${suffix}`;
+}
+
+/** Validates target database name for streaming clone against charset, system schemas, and existing DBs. */
+export function validateCloneTargetName(
+  targetName: string,
+  sourceName: string,
+  existingNames: readonly string[]
+): string | null {
+  const target = targetName.trim();
+  const source = sourceName.trim();
+  if (!target) {
+    return "Nama database target wajib diisi.";
+  }
+  if (target.length > MAX_DB_NAME_LENGTH) {
+    return `Maksimal ${MAX_DB_NAME_LENGTH} karakter.`;
+  }
+  if (!CLONE_DB_NAME_RE.test(target)) {
+    return "Gunakan hanya huruf, angka, dan underscore (_).";
+  }
+  if (isSystemDatabase(target)) {
+    return `Nama database sistem "${target}" tidak diperbolehkan.`;
+  }
+  if (source && target.toLowerCase() === source.toLowerCase()) {
+    return "Nama target harus berbeda dari database sumber.";
+  }
+  const targetLower = target.toLowerCase();
+  if (existingNames.some((name) => name.trim().toLowerCase() === targetLower)) {
+    return `Database "${target}" sudah ada.`;
+  }
+  return null;
 }

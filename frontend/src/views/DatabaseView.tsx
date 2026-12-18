@@ -1,6 +1,11 @@
-import { memo, useCallback, useEffect, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useState } from "react";
 import { DatabaseSnapshotCard } from "../components/DatabaseSnapshotCard";
-import { formatError, havenampApi } from "../lib/wailsBridge";
+import {
+  isSystemDatabase,
+  suggestCloneDatabaseName,
+  validateCloneTargetName,
+} from "../lib/dbBackupHelpers";
+import { duplicateDatabase, formatError, havenampApi } from "../lib/wailsBridge";
 import type { DatabaseInfo, DatabaseOverview } from "../types/havenamp";
 
 interface DatabaseViewProps {
@@ -24,6 +29,8 @@ export const DatabaseView = memo(function DatabaseView({
   const [pendingSQLPath, setPendingSQLPath] = useState<string | null>(null);
   const [importTargetDB, setImportTargetDB] = useState("");
   const [confirmDropDB, setConfirmDropDB] = useState<string | null>(null);
+  const [cloneSourceDB, setCloneSourceDB] = useState<string | null>(null);
+  const [cloneTargetName, setCloneTargetName] = useState("");
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [snapshotRefreshToken, setSnapshotRefreshToken] = useState(0);
 
@@ -177,6 +184,53 @@ export const DatabaseView = memo(function DatabaseView({
       }
       await havenampApi.ExportDatabaseSQL(dbName, outPath);
       onNotify("ok", `Database ${dbName} berhasil diekspor ke ${outPath}.`);
+    } catch (err) {
+      onNotify("err", formatError(err));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const existingDbNames = databases.map((d) => d.name);
+  const cloneValidationError = cloneSourceDB
+    ? validateCloneTargetName(cloneTargetName, cloneSourceDB, existingDbNames)
+    : null;
+
+  const openCloneRow = (sourceName: string) => {
+    if (busyKey !== null) {
+      return;
+    }
+    setConfirmDropDB(null);
+    setCloneSourceDB(sourceName);
+    setCloneTargetName(suggestCloneDatabaseName(sourceName));
+  };
+
+  const cancelCloneRow = () => {
+    if (busyKey !== null) {
+      return;
+    }
+    setCloneSourceDB(null);
+    setCloneTargetName("");
+  };
+
+  const handleCloneDB = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cloneSourceDB || cloneValidationError !== null || busyKey !== null) {
+      return;
+    }
+    const source = cloneSourceDB;
+    const target = cloneTargetName.trim();
+    setBusyKey(`clone-${source}`);
+    try {
+      const res = await duplicateDatabase(source, target);
+      if (res.success) {
+        setCloneSourceDB(null);
+        setCloneTargetName("");
+        await loadData();
+        onNotify("ok", res.message);
+      } else {
+        onNotify("err", res.message);
+      }
     } catch (err) {
       onNotify("err", formatError(err));
     } finally {
@@ -410,41 +464,114 @@ export const DatabaseView = memo(function DatabaseView({
                 </tr>
               </thead>
               <tbody>
-                {databases.map((dbItem) => (
-                  <tr key={dbItem.name}>
-                    <td className="mono">{dbItem.name}</td>
-                    <td className="col-num mono">{dbItem.tables}</td>
-                    <td className="col-num mono">{dbItem.sizeMb.toFixed(2)} MB</td>
-                    <td className="col-actions">
-                      <div className="btn-row">
-                        <button
-                          type="button"
-                          className="btn btn-xs btn-ghost"
-                          disabled={busyKey !== null}
-                          onClick={() => handleImportForDB(dbItem.name)}
-                        >
-                          {busyKey === `import-${dbItem.name}` ? "Importing..." : "Import .sql"}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-xs btn-ghost"
-                          disabled={busyKey !== null}
-                          onClick={() => handleExportForDB(dbItem.name)}
-                        >
-                          {busyKey === `export-${dbItem.name}` ? "Exporting..." : "Export .sql"}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-xs btn-danger-ghost"
-                          disabled={busyKey !== null}
-                          onClick={() => handleDropDB(dbItem.name)}
-                        >
-                          {confirmDropDB === dbItem.name ? "Confirm Drop" : "Drop"}
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                {databases.map((dbItem) => {
+                  const isCloningThis = busyKey === `clone-${dbItem.name}`;
+                  const showCloneRow = cloneSourceDB === dbItem.name;
+                  return (
+                    <Fragment key={dbItem.name}>
+                      <tr>
+                        <td className="mono">{dbItem.name}</td>
+                        <td className="col-num mono">{dbItem.tables}</td>
+                        <td className="col-num mono">{dbItem.sizeMb.toFixed(2)} MB</td>
+                        <td className="col-actions">
+                          <div className="btn-row">
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-ghost"
+                              disabled={busyKey !== null}
+                              onClick={() => handleImportForDB(dbItem.name)}
+                            >
+                              {busyKey === `import-${dbItem.name}` ? "Importing..." : "Import .sql"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-ghost"
+                              disabled={busyKey !== null}
+                              onClick={() => handleExportForDB(dbItem.name)}
+                            >
+                              {busyKey === `export-${dbItem.name}` ? "Exporting..." : "Export .sql"}
+                            </button>
+                            {!isSystemDatabase(dbItem.name) && (
+                              <button
+                                type="button"
+                                className="btn btn-xs btn-ghost"
+                                disabled={busyKey !== null}
+                                onClick={() => openCloneRow(dbItem.name)}
+                              >
+                                {isCloningThis ? "Cloning..." : "Duplicate"}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-danger-ghost"
+                              disabled={busyKey !== null}
+                              onClick={() => handleDropDB(dbItem.name)}
+                            >
+                              {confirmDropDB === dbItem.name ? "Confirm Drop" : "Drop"}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                      {showCloneRow && (
+                        <tr className="db-clone-row">
+                          <td colSpan={4}>
+                            <form className="db-clone-form" onSubmit={handleCloneDB}>
+                              <div className="db-clone-controls">
+                                <label
+                                  className="db-clone-label"
+                                  htmlFor={`clone-target-${dbItem.name}`}
+                                >
+                                  Clone <span className="mono">{dbItem.name}</span> to
+                                </label>
+                                <input
+                                  id={`clone-target-${dbItem.name}`}
+                                  type="text"
+                                  className="input-text mono db-clone-input"
+                                  maxLength={64}
+                                  value={cloneTargetName}
+                                  disabled={busyKey !== null}
+                                  autoFocus
+                                  onChange={(e) => setCloneTargetName(e.target.value)}
+                                />
+                                <div className="btn-row">
+                                  <button
+                                    type="submit"
+                                    className="btn btn-xs btn-primary db-clone-submit"
+                                    disabled={busyKey !== null || cloneValidationError !== null}
+                                  >
+                                    {isCloningThis ? (
+                                      <>
+                                        <span className="diag-spinner" aria-hidden="true" />
+                                        <span>Cloning...</span>
+                                      </>
+                                    ) : (
+                                      "Clone Now"
+                                    )}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-xs btn-ghost"
+                                    disabled={busyKey !== null}
+                                    onClick={cancelCloneRow}
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              </div>
+                              <div
+                                className={`db-clone-feedback${cloneValidationError ? " is-error" : " muted"}`}
+                                role="status"
+                              >
+                                {cloneValidationError ??
+                                  "Streaming pipe in-memory (tanpa file .sql sementara)."}
+                              </div>
+                            </form>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
               </tbody>
             </table>
           </div>
