@@ -370,3 +370,419 @@ func TestInstallLatestMailpitRejectsZipSlipAndInvalidPE(t *testing.T) {
 		})
 	}
 }
+
+func TestInstallLatestMailpitUsesAssetDigestWithoutChecksumsFile(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		digestPrefix string
+		uppercaseHex bool
+	}{
+		{name: "lowercase sha256 prefix", digestPrefix: "sha256:"},
+		{name: "uppercase SHA256 prefix and hex", digestPrefix: "SHA256:", uppercaseHex: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			destDir := filepath.Join(t.TempDir(), "bin", "mailpit")
+			destExe := filepath.Join(destDir, "mailpit.exe")
+			newPE := makeValidMailpitPEBytes("DIGEST-MAILPIT-v1.25.0")
+			zipBytes, zipHash := buildInMemoryZip(t, map[string][]byte{
+				"mailpit.exe": newPE,
+			})
+			digestHex := zipHash
+			if tc.uppercaseHex {
+				digestHex = strings.ToUpper(zipHash)
+			}
+
+			var srvURL string
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/latest":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"tag_name": "v1.25.0",
+						"html_url": "https://github.com/axllent/mailpit/releases/tag/v1.25.0",
+						"assets": []map[string]any{
+							{
+								"name":                 MailpitWindowsAssetName,
+								"browser_download_url": srvURL + "/zip",
+								"digest":               tc.digestPrefix + digestHex,
+							},
+						},
+					})
+				case "/zip":
+					_, _ = w.Write(zipBytes)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			srvURL = srv.URL
+
+			res, err := InstallLatestMailpit(context.Background(), destExe, MailpitInstallOptions{
+				APIURL:       srv.URL + "/latest",
+				AllowedHosts: []string{"127.0.0.1"},
+				HTTPClient:   srv.Client(),
+			})
+			if err != nil {
+				t.Fatalf("InstallLatestMailpit with asset digest failed: %v", err)
+			}
+			if res.SHA256 != zipHash || res.Version != "v1.25.0" {
+				t.Fatalf("unexpected install result: %+v", res)
+			}
+			got, readErr := os.ReadFile(destExe)
+			if readErr != nil || !bytes.Equal(got, newPE) {
+				t.Fatalf("installed mailpit.exe mismatch: readErr=%v", readErr)
+			}
+			assertOnlyMailpitBinaryInDir(t, destDir)
+		})
+	}
+}
+
+func TestInstallLatestMailpitSidecarFallbackAndDigestErrors(t *testing.T) {
+	t.Run("sidecar sha256 bare hash fallback", func(t *testing.T) {
+		destDir := filepath.Join(t.TempDir(), "bin", "mailpit")
+		destExe := filepath.Join(destDir, "mailpit.exe")
+		newPE := makeValidMailpitPEBytes("SIDECAR-MAILPIT")
+		zipBytes, zipHash := buildInMemoryZip(t, map[string][]byte{
+			"mailpit.exe": newPE,
+		})
+
+		var srvURL string
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/latest":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"tag_name": "v1.25.1",
+					"assets": []map[string]any{
+						{
+							"name":                 MailpitWindowsAssetName,
+							"browser_download_url": srvURL + "/zip",
+						},
+						{
+							"name":                 MailpitWindowsSHA256AssetName,
+							"browser_download_url": srvURL + "/sidecar",
+						},
+					},
+				})
+			case "/sidecar":
+				_, _ = w.Write([]byte(zipHash + "\n"))
+			case "/zip":
+				_, _ = w.Write(zipBytes)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		srvURL = srv.URL
+
+		res, err := InstallLatestMailpit(context.Background(), destExe, MailpitInstallOptions{
+			APIURL:       srv.URL + "/latest",
+			AllowedHosts: []string{"127.0.0.1"},
+			HTTPClient:   srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("InstallLatestMailpit sidecar fallback failed: %v", err)
+		}
+		if res.SHA256 != zipHash {
+			t.Fatalf("expected SHA256 %q, got %q", zipHash, res.SHA256)
+		}
+		assertOnlyMailpitBinaryInDir(t, destDir)
+	})
+
+	t.Run("sidecar sha256 manifest format fallback", func(t *testing.T) {
+		destDir := filepath.Join(t.TempDir(), "bin", "mailpit")
+		destExe := filepath.Join(destDir, "mailpit.exe")
+		newPE := makeValidMailpitPEBytes("SIDECAR-MANIFEST")
+		zipBytes, zipHash := buildInMemoryZip(t, map[string][]byte{
+			"mailpit.exe": newPE,
+		})
+
+		var srvURL string
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/latest":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"tag_name": "v1.25.2",
+					"assets": []map[string]any{
+						{
+							"name":                 MailpitWindowsAssetName,
+							"browser_download_url": srvURL + "/zip",
+						},
+						{
+							"name":                 MailpitWindowsSHA256AssetName,
+							"browser_download_url": srvURL + "/sidecar",
+						},
+					},
+				})
+			case "/sidecar":
+				_, _ = w.Write([]byte(zipHash + "  " + MailpitWindowsAssetName + "\n"))
+			case "/zip":
+				_, _ = w.Write(zipBytes)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		srvURL = srv.URL
+
+		if _, err := InstallLatestMailpit(context.Background(), destExe, MailpitInstallOptions{
+			APIURL:       srv.URL + "/latest",
+			AllowedHosts: []string{"127.0.0.1"},
+			HTTPClient:   srv.Client(),
+		}); err != nil {
+			t.Fatalf("InstallLatestMailpit sidecar manifest fallback failed: %v", err)
+		}
+	})
+
+	t.Run("rejects digest mismatch while keeping existing binary", func(t *testing.T) {
+		destDir := filepath.Join(t.TempDir(), "bin", "mailpit")
+		destExe := filepath.Join(destDir, "mailpit.exe")
+		if err := os.MkdirAll(destDir, 0o755); err != nil {
+			t.Fatalf("mkdir destDir: %v", err)
+		}
+		oldPE := makeValidMailpitPEBytes("KEEP-ON-DIGEST-MISMATCH")
+		if err := os.WriteFile(destExe, oldPE, 0o644); err != nil {
+			t.Fatalf("seed old mailpit.exe: %v", err)
+		}
+
+		zipBytes, _ := buildInMemoryZip(t, map[string][]byte{
+			"mailpit.exe": makeValidMailpitPEBytes("CORRUPT-ZIP"),
+		})
+
+		var srvURL string
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/latest":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"tag_name": "v1.25.0",
+					"assets": []map[string]any{
+						{
+							"name":                 MailpitWindowsAssetName,
+							"browser_download_url": srvURL + "/zip",
+							"digest":               "sha256:" + strings.Repeat("f", 64),
+						},
+					},
+				})
+			case "/zip":
+				_, _ = w.Write(zipBytes)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		srvURL = srv.URL
+
+		_, err := InstallLatestMailpit(context.Background(), destExe, MailpitInstallOptions{
+			APIURL:       srv.URL + "/latest",
+			AllowedHosts: []string{"127.0.0.1"},
+			HTTPClient:   srv.Client(),
+		})
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "checksum") {
+			t.Fatalf("expected checksum mismatch error, got %v", err)
+		}
+		got, readErr := os.ReadFile(destExe)
+		if readErr != nil || !bytes.Equal(got, oldPE) {
+			t.Fatalf("existing mailpit.exe was altered on digest mismatch: readErr=%v", readErr)
+		}
+		assertOnlyMailpitBinaryInDir(t, destDir)
+	})
+
+	t.Run("rejects malformed digest", func(t *testing.T) {
+		destExe := filepath.Join(t.TempDir(), "bin", "mailpit", "mailpit.exe")
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v1.25.0",
+				"assets": []map[string]any{
+					{
+						"name":                 MailpitWindowsAssetName,
+						"browser_download_url": "https://127.0.0.1/zip",
+						"digest":               "sha256:not-a-valid-hex",
+					},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		_, err := InstallLatestMailpit(context.Background(), destExe, MailpitInstallOptions{
+			APIURL:       srv.URL + "/latest",
+			AllowedHosts: []string{"127.0.0.1"},
+			HTTPClient:   srv.Client(),
+		})
+		if err == nil || !strings.Contains(err.Error(), "digest") {
+			t.Fatalf("expected malformed digest error, got %v", err)
+		}
+	})
+
+	t.Run("rejects release without any SHA-256 source", func(t *testing.T) {
+		destExe := filepath.Join(t.TempDir(), "bin", "mailpit", "mailpit.exe")
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v1.25.0",
+				"assets": []map[string]any{
+					{
+						"name":                 MailpitWindowsAssetName,
+						"browser_download_url": "https://127.0.0.1/zip",
+					},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		_, err := InstallLatestMailpit(context.Background(), destExe, MailpitInstallOptions{
+			APIURL:       srv.URL + "/latest",
+			AllowedHosts: []string{"127.0.0.1"},
+			HTTPClient:   srv.Client(),
+		})
+		if err == nil || !strings.Contains(err.Error(), "SHA-256") {
+			t.Fatalf("expected missing SHA-256 error, got %v", err)
+		}
+	})
+}
+
+func TestInstallMailpitFromLocalFile(t *testing.T) {
+	t.Run("valid local zip replaces existing binary atomically", func(t *testing.T) {
+		tmp := t.TempDir()
+		destDir := filepath.Join(tmp, "runtime", "bin", "mailpit")
+		destExe := filepath.Join(destDir, "mailpit.exe")
+		if err := os.MkdirAll(destDir, 0o755); err != nil {
+			t.Fatalf("mkdir destDir: %v", err)
+		}
+		if err := os.WriteFile(destExe, makeValidMailpitPEBytes("OLD-LOCAL"), 0o644); err != nil {
+			t.Fatalf("seed old mailpit.exe: %v", err)
+		}
+
+		newPE := makeValidMailpitPEBytes("LOCAL-ZIP-MAILPIT")
+		peSum := sha256.Sum256(newPE)
+		wantPEHash := hex.EncodeToString(peSum[:])
+
+		zipBytes, _ := buildInMemoryZip(t, map[string][]byte{
+			"mailpit.exe": newPE,
+			"LICENSE":     []byte("MIT"),
+		})
+		srcZip := filepath.Join(tmp, "mailpit-windows-amd64.zip")
+		if err := os.WriteFile(srcZip, zipBytes, 0o644); err != nil {
+			t.Fatalf("write srcZip: %v", err)
+		}
+
+		res, err := InstallMailpitFromLocalFile(srcZip, destExe)
+		if err != nil {
+			t.Fatalf("InstallMailpitFromLocalFile zip failed: %v", err)
+		}
+		if res.BinaryPath != destExe || res.SHA256 != wantPEHash {
+			t.Fatalf("unexpected result: %+v (want hash %s)", res, wantPEHash)
+		}
+		got, readErr := os.ReadFile(destExe)
+		if readErr != nil || !bytes.Equal(got, newPE) {
+			t.Fatalf("installed binary content mismatch: readErr=%v", readErr)
+		}
+		assertOnlyMailpitBinaryInDir(t, destDir)
+	})
+
+	t.Run("valid local exe installs and hashes binary", func(t *testing.T) {
+		tmp := t.TempDir()
+		destDir := filepath.Join(tmp, "runtime", "bin", "mailpit")
+		destExe := filepath.Join(destDir, "mailpit.exe")
+
+		newPE := makeValidMailpitPEBytes("LOCAL-EXE-MAILPIT")
+		peSum := sha256.Sum256(newPE)
+		wantPEHash := hex.EncodeToString(peSum[:])
+
+		srcExe := filepath.Join(tmp, "mailpit-custom.exe")
+		if err := os.WriteFile(srcExe, newPE, 0o644); err != nil {
+			t.Fatalf("write srcExe: %v", err)
+		}
+
+		res, err := InstallMailpitFromLocalFile(srcExe, destExe)
+		if err != nil {
+			t.Fatalf("InstallMailpitFromLocalFile exe failed: %v", err)
+		}
+		if res.BinaryPath != destExe || res.SHA256 != wantPEHash {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		got, readErr := os.ReadFile(destExe)
+		if readErr != nil || !bytes.Equal(got, newPE) {
+			t.Fatalf("installed binary content mismatch: readErr=%v", readErr)
+		}
+		assertOnlyMailpitBinaryInDir(t, destDir)
+	})
+
+	t.Run("rejects zip-slip archive without modifying existing binary", func(t *testing.T) {
+		tmp := t.TempDir()
+		destDir := filepath.Join(tmp, "runtime", "bin", "mailpit")
+		destExe := filepath.Join(destDir, "mailpit.exe")
+		if err := os.MkdirAll(destDir, 0o755); err != nil {
+			t.Fatalf("mkdir destDir: %v", err)
+		}
+		oldPE := makeValidMailpitPEBytes("KEEP-BEFORE-ZIPSLIP")
+		if err := os.WriteFile(destExe, oldPE, 0o644); err != nil {
+			t.Fatalf("seed old mailpit.exe: %v", err)
+		}
+
+		zipBytes, _ := buildInMemoryZip(t, map[string][]byte{
+			"mailpit.exe": makeValidMailpitPEBytes("OK"),
+			"../evil.txt": []byte("traversal"),
+		})
+		srcZip := filepath.Join(tmp, "evil.zip")
+		if err := os.WriteFile(srcZip, zipBytes, 0o644); err != nil {
+			t.Fatalf("write srcZip: %v", err)
+		}
+
+		_, err := InstallMailpitFromLocalFile(srcZip, destExe)
+		if err == nil || !strings.Contains(err.Error(), "unsafe zip entry") {
+			t.Fatalf("expected unsafe zip entry error, got %v", err)
+		}
+		got, _ := os.ReadFile(destExe)
+		if !bytes.Equal(got, oldPE) {
+			t.Fatal("existing mailpit.exe modified on zip-slip")
+		}
+		assertOnlyMailpitBinaryInDir(t, destDir)
+	})
+
+	t.Run("rejects non-PE exe and non-PE inside zip", func(t *testing.T) {
+		tmp := t.TempDir()
+		destDir := filepath.Join(tmp, "runtime", "bin", "mailpit")
+		destExe := filepath.Join(destDir, "mailpit.exe")
+		if err := os.MkdirAll(destDir, 0o755); err != nil {
+			t.Fatalf("mkdir destDir: %v", err)
+		}
+		oldPE := makeValidMailpitPEBytes("KEEP-BEFORE-NONPE")
+		if err := os.WriteFile(destExe, oldPE, 0o644); err != nil {
+			t.Fatalf("seed old mailpit.exe: %v", err)
+		}
+
+		badExe := filepath.Join(tmp, "bad.exe")
+		if err := os.WriteFile(badExe, []byte(strings.Repeat("ELF-NOT-PE", 12)), 0o644); err != nil {
+			t.Fatalf("write badExe: %v", err)
+		}
+		if _, err := InstallMailpitFromLocalFile(badExe, destExe); err == nil || !strings.Contains(err.Error(), "MZ") {
+			t.Fatalf("expected MZ PE error for bad exe, got %v", err)
+		}
+
+		badZipBytes, _ := buildInMemoryZip(t, map[string][]byte{
+			"mailpit.exe": []byte(strings.Repeat("NOT-MZ-", 16)),
+		})
+		badZip := filepath.Join(tmp, "bad.zip")
+		if err := os.WriteFile(badZip, badZipBytes, 0o644); err != nil {
+			t.Fatalf("write badZip: %v", err)
+		}
+		if _, err := InstallMailpitFromLocalFile(badZip, destExe); err == nil || !strings.Contains(err.Error(), "MZ") {
+			t.Fatalf("expected MZ PE error for bad zip, got %v", err)
+		}
+
+		got, _ := os.ReadFile(destExe)
+		if !bytes.Equal(got, oldPE) {
+			t.Fatal("existing mailpit.exe modified on non-PE failure")
+		}
+		assertOnlyMailpitBinaryInDir(t, destDir)
+	})
+
+	t.Run("rejects unsupported extension", func(t *testing.T) {
+		tmp := t.TempDir()
+		badFile := filepath.Join(tmp, "mailpit.tar.gz")
+		if err := os.WriteFile(badFile, []byte("abc"), 0o644); err != nil {
+			t.Fatalf("write badFile: %v", err)
+		}
+		destExe := filepath.Join(tmp, "runtime", "bin", "mailpit", "mailpit.exe")
+		if _, err := InstallMailpitFromLocalFile(badFile, destExe); err == nil || !strings.Contains(err.Error(), "unsupported") {
+			t.Fatalf("expected unsupported extension error, got %v", err)
+		}
+	})
+}
