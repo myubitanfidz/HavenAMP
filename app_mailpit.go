@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
+
 	"havenamp/internal/config"
 	"havenamp/internal/drivers"
 	"havenamp/internal/installer"
@@ -195,6 +197,89 @@ func (a *App) InstallMailpit() (ActionResult, error) {
 		return ActionResult{}, installErr
 	}
 
+	return a.finalizeMailpitBinaryInstallLocked(s, wasRunning, res, "dipasang")
+}
+
+// ImportMailpitBinary membuka dialog pilih berkas lokal (.zip atau .exe) untuk memasang atau mengganti
+// biner Mailpit secara offline dengan validasi Zip-Slip/PE header dan restart aman bila sedang aktif.
+func (a *App) ImportMailpitBinary() ActionResult {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+
+	s, err := a.snapshot()
+	if err != nil {
+		return ActionResult{Success: false, Message: err.Error()}
+	}
+
+	const dialogTitle = "Pilih Arsip ZIP atau Biner Mailpit"
+	var selectedPath string
+	if s.selectMailpitFileFn != nil {
+		selectedPath, err = s.selectMailpitFileFn(dialogTitle)
+	} else {
+		var ctx context.Context
+		ctx, err = a.wailsContext()
+		if err != nil {
+			return ActionResult{Success: false, Message: err.Error()}
+		}
+		selectedPath, err = wailsRuntime.OpenFileDialog(ctx, wailsRuntime.OpenDialogOptions{
+			Title: dialogTitle,
+			Filters: []wailsRuntime.FileFilter{
+				{DisplayName: "Paket & Biner Mailpit (*.zip, *.exe)", Pattern: "*.zip;*.exe"},
+				{DisplayName: "Arsip ZIP (*.zip)", Pattern: "*.zip"},
+				{DisplayName: "Executable Windows (*.exe)", Pattern: "*.exe"},
+			},
+		})
+	}
+	if err != nil {
+		return ActionResult{
+			Success: false,
+			Message: fmt.Sprintf("Gagal membuka dialog pemilihan berkas Mailpit: %v", err),
+		}
+	}
+
+	selectedPath = strings.TrimSpace(selectedPath)
+	if selectedPath == "" {
+		return ActionResult{
+			Success: false,
+			Message: "Import Mailpit dibatalkan",
+		}
+	}
+
+	wasRunning := s.mailpit != nil && s.mailpit.Status().Running
+	if wasRunning {
+		if stopErr := s.mailpit.Stop(); stopErr != nil {
+			return ActionResult{
+				Success: false,
+				Message: fmt.Sprintf("Gagal menghentikan Mailpit sebelum import: %v", stopErr),
+			}
+		}
+	}
+
+	res, installErr := installer.InstallMailpitFromLocalFile(selectedPath, s.paths.MailpitBinary())
+	if installErr != nil {
+		if wasRunning {
+			_ = s.mailpit.Start()
+		}
+		a.refreshTrayTooltip()
+		return ActionResult{
+			Success: false,
+			Message: fmt.Sprintf("Gagal mengimpor biner Mailpit: %v", installErr),
+		}
+	}
+
+	out, finalizeErr := a.finalizeMailpitBinaryInstallLocked(s, wasRunning, res, "diimpor")
+	if finalizeErr != nil && out.Message == "" {
+		out.Message = finalizeErr.Error()
+	}
+	return out
+}
+
+func (a *App) finalizeMailpitBinaryInstallLocked(
+	s appSnapshot,
+	wasRunning bool,
+	res installer.MailpitInstallResult,
+	actionVerb string,
+) (ActionResult, error) {
 	setup.InvalidateRuntimeSizeCache()
 	if s.versionCache != nil {
 		s.versionCache.Invalidate(s.paths.MailpitBinary())
@@ -212,21 +297,23 @@ func (a *App) InstallMailpit() (ActionResult, error) {
 		if startErr := s.mailpit.Start(); startErr != nil {
 			a.emitPortConflictIfAny(startErr)
 			a.refreshTrayTooltip()
-			warn := fmt.Sprintf("Mailpit terpasang, tetapi gagal menyalakan kembali: %v", startErr)
+			warn := fmt.Sprintf("Mailpit berhasil %s, tetapi gagal menyalakan kembali: %v", actionVerb, startErr)
 			return ActionResult{
 				Success:  false,
 				Message:  warn,
 				Warnings: append(warnings, warn),
-			}, fmt.Errorf("Mailpit terpasang, tetapi gagal menyalakan kembali: %w", startErr)
+			}, fmt.Errorf("Mailpit berhasil %s, tetapi gagal menyalakan kembali: %w", actionVerb, startErr)
 		}
 	}
 
 	a.refreshTrayTooltip()
 
 	ver := strings.TrimSpace(res.Version)
-	msg := "Mailpit berhasil dipasang"
+	msg := fmt.Sprintf("Mailpit berhasil %s", actionVerb)
 	if ver != "" {
-		msg = fmt.Sprintf("Mailpit %s berhasil dipasang", ver)
+		msg = fmt.Sprintf("Mailpit %s berhasil %s", ver, actionVerb)
+	} else if len(res.SHA256) >= 12 {
+		msg = fmt.Sprintf("Mailpit berhasil %s (SHA-256: %s...)", actionVerb, res.SHA256[:12])
 	}
 	if wasRunning {
 		msg += " dan dinyalakan kembali"

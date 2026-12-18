@@ -1941,3 +1941,108 @@ foundMailDomain:
 		t.Fatalf("konflik port Mailpit tidak sesuai: %+v", conflicts)
 	}
 }
+
+func makeTestMailpitPEBytes(tag string) []byte {
+	buf := make([]byte, 128)
+	buf[0] = 'M'
+	buf[1] = 'Z'
+	copy(buf[2:], tag)
+	return buf
+}
+
+func TestAppImportMailpitBinary(t *testing.T) {
+	tmp := t.TempDir()
+	runtimeRoot := filepath.Join(tmp, "runtime")
+	app := newAppWithRuntimeRoot(runtimeRoot)
+
+	fake := &fakeMailpitService{installed: false, port: 8025, pid: 52525}
+	app.stateMu.Lock()
+	app.mailpit = fake
+	app.stateMu.Unlock()
+
+	// 1. Import lokal dari ZIP saat Mailpit berhenti.
+	zipPE := makeTestMailpitPEBytes("IMPORT-ZIP-v1.25.0")
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	w, err := zw.Create("mailpit.exe")
+	if err != nil {
+		t.Fatalf("create zip entry: %v", err)
+	}
+	if _, err := w.Write(zipPE); err != nil {
+		t.Fatalf("write zip entry: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close zip: %v", err)
+	}
+	srcZip := filepath.Join(tmp, "mailpit-windows-amd64.zip")
+	if err := os.WriteFile(srcZip, zipBuf.Bytes(), 0o644); err != nil {
+		t.Fatalf("write srcZip: %v", err)
+	}
+
+	app.stateMu.Lock()
+	app.selectMailpitFileFn = func(string) (string, error) {
+		return srcZip, nil
+	}
+	app.stateMu.Unlock()
+
+	res := app.ImportMailpitBinary()
+	if !res.Success {
+		t.Fatalf("ImportMailpitBinary zip gagal: %+v", res)
+	}
+	if fake.stopCalls != 0 || fake.startCalls != 0 {
+		t.Fatalf("import saat berhenti tidak boleh stop/start: stop=%d start=%d", fake.stopCalls, fake.startCalls)
+	}
+	gotBin, readErr := os.ReadFile(app.paths.MailpitBinary())
+	if readErr != nil || !bytes.Equal(gotBin, zipPE) {
+		t.Fatalf("mailpit.exe hasil import zip tidak sesuai: readErr=%v", readErr)
+	}
+
+	// 2. Import lokal dari EXE saat Mailpit aktif wajib stop lalu start kembali.
+	exePE := makeTestMailpitPEBytes("IMPORT-EXE-v1.25.1")
+	srcExe := filepath.Join(tmp, "mailpit-custom.exe")
+	if err := os.WriteFile(srcExe, exePE, 0o644); err != nil {
+		t.Fatalf("write srcExe: %v", err)
+	}
+
+	fake.installed = true
+	fake.running = true
+	app.stateMu.Lock()
+	app.selectMailpitFileFn = func(string) (string, error) {
+		if !fake.running {
+			t.Fatal("dialog seharusnya dipanggil sebelum menghentikan Mailpit")
+		}
+		return srcExe, nil
+	}
+	app.stateMu.Unlock()
+
+	res2 := app.ImportMailpitBinary()
+	if !res2.Success || !strings.Contains(res2.Message, "dinyalakan kembali") {
+		t.Fatalf("ImportMailpitBinary saat aktif tidak sesuai: %+v", res2)
+	}
+	if !fake.running || fake.stopCalls != 1 || fake.startCalls != 1 {
+		t.Fatalf("Mailpit wajib dihentikan lalu dinyalakan kembali: running=%v stop=%d start=%d", fake.running, fake.stopCalls, fake.startCalls)
+	}
+	gotBin2, readErr2 := os.ReadFile(app.paths.MailpitBinary())
+	if readErr2 != nil || !bytes.Equal(gotBin2, exePE) {
+		t.Fatalf("mailpit.exe hasil import exe tidak sesuai: readErr=%v", readErr2)
+	}
+
+	// 3. Pembatalan dialog tidak mengubah biner maupun memicu stop/start.
+	app.stateMu.Lock()
+	app.selectMailpitFileFn = func(string) (string, error) {
+		return "", nil
+	}
+	app.stateMu.Unlock()
+
+	resCancel := app.ImportMailpitBinary()
+	if resCancel.Success || !strings.Contains(strings.ToLower(resCancel.Message), "batal") {
+		t.Fatalf("hasil pembatalan dialog tidak sesuai: %+v", resCancel)
+	}
+	if fake.stopCalls != 1 || fake.startCalls != 1 {
+		t.Fatalf("pembatalan dialog tidak boleh memanggil stop/start: stop=%d start=%d", fake.stopCalls, fake.startCalls)
+	}
+	gotBinAfterCancel, _ := os.ReadFile(app.paths.MailpitBinary())
+	if !bytes.Equal(gotBinAfterCancel, exePE) {
+		t.Fatal("biner mailpit.exe berubah setelah pembatalan dialog")
+	}
+}

@@ -114,6 +114,7 @@ type App struct {
     pickDBRestoreFileFn func(ctx context.Context, targetDB string) (string, error)
     dbBackupRunningFn   func() bool
     installMailpitFn    func(ctx context.Context, destBinaryPath string, opts installer.MailpitInstallOptions) (installer.MailpitInstallResult, error)
+    selectMailpitFileFn func(title string) (string, error)
     mailpitHTTPClient   *http.Client
     createMu            sync.Mutex
     createCancel        context.CancelFunc
@@ -144,8 +145,9 @@ type appSnapshot struct {
     globalPHPVersion string
     globalPHPPort    int
     runHosts          func(ctx context.Context, helperExePath string, tmpDir string, domains []string) error
-    installMailpitFn  func(ctx context.Context, destBinaryPath string, opts installer.MailpitInstallOptions) (installer.MailpitInstallResult, error)
-    mailpitHTTPClient *http.Client
+    installMailpitFn    func(ctx context.Context, destBinaryPath string, opts installer.MailpitInstallOptions) (installer.MailpitInstallResult, error)
+    selectMailpitFileFn func(title string) (string, error)
+    mailpitHTTPClient   *http.Client
 }
 
 func (a *App) snapshot() (appSnapshot, error) {
@@ -174,8 +176,9 @@ func (a *App) snapshot() (appSnapshot, error) {
         globalPHPVersion: a.globalPHPVersion,
         globalPHPPort:    a.globalPHPPort,
         runHosts:          a.runHostsHelper,
-        installMailpitFn:  a.installMailpitFn,
-        mailpitHTTPClient: a.mailpitHTTPClient,
+        installMailpitFn:    a.installMailpitFn,
+        selectMailpitFileFn: a.selectMailpitFileFn,
+        mailpitHTTPClient:   a.mailpitHTTPClient,
     }, nil
 }
 
