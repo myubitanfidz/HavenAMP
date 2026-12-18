@@ -423,26 +423,6 @@ func (a *App) registeredProjectRoots() ([]string, error) {
 	return roots, nil
 }
 
-// OpenProjectTerminal membuka terminal siap pakai (PHP, MySQL, Composer di PATH) di folder proyek terdaftar.
-func (a *App) OpenProjectTerminal(projectPath string) error {
-	roots, err := a.registeredProjectRoots()
-	if err != nil {
-		return err
-	}
-	validPath, err := sys.ValidateRegisteredProjectPath(projectPath, roots)
-	if err != nil {
-		return err
-	}
-
-	a.stateMu.RLock()
-	phpDir := a.paths.PHPCurrentDir()
-	mysqlBinDir := filepath.Join(a.paths.MySQLDir(), "bin")
-	composerDir := filepath.Join(a.paths.BinDir, "composer")
-	a.stateMu.RUnlock()
-
-	return sys.OpenProjectTerminal(validPath, phpDir, mysqlBinDir, composerDir)
-}
-
 // OpenProjectInVSCode membuka folder proyek terdaftar di VS Code dengan PATH HavenAMP disuntikkan.
 func (a *App) OpenProjectInVSCode(projectPath string) error {
 	roots, err := a.registeredProjectRoots()

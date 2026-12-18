@@ -121,6 +121,9 @@ type App struct {
     inspectPortsFn      func(ports []int) ([]core.PortStatus, error)
     lookupProcessExeFn  func(pid int) (string, error)
     ownServicePIDsFn    func(s appSnapshot) map[int]bool
+    launchTerminalFn    func(projectDir string, prependedPaths []string) error
+    mysqlRunningFn      func(s appSnapshot) bool
+    createProjectDBFn   func(ctx context.Context, s appSnapshot, dbName string) error
     createMu            sync.Mutex
     createCancel        context.CancelFunc
 }
@@ -158,6 +161,9 @@ type appSnapshot struct {
     inspectPortsFn      func(ports []int) ([]core.PortStatus, error)
     lookupProcessExeFn  func(pid int) (string, error)
     ownServicePIDsFn    func(s appSnapshot) map[int]bool
+    launchTerminalFn    func(projectDir string, prependedPaths []string) error
+    mysqlRunningFn      func(s appSnapshot) bool
+    createProjectDBFn   func(ctx context.Context, s appSnapshot, dbName string) error
 }
 
 func (a *App) snapshot() (appSnapshot, error) {
@@ -194,6 +200,9 @@ func (a *App) snapshot() (appSnapshot, error) {
         inspectPortsFn:      a.inspectPortsFn,
         lookupProcessExeFn:  a.lookupProcessExeFn,
         ownServicePIDsFn:    a.ownServicePIDsFn,
+        launchTerminalFn:    a.launchTerminalFn,
+        mysqlRunningFn:      a.mysqlRunningFn,
+        createProjectDBFn:   a.createProjectDBFn,
     }, nil
 }
 

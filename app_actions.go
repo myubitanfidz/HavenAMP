@@ -11,13 +11,16 @@ import (
     "os/exec"
     "path/filepath"
     "strings"
+    "syscall"
     "time"
 
     wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
     "havenamp/internal/config"
+    "havenamp/internal/db"
     "havenamp/internal/drivers"
     "havenamp/internal/project"
+    "havenamp/internal/runtimecontrol"
     "havenamp/internal/setup"
     "havenamp/internal/share"
     "havenamp/internal/ssl"
@@ -579,6 +582,412 @@ func (a *App) SyncProjectMailEnv(projectID string) ActionResult {
         Success: true,
         Message: fmt.Sprintf("Konfigurasi MAIL_* di %s disinkronkan ke 127.0.0.1:%d", envPath, smtpPort),
     }
+}
+
+const createNewConsoleFlag uint32 = 0x00000010
+
+// OpenProjectTerminal membuka jendela PowerShell terisolasi di folder proyek dengan versi PHP proyek
+// (dan Composer jika tersedia) di-prepend ke $env:PATH sesi tanpa mengubah PATH global Windows.
+func (a *App) OpenProjectTerminal(projectID string) ActionResult {
+    a.opMu.Lock()
+    defer a.opMu.Unlock()
+
+    s, err := a.snapshot()
+    if err != nil {
+        return ActionResult{Success: false, Message: err.Error()}
+    }
+    if s.registry == nil {
+        return ActionResult{Success: false, Message: "Registry proyek belum siap"}
+    }
+
+    trimmedID := strings.TrimSpace(projectID)
+    if trimmedID == "" {
+        return ActionResult{Success: false, Message: "ID proyek tidak boleh kosong"}
+    }
+
+    proj, ok := s.registry.Get(trimmedID)
+    if !ok {
+        return ActionResult{Success: false, Message: fmt.Sprintf("Proyek dengan ID %q tidak ditemukan", trimmedID)}
+    }
+
+    absRoot, err := validateProjectRootDir(proj.RootPath, proj.Name)
+    if err != nil {
+        return ActionResult{Success: false, Message: err.Error()}
+    }
+
+    phpBinDir, err := resolveProjectPHPBinDir(&s, proj.ID)
+    if err != nil {
+        return ActionResult{Success: false, Message: err.Error()}
+    }
+
+    prependedPaths := []string{phpBinDir}
+    composerDir := filepath.Clean(filepath.Join(s.paths.BinDir, "composer"))
+    if hasComposerRuntimeBinary(composerDir) {
+        prependedPaths = append(prependedPaths, composerDir)
+    }
+
+    launchFn := s.launchTerminalFn
+    if launchFn == nil {
+        launchFn = defaultLaunchProjectTerminal
+    }
+    if err := launchFn(absRoot, prependedPaths); err != nil {
+        return ActionResult{Success: false, Message: fmt.Sprintf("Gagal membuka terminal proyek %s: %v", proj.Name, err)}
+    }
+
+    return ActionResult{
+        Success: true,
+        Message: fmt.Sprintf("Terminal PowerShell dibuka di %s (%s)", absRoot, filepath.Base(phpBinDir)),
+    }
+}
+
+// SyncProjectFullEnv menyelaraskan APP_URL, blok DB_* (plus membuat database jika MySQL aktif),
+// dan blok MAIL_* ke Mailpit secara aman tanpa menghapus kunci .env kustom pengguna.
+func (a *App) SyncProjectFullEnv(projectID string) ActionResult {
+    a.opMu.Lock()
+    defer a.opMu.Unlock()
+
+    s, err := a.snapshot()
+    if err != nil {
+        return ActionResult{Success: false, Message: err.Error()}
+    }
+    if s.registry == nil {
+        return ActionResult{Success: false, Message: "Registry proyek belum siap"}
+    }
+
+    trimmedID := strings.TrimSpace(projectID)
+    if trimmedID == "" {
+        return ActionResult{Success: false, Message: "ID proyek tidak boleh kosong"}
+    }
+
+    proj, ok := s.registry.Get(trimmedID)
+    if !ok {
+        return ActionResult{Success: false, Message: fmt.Sprintf("Proyek dengan ID %q tidak ditemukan", trimmedID)}
+    }
+
+    absRoot, err := validateProjectRootDir(proj.RootPath, proj.Name)
+    if err != nil {
+        return ActionResult{Success: false, Message: err.Error()}
+    }
+
+    appURL := formatHTTPURL(proj.Domain, s.cfg.Ports.HTTP)
+    if proj.SSLEnabled {
+        appURL = formatHTTPSURL(proj.Domain, s.cfg.Ports.HTTPS)
+    }
+
+    mysqlPort := s.cfg.Ports.MySQL
+    if mysqlPort <= 0 {
+        mysqlPort = config.DefaultMySQLPort
+    }
+    smtpPort := s.cfg.MailpitSMTPPort
+    if smtpPort <= 0 {
+        smtpPort = config.DefaultMailpitSMTPPort
+    }
+
+    envPath := filepath.Join(absRoot, ".env")
+    dbName, err := resolveProjectDatabaseName(envPath, proj)
+    if err != nil {
+        return ActionResult{Success: false, Message: fmt.Sprintf("Gagal memvalidasi DB_DATABASE proyek %s: %v", proj.Name, err)}
+    }
+
+    err = project.PatchProjectFullEnv(envPath, project.FullEnvParams{
+        AppURL:       appURL,
+        DBConnection: "mysql",
+        DBHost:       "127.0.0.1",
+        DBPort:       mysqlPort,
+        DBDatabase:   dbName,
+        DBUsername:   "root",
+        DBPassword:   "",
+        MailSMTPPort: smtpPort,
+    })
+    if err != nil {
+        return ActionResult{Success: false, Message: fmt.Sprintf("Gagal menyinkronkan .env proyek %s: %v", proj.Name, err)}
+    }
+
+    mysqlRunning := false
+    if s.mysqlRunningFn != nil {
+        mysqlRunning = s.mysqlRunningFn(s)
+    } else if s.mysql != nil {
+        mysqlRunning = s.mysql.Status().Running
+    }
+
+    if !mysqlRunning {
+        return ActionResult{
+            Success: true,
+            Message: fmt.Sprintf(
+                ".env disinkronkan: APP_URL=%s · DB=%s (MySQL :%d sedang berhenti, database belum dibuat otomatis) · Mail=127.0.0.1:%d",
+                appURL, dbName, mysqlPort, smtpPort,
+            ),
+            Warnings: []string{
+                "MySQL sedang berhenti; nyalakan MySQL lalu jalankan Sync Full .env ulang jika database belum ada.",
+            },
+        }
+    }
+
+    baseCtx := s.ctx
+    if baseCtx == nil {
+        baseCtx = context.Background()
+    }
+    var dbErr error
+    if s.createProjectDBFn != nil {
+        dbErr = s.createProjectDBFn(baseCtx, s, dbName)
+    } else if s.dbMgr == nil {
+        dbErr = errors.New("manajer database MySQL belum siap")
+    } else {
+        dbErr = s.dbMgr.CreateDatabaseIfNotExists(baseCtx, dbName)
+    }
+    if dbErr != nil {
+        return ActionResult{
+            Success:  false,
+            Message:  fmt.Sprintf(".env diperbarui, tetapi gagal menyiapkan database %s: %v", dbName, dbErr),
+            Warnings: []string{dbErr.Error()},
+        }
+    }
+
+    return ActionResult{
+        Success: true,
+        Message: fmt.Sprintf(
+            ".env disinkronkan: APP_URL=%s · DB=%s (MySQL :%d siap) · Mail=127.0.0.1:%d",
+            appURL, dbName, mysqlPort, smtpPort,
+        ),
+    }
+}
+
+func validateProjectRootDir(rootPath string, projectName string) (string, error) {
+    trimmed := strings.TrimSpace(rootPath)
+    if trimmed == "" {
+        return "", fmt.Errorf("Path root proyek %s kosong", projectName)
+    }
+    absRoot, err := filepath.Abs(filepath.Clean(trimmed))
+    if err != nil {
+        return "", fmt.Errorf("Path root proyek %s tidak valid: %w", projectName, err)
+    }
+    info, statErr := os.Stat(absRoot)
+    if statErr != nil || !info.IsDir() {
+        return "", fmt.Errorf("Folder proyek %s tidak ditemukan di %s", projectName, absRoot)
+    }
+    return absRoot, nil
+}
+
+func resolveProjectPHPBinDir(s *appSnapshot, projectIDOrDomain string) (string, error) {
+    if s == nil {
+        return "", errors.New("snapshot aplikasi tidak tersedia")
+    }
+    if s.registry == nil {
+        return "", errors.New("registry proyek belum siap")
+    }
+
+    key := strings.TrimSpace(projectIDOrDomain)
+    if key == "" {
+        return "", errors.New("identitas proyek tidak boleh kosong")
+    }
+
+    proj, ok := s.registry.Get(key)
+    if !ok {
+        proj, ok = s.registry.FindByDomain(key)
+    }
+    if !ok {
+        return "", fmt.Errorf("proyek %q tidak ditemukan", key)
+    }
+
+    reqVer := vhost.NormalizeProjectPHPVersion(proj.PHPVersion)
+    if reqVer != vhost.PHPVersionGlobal {
+        if !runtimecontrol.IsSafePHPVersionID(reqVer) || strings.Contains(reqVer, "..") || strings.ContainsAny(reqVer, `/\`) {
+            return "", fmt.Errorf("versi PHP proyek %q tidak valid", proj.PHPVersion)
+        }
+    }
+
+    versions, _ := discoverPHPVersionsForSnapshot(*s)
+    verInfo, err := runtimecontrol.ResolvePHPVersion(versions, reqVer)
+    if err != nil {
+        return "", fmt.Errorf("biner PHP proyek (%s) belum terpasang: %w", reqVer, err)
+    }
+
+    rawDir := strings.TrimSpace(verInfo.Dir)
+    if rawDir == "" {
+        return "", fmt.Errorf("direktori biner PHP %s kosong", verInfo.ID)
+    }
+    cleanDir, err := filepath.Abs(filepath.Clean(rawDir))
+    if err != nil {
+        return "", fmt.Errorf("direktori biner PHP %s tidak valid: %w", verInfo.ID, err)
+    }
+
+    if !isAllowedPHPDir(*s, cleanDir) {
+        return "", fmt.Errorf("direktori biner PHP %q berada di luar runtime HavenAMP", cleanDir)
+    }
+
+    dirInfo, err := os.Stat(cleanDir)
+    if err != nil || !dirInfo.IsDir() {
+        return "", fmt.Errorf("direktori biner PHP %s tidak ditemukan di %s", verInfo.ID, cleanDir)
+    }
+
+    phpExe := filepath.Join(cleanDir, "php.exe")
+    if filepath.Dir(phpExe) != cleanDir {
+        return "", fmt.Errorf("jalur php.exe %q tidak valid", phpExe)
+    }
+    exeInfo, err := os.Stat(phpExe)
+    if err != nil || exeInfo.IsDir() {
+        return "", fmt.Errorf("php.exe tidak ditemukan di %s", cleanDir)
+    }
+
+    return cleanDir, nil
+}
+
+func isAllowedPHPDir(s appSnapshot, cleanDir string) bool {
+    runtimeRoot := strings.TrimSpace(s.paths.Root)
+    if runtimeRoot != "" {
+        if absRoot, err := filepath.Abs(filepath.Clean(runtimeRoot)); err == nil {
+            if rel, relErr := filepath.Rel(absRoot, cleanDir); relErr == nil {
+                if !filepath.IsAbs(rel) && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+                    return true
+                }
+            }
+        }
+    }
+
+    for _, configured := range s.cfg.PHPVersionDirs {
+        trimmed := strings.TrimSpace(configured)
+        if trimmed == "" {
+            continue
+        }
+        if absCfg, err := filepath.Abs(filepath.Clean(trimmed)); err == nil {
+            if strings.EqualFold(absCfg, cleanDir) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+func hasComposerRuntimeBinary(composerDir string) bool {
+    info, err := os.Stat(composerDir)
+    if err != nil || !info.IsDir() {
+        return false
+    }
+    for _, name := range []string{"composer.bat", "composer.cmd", "composer.exe", "composer.phar"} {
+        if fInfo, err := os.Stat(filepath.Join(composerDir, name)); err == nil && !fInfo.IsDir() {
+            return true
+        }
+    }
+    return false
+}
+
+func buildIsolatedPowerShellCommand(prependedPaths []string) (string, error) {
+    seen := make(map[string]struct{}, len(prependedPaths))
+    cleaned := make([]string, 0, len(prependedPaths))
+    for _, raw := range prependedPaths {
+        if strings.ContainsAny(raw, "\r\n\x00") {
+            return "", errors.New("path environment terminal tidak boleh mengandung karakter kontrol")
+        }
+        trimmed := strings.TrimSpace(raw)
+        if trimmed == "" {
+            continue
+        }
+        norm := filepath.Clean(trimmed)
+        key := strings.ToLower(norm)
+        if _, exists := seen[key]; exists {
+            continue
+        }
+        seen[key] = struct{}{}
+        cleaned = append(cleaned, norm)
+    }
+    if len(cleaned) == 0 {
+        return "", errors.New("daftar path PHP untuk sesi terminal kosong")
+    }
+
+    prefix := strings.Join(cleaned, ";")
+    return fmt.Sprintf("$env:PATH = %s + ';' + $env:PATH; & php -v", psSingleQuote(prefix)), nil
+}
+
+func psSingleQuote(s string) string {
+    return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func defaultLaunchProjectTerminal(projectDir string, prependedPaths []string) error {
+    absDir, err := filepath.Abs(filepath.Clean(strings.TrimSpace(projectDir)))
+    if err != nil {
+        return fmt.Errorf("jalur folder proyek tidak valid: %w", err)
+    }
+    info, err := os.Stat(absDir)
+    if err != nil || !info.IsDir() {
+        return fmt.Errorf("folder proyek tidak ditemukan di %s", absDir)
+    }
+
+    psCmd, err := buildIsolatedPowerShellCommand(prependedPaths)
+    if err != nil {
+        return err
+    }
+
+    shellExe := "powershell.exe"
+    if pwshPath, lookErr := exec.LookPath("pwsh.exe"); lookErr == nil && strings.TrimSpace(pwshPath) != "" {
+        shellExe = pwshPath
+    }
+
+    cmd := exec.Command(shellExe, "-NoExit", "-Command", psCmd)
+    cmd.Dir = absDir
+    cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNewConsoleFlag}
+    if err := cmd.Start(); err != nil {
+        return err
+    }
+    go func() {
+        _ = cmd.Wait()
+    }()
+    return nil
+}
+
+func resolveProjectDatabaseName(envPath string, proj vhost.Project) (string, error) {
+    existing, found, err := project.ReadEnvKey(envPath, "DB_DATABASE")
+    if err != nil {
+        return "", err
+    }
+    trimmed := strings.TrimSpace(existing)
+    if found && trimmed != "" && !strings.EqualFold(trimmed, "laravel") {
+        if err := db.ValidateDatabaseName(trimmed); err != nil {
+            return "", err
+        }
+        return trimmed, nil
+    }
+    return deriveProjectDatabaseName(proj.Domain, proj.Name)
+}
+
+func deriveProjectDatabaseName(domain string, name string) (string, error) {
+    base := strings.TrimSpace(domain)
+    if base != "" {
+        base = strings.TrimSuffix(strings.ToLower(base), ".test")
+    } else {
+        base = strings.ToLower(strings.TrimSpace(name))
+    }
+
+    var b strings.Builder
+    b.Grow(len(base))
+    prevUnderscore := false
+    for _, r := range base {
+        if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+            b.WriteRune(r)
+            prevUnderscore = false
+        } else if !prevUnderscore {
+            b.WriteByte('_')
+            prevUnderscore = true
+        }
+    }
+
+    slug := strings.Trim(b.String(), "_")
+    if len(slug) > 64 {
+        slug = strings.Trim(slug[:64], "_")
+    }
+    if slug == "" {
+        slug = "app_db"
+    }
+
+    if db.ValidateDatabaseName(slug) != nil {
+        if len(slug) > 61 {
+            slug = strings.Trim(slug[:61], "_")
+        }
+        slug += "_db"
+    }
+    if err := db.ValidateDatabaseName(slug); err != nil {
+        return "", err
+    }
+    return slug, nil
 }
 
 // OpenProjectInBrowser membuka domain proyek di browser default Windows dengan skema HTTP atau HTTPS.

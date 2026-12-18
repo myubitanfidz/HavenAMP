@@ -607,13 +607,13 @@ func TestAppV130ProjectDevToolsPHPQuickAndSafeCreate(t *testing.T) {
         t.Fatalf("UpdatePHPQuickConfig seharusnya menolak nilai injeksi newline")
     }
 
-    // 2. Security boundary: OpenProjectTerminal & OpenProjectInVSCode menolak path tidak terdaftar
+    // 2. Security boundary: OpenProjectTerminal & OpenProjectInVSCode menolak input tidak terdaftar
     unregisteredDir := filepath.Join(baseDir, "outside-project")
     if err := os.MkdirAll(unregisteredDir, 0o755); err != nil {
         t.Fatalf("gagal membuat folder luar: %v", err)
     }
-    if err := app.OpenProjectTerminal(unregisteredDir); err == nil {
-        t.Fatalf("OpenProjectTerminal seharusnya menolak folder yang belum terdaftar di registry")
+    if res := app.OpenProjectTerminal(unregisteredDir); res.Success {
+        t.Fatalf("OpenProjectTerminal seharusnya menolak folder/ID yang belum terdaftar di registry")
     }
     if err := app.OpenProjectInVSCode(unregisteredDir); err == nil {
         t.Fatalf("OpenProjectInVSCode seharusnya menolak folder yang belum terdaftar di registry")
@@ -2380,5 +2380,255 @@ func TestAppDuplicateDatabaseValidationAndMySQLGuard(t *testing.T) {
 	resStopped := app.DuplicateDatabase("app_db", "app_db_copy")
 	if resStopped.Success || !strings.Contains(strings.ToLower(resStopped.Message), "mysql") {
 		t.Fatalf("DuplicateDatabase saat MySQL berhenti harus gagal dengan pesan MySQL, dapat: %+v", resStopped)
+	}
+}
+
+func TestAppOpenProjectTerminal(t *testing.T) {
+	baseDir := t.TempDir()
+	runtimeRoot := filepath.Join(baseDir, "runtime")
+	php82Dir := filepath.Join(runtimeRoot, "bin", "php", "php-8.2")
+	php83Dir := filepath.Join(runtimeRoot, "bin", "php", "php-8.3")
+	composerDir := filepath.Join(runtimeRoot, "bin", "composer")
+	for _, dir := range []string{php82Dir, php83Dir, composerDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	for _, file := range []string{
+		filepath.Join(php82Dir, "php.exe"),
+		filepath.Join(php82Dir, "php-cgi.exe"),
+		filepath.Join(php83Dir, "php.exe"),
+		filepath.Join(php83Dir, "php-cgi.exe"),
+		filepath.Join(composerDir, "composer.bat"),
+	} {
+		if err := os.WriteFile(file, []byte("stub"), 0o644); err != nil {
+			t.Fatalf("write stub %s: %v", file, err)
+		}
+	}
+
+	app := newAppWithRuntimeRoot(runtimeRoot)
+
+	projDir := filepath.Join(baseDir, "projects", "shop-app")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatalf("mkdir proj: %v", err)
+	}
+	addRes, err := app.AddProject(projDir, "")
+	if err != nil || addRes.Project == nil {
+		t.Fatalf("AddProject gagal: %v", err)
+	}
+	if _, err := app.registry.SetPHPVersion(addRes.Project.ID, "php-8.2"); err != nil {
+		t.Fatalf("SetPHPVersion gagal: %v", err)
+	}
+
+	var gotDir string
+	var gotPaths []string
+	var launchCalls int
+	app.stateMu.Lock()
+	app.launchTerminalFn = func(projectDir string, prependedPaths []string) error {
+		launchCalls++
+		gotDir = projectDir
+		gotPaths = append([]string(nil), prependedPaths...)
+		return nil
+	}
+	app.stateMu.Unlock()
+
+	res := app.OpenProjectTerminal(addRes.Project.ID)
+	if !res.Success || launchCalls != 1 {
+		t.Fatalf("OpenProjectTerminal sukses tidak sesuai: res=%+v calls=%d", res, launchCalls)
+	}
+	if !strings.EqualFold(filepath.Clean(gotDir), filepath.Clean(projDir)) {
+		t.Fatalf("OpenProjectTerminal projectDir=%q, want %q", gotDir, projDir)
+	}
+	if len(gotPaths) < 2 || !strings.EqualFold(filepath.Clean(gotPaths[0]), filepath.Clean(php82Dir)) {
+		t.Fatalf("prependedPaths harus diawali php-8.2 (%q), dapat: %v", php82Dir, gotPaths)
+	}
+	if !strings.EqualFold(filepath.Clean(gotPaths[1]), filepath.Clean(composerDir)) {
+		t.Fatalf("prependedPaths harus menyertakan composer (%q), dapat: %v", composerDir, gotPaths)
+	}
+
+	snap, err := app.snapshot()
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	resolvedByDomain, err := resolveProjectPHPBinDir(&snap, addRes.Project.Domain)
+	if err != nil || !strings.EqualFold(filepath.Clean(resolvedByDomain), filepath.Clean(php82Dir)) {
+		t.Fatalf("resolveProjectPHPBinDir by domain gagal: dir=%q err=%v", resolvedByDomain, err)
+	}
+	if _, err := resolveProjectPHPBinDir(&snap, "../evil"); err == nil {
+		t.Fatalf("resolveProjectPHPBinDir seharusnya menolak traversal")
+	}
+
+	// Tolak proyek tidak ditemukan.
+	if missingRes := app.OpenProjectTerminal("missing-project"); missingRes.Success || launchCalls != 1 {
+		t.Fatalf("OpenProjectTerminal untuk proyek tidak ditemukan harus ditolak: res=%+v calls=%d", missingRes, launchCalls)
+	}
+
+	// Tolak saat biner php.exe untuk versi PHP proyek tidak terpasang.
+	if err := os.Remove(filepath.Join(php82Dir, "php.exe")); err != nil {
+		t.Fatalf("remove php.exe: %v", err)
+	}
+	noPHPErrRes := app.OpenProjectTerminal(addRes.Project.ID)
+	if noPHPErrRes.Success || launchCalls != 1 {
+		t.Fatalf("OpenProjectTerminal saat php.exe hilang harus gagal tanpa memanggil launcher: res=%+v calls=%d", noPHPErrRes, launchCalls)
+	}
+
+	// Verifikasi helper perintah PowerShell meng-escape kutip tunggal dan menolak newline.
+	cmdStr, err := buildIsolatedPowerShellCommand([]string{`C:\Users\O'Brien\$env\php`})
+	if err != nil {
+		t.Fatalf("buildIsolatedPowerShellCommand gagal: %v", err)
+	}
+	if !strings.Contains(cmdStr, `'C:\Users\O''Brien\$env\php'`) {
+		t.Fatalf("quoting PowerShell tidak aman: %s", cmdStr)
+	}
+	if _, err := buildIsolatedPowerShellCommand([]string{"C:\\php\nwhoami"}); err == nil {
+		t.Fatalf("buildIsolatedPowerShellCommand seharusnya menolak newline")
+	}
+}
+
+func TestAppSyncProjectFullEnv(t *testing.T) {
+	baseDir := t.TempDir()
+	runtimeRoot := filepath.Join(baseDir, "runtime")
+	app := newAppWithRuntimeRoot(runtimeRoot)
+
+	if missing := app.SyncProjectFullEnv("missing-id"); missing.Success {
+		t.Fatalf("SyncProjectFullEnv untuk ID tidak dikenal harus gagal")
+	}
+
+	// 1. Seed dari .env.example, ganti DB_DATABASE=laravel dengan slug aman, pertahankan custom keys,
+	// dan panggil stub pembuat database MySQL saat MySQL aktif.
+	proj1Dir := filepath.Join(baseDir, "projects", "toko-kita")
+	if err := os.MkdirAll(proj1Dir, 0o755); err != nil {
+		t.Fatalf("mkdir proj1: %v", err)
+	}
+	exampleContent := "# Top comment\r\n" +
+		"APP_NAME=TokoKita\r\n" +
+		"APP_KEY=base64:KEEPKEY123==\r\n" +
+		"APP_URL=http://localhost\r\n" +
+		"CUSTOM_STRIPE_KEY=sk_test_12345\r\n" +
+		"\r\n" +
+		"DB_CONNECTION=sqlite\r\n" +
+		"# DB_HOST=127.0.0.1\r\n" +
+		"# DB_PORT=3306\r\n" +
+		"# DB_DATABASE=laravel\r\n" +
+		"# DB_USERNAME=root\r\n" +
+		"# DB_PASSWORD=\r\n" +
+		"\r\n" +
+		"MAIL_MAILER=log\r\n"
+	if err := os.WriteFile(filepath.Join(proj1Dir, ".env.example"), []byte(exampleContent), 0o644); err != nil {
+		t.Fatalf("write .env.example: %v", err)
+	}
+
+	add1, err := app.AddProject(proj1Dir, "")
+	if err != nil || add1.Project == nil {
+		t.Fatalf("AddProject 1 gagal: %v", err)
+	}
+
+	var mysqlRunning bool
+	var createdDBs []string
+	app.stateMu.Lock()
+	app.cfg.Ports.HTTP = 8080
+	app.cfg.Ports.HTTPS = 8443
+	app.cfg.Ports.MySQL = 3307
+	app.cfg.MailpitSMTPPort = 1029
+	app.mysqlRunningFn = func(appSnapshot) bool {
+		return mysqlRunning
+	}
+	app.createProjectDBFn = func(_ context.Context, _ appSnapshot, dbName string) error {
+		createdDBs = append(createdDBs, dbName)
+		return nil
+	}
+	app.stateMu.Unlock()
+
+	mysqlRunning = true
+	res1 := app.SyncProjectFullEnv(add1.Project.ID)
+	if !res1.Success {
+		t.Fatalf("SyncProjectFullEnv 1 gagal: %+v", res1)
+	}
+	if len(createdDBs) != 1 || createdDBs[0] != "toko_kita" {
+		t.Fatalf("database otomatis tidak dibuat sesuai slug: %v", createdDBs)
+	}
+
+	raw1, err := os.ReadFile(filepath.Join(proj1Dir, ".env"))
+	if err != nil {
+		t.Fatalf("read proj1 .env: %v", err)
+	}
+	got1 := string(raw1)
+	for _, want := range []string{
+		"# Top comment\r\n",
+		"APP_KEY=base64:KEEPKEY123==\r\n",
+		"CUSTOM_STRIPE_KEY=sk_test_12345\r\n",
+		"APP_URL=http://toko-kita.test:8080\r\n",
+		"DB_CONNECTION=mysql\r\n",
+		"DB_HOST=127.0.0.1\r\n",
+		"DB_PORT=3307\r\n",
+		"DB_DATABASE=toko_kita\r\n",
+		"DB_USERNAME=root\r\n",
+		"DB_PASSWORD=\r\n",
+		"MAIL_MAILER=smtp\r\n",
+		"MAIL_HOST=127.0.0.1\r\n",
+		"MAIL_PORT=1029\r\n",
+		"MAIL_USERNAME=null\r\n",
+		"MAIL_PASSWORD=null\r\n",
+		"MAIL_ENCRYPTION=null\r\n",
+	} {
+		if !strings.Contains(got1, want) {
+			t.Fatalf("proj1 .env missing %q:\n%s", want, got1)
+		}
+	}
+
+	// 2. SSL aktif + DB_DATABASE kustom valid dipertahankan + MySQL berhenti -> .env tetap sinkron dengan warning.
+	proj2Dir := filepath.Join(baseDir, "projects", "portal-ssl")
+	if err := os.MkdirAll(proj2Dir, 0o755); err != nil {
+		t.Fatalf("mkdir proj2: %v", err)
+	}
+	env2Path := filepath.Join(proj2Dir, ".env")
+	if err := os.WriteFile(env2Path, []byte("APP_KEY=base64:SSL==\nDB_DATABASE=toko_custom_2026\nMY_VAR=stay\n"), 0o644); err != nil {
+		t.Fatalf("write proj2 .env: %v", err)
+	}
+	add2, err := app.AddProject(proj2Dir, "")
+	if err != nil || add2.Project == nil {
+		t.Fatalf("AddProject 2 gagal: %v", err)
+	}
+	if _, err := app.registry.SetSSL(add2.Project.ID, true); err != nil {
+		t.Fatalf("SetSSL: %v", err)
+	}
+
+	mysqlRunning = false
+	createdDBs = nil
+	res2 := app.SyncProjectFullEnv(add2.Project.ID)
+	if !res2.Success || len(res2.Warnings) == 0 || len(createdDBs) != 0 {
+		t.Fatalf("SyncProjectFullEnv saat MySQL berhenti tidak sesuai: res=%+v created=%v", res2, createdDBs)
+	}
+	raw2, err := os.ReadFile(env2Path)
+	if err != nil {
+		t.Fatalf("read proj2 .env: %v", err)
+	}
+	got2 := string(raw2)
+	for _, want := range []string{
+		"APP_URL=https://portal-ssl.test:8443",
+		"DB_DATABASE=toko_custom_2026",
+		"MY_VAR=stay",
+		"MAIL_PORT=1029",
+	} {
+		if !strings.Contains(got2, want) {
+			t.Fatalf("proj2 .env missing %q:\n%s", want, got2)
+		}
+	}
+
+	// 3. Tolak DB_DATABASE tidak aman (sistem DB atau karakter injeksi) tanpa menyentuh MySQL/.env.
+	mysqlRunning = true
+	for _, badDB := range []string{"mysql", "information_schema", "bad;drop", "has-dash"} {
+		unsafeContent := "APP_KEY=base64:SAFE==\nDB_DATABASE=" + badDB + "\n"
+		if err := os.WriteFile(env2Path, []byte(unsafeContent), 0o644); err != nil {
+			t.Fatalf("write unsafe .env: %v", err)
+		}
+		badRes := app.SyncProjectFullEnv(add2.Project.ID)
+		if badRes.Success || len(createdDBs) != 0 {
+			t.Fatalf("SyncProjectFullEnv harus menolak DB_DATABASE=%q: res=%+v created=%v", badDB, badRes, createdDBs)
+		}
+		afterRaw, _ := os.ReadFile(env2Path)
+		if string(afterRaw) != unsafeContent {
+			t.Fatalf("SyncProjectFullEnv tidak boleh mengubah .env saat validasi DB_DATABASE=%q gagal", badDB)
+		}
 	}
 }
