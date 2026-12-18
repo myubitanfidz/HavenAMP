@@ -5,6 +5,7 @@ import {
   DEFAULT_MAILPIT_MAX_MESSAGES,
   DEFAULT_MAILPIT_SMTP_PORT,
   formatMailpitSummaryLine,
+  normalizeMailpitOtp,
   normalizeMailpitStorageMode,
   shouldPollMailpit,
 } from "../lib/mailpitHelpers";
@@ -36,9 +37,11 @@ export const MailpitView = memo(function MailpitView({
   const [status, setStatus] = useState<MailpitStatus | null>(null);
   const [initialLoading, setInitialLoading] = useState(true);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [copiedRecipientKey, setCopiedRecipientKey] = useState<string | null>(null);
   const inFlightRef = useRef(false);
   const lastStatusJsonRef = useRef("");
   const mountedLoadedRef = useRef(false);
+  const copyResetTimerRef = useRef<number | null>(null);
 
   const loadStatus = useCallback(
     async (skipIfBusy = false, silentOnError = false) => {
@@ -97,6 +100,14 @@ export const MailpitView = memo(function MailpitView({
       void loadStatus(true, true);
     }
   }, [loadStatus, windowVisible]);
+
+  useEffect(() => {
+    return () => {
+      if (copyResetTimerRef.current !== null) {
+        window.clearTimeout(copyResetTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleStartStop = async () => {
     if (!status?.installed || busyKey !== null) {
@@ -211,6 +222,30 @@ export const MailpitView = memo(function MailpitView({
       onNotify("err", formatError(err));
     } finally {
       setBusyKey(null);
+    }
+  };
+
+  const handleCopyOtp = async (recipientAddress: string, rawOtp: string) => {
+    const otp = normalizeMailpitOtp(rawOtp);
+    if (!otp) {
+      return;
+    }
+    try {
+      if (typeof navigator === "undefined" || typeof navigator.clipboard?.writeText !== "function") {
+        throw new Error("clipboard unavailable");
+      }
+      await navigator.clipboard.writeText(otp);
+      setCopiedRecipientKey(recipientAddress.toLowerCase());
+      if (copyResetTimerRef.current !== null) {
+        window.clearTimeout(copyResetTimerRef.current);
+      }
+      copyResetTimerRef.current = window.setTimeout(() => {
+        setCopiedRecipientKey(null);
+        copyResetTimerRef.current = null;
+      }, 1500);
+      onNotify("ok", `Kode OTP ${otp} untuk ${recipientAddress} disalin ke clipboard.`);
+    } catch {
+      onNotify("warn", `Salin manual kode OTP berikut: ${otp}`);
     }
   };
 
@@ -501,19 +536,38 @@ export const MailpitView = memo(function MailpitView({
                         const recipientTitle = rec.name
                           ? `${rec.name} <${rec.address}> — ${rec.unread} belum dibaca`
                           : `${rec.address} — ${rec.unread} belum dibaca`;
+                        const latestOtp = normalizeMailpitOtp(rec.latestOtp);
+                        const isCopied = copiedRecipientKey === rec.address.toLowerCase();
                         return (
-                          <button
-                            key={rec.address}
-                            type="button"
-                            className="mailpit-recipient-pill mono tabular"
-                            disabled={isBusy}
-                            title={recipientTitle}
-                            onClick={() => void handleOpenWebmail(rec.address)}
-                          >
-                            {rec.unread > 0 && <span className="dot dot-ok" aria-hidden="true" />}
-                            <span className="mailpit-recipient-addr">{rec.address}</span>
-                            <span className="mailpit-recipient-count">({rec.total})</span>
-                          </button>
+                          <div key={rec.address} className="mailpit-recipient-item">
+                            <button
+                              type="button"
+                              className="mailpit-recipient-pill mono tabular"
+                              disabled={isBusy}
+                              title={recipientTitle}
+                              onClick={() => void handleOpenWebmail(rec.address)}
+                            >
+                              {rec.unread > 0 && <span className="dot dot-ok" aria-hidden="true" />}
+                              <span className="mailpit-recipient-addr">{rec.address}</span>
+                              <span className="mailpit-recipient-count">({rec.total})</span>
+                            </button>
+                            {latestOtp && (
+                              <button
+                                type="button"
+                                className={`mailpit-otp-btn mono tabular${isCopied ? " is-copied" : ""}`}
+                                aria-label={`Salin kode OTP ${latestOtp} untuk ${rec.address}`}
+                                title={`Salin kode OTP ${latestOtp}`}
+                                onClick={() => void handleCopyOtp(rec.address, latestOtp)}
+                              >
+                                <span className="mailpit-otp-btn-sizer" aria-hidden="true">
+                                  Copy OTP ({latestOtp})
+                                </span>
+                                <span className="mailpit-otp-btn-label">
+                                  {isCopied ? "Copied" : `Copy OTP (${latestOtp})`}
+                                </span>
+                              </button>
+                            )}
+                          </div>
                         );
                       })}
                     </div>

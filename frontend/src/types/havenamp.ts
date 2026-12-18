@@ -57,6 +57,7 @@ export interface MailpitRecipientSummary {
   name: string;
   total: number;
   unread: number;
+  latestOtp?: string;
 }
 
 export interface MailpitStatus {

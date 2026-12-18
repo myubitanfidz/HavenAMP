@@ -7,6 +7,12 @@ export const MAX_MAILPIT_MAX_MESSAGES = 50000;
 export const DEFAULT_MAILPIT_RELEASE_URL = "https://github.com/axllent/mailpit/releases";
 
 const PHP_OR_LARAVEL_FRAMEWORKS = new Set(["laravel", "php", "php-public", "wordpress"]);
+const MAILPIT_OTP_RE = /^\d{4,8}$/;
+
+export function normalizeMailpitOtp(otp?: string | null): string {
+  const trimmed = (otp ?? "").trim();
+  return MAILPIT_OTP_RE.test(trimmed) ? trimmed : "";
+}
 
 export function normalizeMailpitStorageMode(mode?: string | null): MailpitStorageMode {
   return (mode ?? "").trim().toLowerCase() === "ephemeral" ? "ephemeral" : "persistent";

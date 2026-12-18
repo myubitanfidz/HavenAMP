@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   formatMailpitSummaryLine,
   isPhpOrLaravelProject,
+  normalizeMailpitOtp,
   normalizeMailpitStorageMode,
   shouldPollMailpit,
 } from "../src/lib/mailpitHelpers.ts";
@@ -133,4 +134,19 @@ test("isPhpOrLaravelProject matches PHP/Laravel project frameworks and excludes 
   assert.equal(isPhpOrLaravelProject("static"), false);
   assert.equal(isPhpOrLaravelProject(""), false);
   assert.equal(isPhpOrLaravelProject(undefined), false);
+});
+
+test("normalizeMailpitOtp validates 4-8 digit OTP codes and rejects invalid values", () => {
+  assert.equal(normalizeMailpitOtp("4829"), "4829");
+  assert.equal(normalizeMailpitOtp("482910"), "482910");
+  assert.equal(normalizeMailpitOtp("12345678"), "12345678");
+  assert.equal(normalizeMailpitOtp(" 839201 "), "839201");
+  assert.equal(normalizeMailpitOtp("123"), "");
+  assert.equal(normalizeMailpitOtp("123456789"), "");
+  assert.equal(normalizeMailpitOtp("12ab34"), "");
+  assert.equal(normalizeMailpitOtp("123-456"), "");
+  assert.equal(normalizeMailpitOtp(""), "");
+  assert.equal(normalizeMailpitOtp("   "), "");
+  assert.equal(normalizeMailpitOtp(undefined), "");
+  assert.equal(normalizeMailpitOtp(null), "");
 });

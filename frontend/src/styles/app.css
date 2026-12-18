@@ -3471,9 +3471,18 @@ dialog.project-modal {
   width: 100%;
 }
 
+.mailpit-recipient-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+
 .mailpit-action-btn,
 .mailpit-mode-option,
-.mailpit-recipient-pill {
+.mailpit-recipient-pill,
+.mailpit-otp-btn {
   transition:
     transform 140ms var(--ease-out),
     background-color var(--dur-fast) ease-out,
@@ -3486,13 +3495,16 @@ dialog.project-modal {
   align-items: center;
   gap: 6px;
   max-width: 100%;
-  padding: 6px 10px;
+  min-width: 0;
+  min-height: 30px;
+  padding: 5px 10px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-pill);
   background: rgba(24, 24, 27, var(--haven-panel-opacity, 1));
   color: var(--text);
   font-size: 12px;
   font-weight: 500;
+  line-height: 1.2;
   cursor: pointer;
 }
 
@@ -3511,6 +3523,41 @@ dialog.project-modal {
   color: var(--text-muted);
 }
 
+.mailpit-otp-btn {
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  min-height: 30px;
+  min-width: 112px;
+  padding: 5px 10px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.mailpit-otp-btn-sizer,
+.mailpit-otp-btn-label {
+  grid-area: 1 / 1;
+  white-space: nowrap;
+}
+
+.mailpit-otp-btn-sizer {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.mailpit-otp-btn.is-copied {
+  border-color: var(--success-border);
+  background: var(--success-soft);
+  color: var(--success-text);
+}
+
 @media (hover: hover) and (pointer: fine) {
   .mailpit-mode-option:hover:not(:disabled) {
     color: var(--text);
@@ -3521,11 +3568,24 @@ dialog.project-modal {
     border-color: var(--accent-border);
     color: var(--accent-text);
   }
+
+  .mailpit-otp-btn:hover:not(:disabled) {
+    background: rgba(59, 130, 246, 0.22);
+    border-color: var(--accent);
+    color: var(--text);
+  }
+
+  .mailpit-otp-btn.is-copied:hover:not(:disabled) {
+    background: var(--success-soft);
+    border-color: var(--success-border);
+    color: var(--success-text);
+  }
 }
 
 .mailpit-action-btn:active:not(:disabled),
 .mailpit-mode-option:active:not(:disabled),
-.mailpit-recipient-pill:active:not(:disabled) {
+.mailpit-recipient-pill:active:not(:disabled),
+.mailpit-otp-btn:active:not(:disabled) {
   transform: scale(0.97);
 }
 
@@ -3538,7 +3598,8 @@ dialog.project-modal {
 @media (prefers-reduced-motion: reduce) {
   .mailpit-action-btn,
   .mailpit-mode-option,
-  .mailpit-recipient-pill {
+  .mailpit-recipient-pill,
+  .mailpit-otp-btn {
     transition:
       background-color var(--dur-fast) ease-out,
       border-color var(--dur-fast) ease-out,
@@ -3547,7 +3608,8 @@ dialog.project-modal {
 
   .mailpit-action-btn:active:not(:disabled),
   .mailpit-mode-option:active:not(:disabled),
-  .mailpit-recipient-pill:active:not(:disabled) {
+  .mailpit-recipient-pill:active:not(:disabled),
+  .mailpit-otp-btn:active:not(:disabled) {
     transform: none;
   }
 }
