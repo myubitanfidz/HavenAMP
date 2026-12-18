@@ -1748,6 +1748,7 @@ func TestAppOpenMailpitOnDemandAndFilterURL(t *testing.T) {
 	app.stateMu.Lock()
 	app.mailpit = fake
 	app.hostsHelperPath = filepath.Join(app.paths.BinDir, "havenamp-hosts.exe")
+	app.hostsFilePath = filepath.Join(runtimeRoot, "test-hosts")
 	app.runHostsHelper = func(_ context.Context, _ string, _ string, domains []string) error {
 		syncedDomains = append([]string(nil), domains...)
 		return nil
@@ -2044,5 +2045,111 @@ func TestAppImportMailpitBinary(t *testing.T) {
 	gotBinAfterCancel, _ := os.ReadFile(app.paths.MailpitBinary())
 	if !bytes.Equal(gotBinAfterCancel, exePE) {
 		t.Fatal("biner mailpit.exe berubah setelah pembatalan dialog")
+	}
+}
+
+func TestAppStopExternalPortProcess(t *testing.T) {
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	app := newAppWithRuntimeRoot(runtimeRoot)
+
+	var busy map[int]core.PortStatus
+	var ownPIDs map[int]bool
+	var exePaths map[int]string
+	var killedPIDs []int
+
+	app.stateMu.Lock()
+	app.ownServicePIDsFn = func(appSnapshot) map[int]bool {
+		return ownPIDs
+	}
+	app.inspectPortsFn = func(ports []int) ([]core.PortStatus, error) {
+		out := make([]core.PortStatus, 0, len(ports))
+		for _, p := range ports {
+			if st, ok := busy[p]; ok {
+				out = append(out, st)
+			} else {
+				out = append(out, core.PortStatus{Port: p, InUse: false})
+			}
+		}
+		return out, nil
+	}
+	app.lookupProcessExeFn = func(pid int) (string, error) {
+		return exePaths[pid], nil
+	}
+	app.terminateProcessFn = func(_ context.Context, pid int) error {
+		killedPIDs = append(killedPIDs, pid)
+		for port, st := range busy {
+			if st.PID == pid {
+				delete(busy, port)
+			}
+		}
+		return nil
+	}
+	app.stateMu.Unlock()
+
+	// 1. Sukses menghentikan proses eksternal pemegang port HTTP terkelola (port 80).
+	killedPIDs = nil
+	ownPIDs = map[int]bool{9001: true}
+	exePaths = map[int]string{5510: `C:\Program Files\nodejs\node.exe`}
+	busy = map[int]core.PortStatus{
+		80: {Port: 80, InUse: true, PID: 5510, ProcessName: "node.exe"},
+	}
+	resOK := app.StopExternalPortProcess(5510, 80)
+	if !resOK.Success || len(killedPIDs) != 1 || killedPIDs[0] != 5510 {
+		t.Fatalf("StopExternalPortProcess sukses tidak sesuai: res=%+v killed=%v", resOK, killedPIDs)
+	}
+
+	// 2. Tolak proses sistem terlindungi (svchost.exe).
+	killedPIDs = nil
+	exePaths = map[int]string{1480: `C:\Windows\System32\svchost.exe`}
+	busy = map[int]core.PortStatus{
+		80: {Port: 80, InUse: true, PID: 1480, ProcessName: "svchost.exe"},
+	}
+	resSys := app.StopExternalPortProcess(1480, 80)
+	if resSys.Success || len(killedPIDs) != 0 {
+		t.Fatalf("StopExternalPortProcess harus menolak proses sistem terlindungi: res=%+v killed=%v", resSys, killedPIDs)
+	}
+
+	// 3. Tolak PID milik ownServicePIDs HavenAMP.
+	killedPIDs = nil
+	ownPIDs = map[int]bool{6120: true}
+	exePaths = map[int]string{6120: filepath.Join(runtimeRoot, "bin", "nginx", "nginx.exe")}
+	busy = map[int]core.PortStatus{
+		80: {Port: 80, InUse: true, PID: 6120, ProcessName: "nginx.exe"},
+	}
+	resOwn := app.StopExternalPortProcess(6120, 80)
+	if resOwn.Success || len(killedPIDs) != 0 {
+		t.Fatalf("StopExternalPortProcess harus menolak PID layanan internal HavenAMP: res=%+v killed=%v", resOwn, killedPIDs)
+	}
+
+	// 4. Tolak pasangan (pid, port) yang tidak tercatat sebagai konflik port terkelola aktif.
+	killedPIDs = nil
+	ownPIDs = nil
+	exePaths = map[int]string{7788: `C:\tools\demo.exe`}
+	busy = map[int]core.PortStatus{
+		80: {Port: 80, InUse: true, PID: 7788, ProcessName: "demo.exe"},
+	}
+	resMismatchPID := app.StopExternalPortProcess(9999, 80)
+	if resMismatchPID.Success || len(killedPIDs) != 0 {
+		t.Fatalf("StopExternalPortProcess harus menolak PID yang bukan pemegang port 80: res=%+v killed=%v", resMismatchPID, killedPIDs)
+	}
+	resUnmanagedPort := app.StopExternalPortProcess(7788, 55555)
+	if resUnmanagedPort.Success || len(killedPIDs) != 0 {
+		t.Fatalf("StopExternalPortProcess harus menolak port di luar layanan terkelola: res=%+v killed=%v", resUnmanagedPort, killedPIDs)
+	}
+
+	// 5. Tolak batas input tidak sah (pid <= 4, port == 0, pid == os.Getpid()).
+	for _, tc := range []struct {
+		pid  int
+		port int
+	}{
+		{pid: 0, port: 80},
+		{pid: 4, port: 80},
+		{pid: os.Getpid(), port: 80},
+		{pid: 7788, port: 0},
+	} {
+		resInvalid := app.StopExternalPortProcess(tc.pid, tc.port)
+		if resInvalid.Success || len(killedPIDs) != 0 {
+			t.Fatalf("StopExternalPortProcess(%d, %d) seharusnya ditolak: res=%+v killed=%v", tc.pid, tc.port, resInvalid, killedPIDs)
+		}
 	}
 }

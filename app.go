@@ -104,6 +104,7 @@ type App struct {
     globalPHPVersion string
     globalPHPPort    int
     hostsHelperPath  string
+    hostsFilePath    string
     runHostsHelper  func(ctx context.Context, helperExePath string, tmpDir string, domains []string) error
     updateClientFn  func() *updater.Client
     diagEngineFn    func(s appSnapshot) *diagnostics.Engine
@@ -116,6 +117,10 @@ type App struct {
     installMailpitFn    func(ctx context.Context, destBinaryPath string, opts installer.MailpitInstallOptions) (installer.MailpitInstallResult, error)
     selectMailpitFileFn func(title string) (string, error)
     mailpitHTTPClient   *http.Client
+    terminateProcessFn  func(ctx context.Context, pid int) error
+    inspectPortsFn      func(ports []int) ([]core.PortStatus, error)
+    lookupProcessExeFn  func(pid int) (string, error)
+    ownServicePIDsFn    func(s appSnapshot) map[int]bool
     createMu            sync.Mutex
     createCancel        context.CancelFunc
 }
@@ -144,10 +149,15 @@ type appSnapshot struct {
     versionCache     *drivers.BinaryVersionCache
     globalPHPVersion string
     globalPHPPort    int
+    hostsFilePath     string
     runHosts          func(ctx context.Context, helperExePath string, tmpDir string, domains []string) error
     installMailpitFn    func(ctx context.Context, destBinaryPath string, opts installer.MailpitInstallOptions) (installer.MailpitInstallResult, error)
     selectMailpitFileFn func(title string) (string, error)
     mailpitHTTPClient   *http.Client
+    terminateProcessFn  func(ctx context.Context, pid int) error
+    inspectPortsFn      func(ports []int) ([]core.PortStatus, error)
+    lookupProcessExeFn  func(pid int) (string, error)
+    ownServicePIDsFn    func(s appSnapshot) map[int]bool
 }
 
 func (a *App) snapshot() (appSnapshot, error) {
@@ -175,10 +185,15 @@ func (a *App) snapshot() (appSnapshot, error) {
         versionCache:     a.versionCache,
         globalPHPVersion: a.globalPHPVersion,
         globalPHPPort:    a.globalPHPPort,
+        hostsFilePath:     a.hostsFilePath,
         runHosts:          a.runHostsHelper,
         installMailpitFn:    a.installMailpitFn,
         selectMailpitFileFn: a.selectMailpitFileFn,
         mailpitHTTPClient:   a.mailpitHTTPClient,
+        terminateProcessFn:  a.terminateProcessFn,
+        inspectPortsFn:      a.inspectPortsFn,
+        lookupProcessExeFn:  a.lookupProcessExeFn,
+        ownServicePIDsFn:    a.ownServicePIDsFn,
     }, nil
 }
 

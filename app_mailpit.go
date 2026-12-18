@@ -537,7 +537,11 @@ func (a *App) OpenMailpit(recipientFilter string) ActionResult {
 		warnings = append(warnings, "Pastikan layanan Nginx sedang aktif agar mail.test dapat diakses")
 	}
 
-	if !vhost.HasManagedDomain(vhost.DefaultWindowsHostsPath, vhost.DefaultMailpitDomain) {
+	hostsPath := s.hostsFilePath
+	if hostsPath == "" {
+		hostsPath = vhost.DefaultWindowsHostsPath
+	}
+	if !vhost.HasManagedDomain(hostsPath, vhost.DefaultMailpitDomain) {
 		helperPath := a.cachedHostsHelperPath(s.paths.BinDir)
 		domains := collectManagedDomains(s.registry, s.paths, s.mailpit)
 		if helperPath == "" {
