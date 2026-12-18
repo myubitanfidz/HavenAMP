@@ -224,3 +224,77 @@ func TestEvaluatePortConflicts(t *testing.T) {
 		})
 	}
 }
+
+func TestIsProtectedSystemProcess(t *testing.T) {
+	t.Parallel()
+
+	const selfPID = 4242
+	tests := []struct {
+		name        string
+		pid         int
+		processName string
+		want        bool
+	}{
+		{name: "negative PID", pid: -1, processName: "node.exe", want: true},
+		{name: "PID 0 Idle", pid: 0, processName: "Idle", want: true},
+		{name: "PID 4 System", pid: 4, processName: "System", want: true},
+		{name: "self PID", pid: selfPID, processName: "custom.exe", want: true},
+		{name: "System", pid: 100, processName: "System", want: true},
+		{name: "Idle", pid: 101, processName: "Idle", want: true},
+		{name: "Registry", pid: 102, processName: "Registry", want: true},
+		{name: "smss.exe", pid: 103, processName: "smss.exe", want: true},
+		{name: "csrss.exe", pid: 104, processName: "csrss.exe", want: true},
+		{name: "wininit.exe", pid: 105, processName: "wininit.exe", want: true},
+		{name: "services.exe", pid: 106, processName: "services.exe", want: true},
+		{name: "lsass.exe uppercase", pid: 107, processName: "LSASS.EXE", want: true},
+		{name: "lsaiso.exe", pid: 108, processName: "lsaiso.exe", want: true},
+		{name: "winlogon.exe", pid: 109, processName: "winlogon.exe", want: true},
+		{name: "fontdrvhost.exe", pid: 110, processName: "fontdrvhost.exe", want: true},
+		{name: "dwm.exe", pid: 111, processName: "dwm.exe", want: true},
+		{name: "svchost.exe mixed case", pid: 112, processName: "SvcHost.exe", want: true},
+		{name: "explorer.exe", pid: 113, processName: "explorer.exe", want: true},
+		{name: "taskmgr.exe", pid: 114, processName: "TaskMgr.exe", want: true},
+		{name: "havenamp.exe", pid: 115, processName: "HavenAMP.exe", want: true},
+		{name: "node.exe allowed", pid: 2100, processName: "node.exe", want: false},
+		{name: "php-cgi.exe allowed", pid: 2101, processName: "php-cgi.exe", want: false},
+		{name: "httpd.exe allowed", pid: 2102, processName: "httpd.exe", want: false},
+		{name: "mysqld.exe allowed", pid: 2103, processName: "mysqld.exe", want: false},
+	}
+
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := IsProtectedSystemProcess(tc.pid, tc.processName, selfPID); got != tc.want {
+				t.Errorf("IsProtectedSystemProcess(%d, %q, %d) = %v, want %v", tc.pid, tc.processName, selfPID, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEvaluatePortConflictsMetadata(t *testing.T) {
+	t.Parallel()
+
+	eval := EvaluatePortConflicts(PortCheckInput{
+		Ports: ServicePorts{HTTP: 80, HTTPS: 443, MySQL: 3306},
+		Listeners: map[int]TCPListenerInfo{
+			80:   {Port: 80, PID: 1480, ProcessName: "svchost.exe", ExePath: `C:\Windows\System32\svchost.exe`},
+			3306: {Port: 3306, PID: 9120, ProcessName: "httpd.exe", ExePath: `C:\xampp\apache\bin\httpd.exe`},
+		},
+		SelfPID: 7777,
+	}, nil)
+
+	if len(eval.Item.Conflicts) != 2 {
+		t.Fatalf("len(Conflicts) = %d, want 2: %+v", len(eval.Item.Conflicts), eval.Item.Conflicts)
+	}
+
+	httpC := eval.Item.Conflicts[0]
+	if httpC.Port != 80 || httpC.PID != 1480 || httpC.ProcessName != "svchost.exe" || httpC.CanTerminate || httpC.BlockedReason == "" {
+		t.Errorf("unexpected protected conflict metadata: %+v", httpC)
+	}
+
+	mysqlC := eval.Item.Conflicts[1]
+	if mysqlC.Port != 3306 || mysqlC.PID != 9120 || mysqlC.ProcessName != "httpd.exe" || !mysqlC.CanTerminate || mysqlC.BlockedReason != "" || mysqlC.ExecutablePath != `C:\xampp\apache\bin\httpd.exe` {
+		t.Errorf("unexpected terminable conflict metadata: %+v", mysqlC)
+	}
+}

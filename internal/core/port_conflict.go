@@ -34,13 +34,30 @@ var (
 
 // PortConflictInfo merangkum detail bentrok port beserta saran port pengganti.
 type PortConflictInfo struct {
-    ServiceID     string `json:"serviceId"`
-    ServiceName   string `json:"serviceName"`
-    Port          int    `json:"port"`
-    PID           int    `json:"pid"`
-    ProcessName   string `json:"processName"`
-    SuggestedPort int    `json:"suggestedPort,omitempty"`
-    Message       string `json:"message"`
+    ServiceID      string `json:"serviceId"`
+    ServiceName    string `json:"serviceName"`
+    Port           int    `json:"port"`
+    PID            int    `json:"pid"`
+    ProcessName    string `json:"processName"`
+    ExecutablePath string `json:"executablePath,omitempty"`
+    CanTerminate   bool   `json:"canTerminate"`
+    BlockedReason  string `json:"blockedReason,omitempty"`
+    SuggestedPort  int    `json:"suggestedPort,omitempty"`
+    Message        string `json:"message"`
+}
+
+// EvaluatePortConflictPolicy menentukan apakah proses eksternal pemilik port boleh dihentikan dari UI.
+func EvaluatePortConflictPolicy(pid int, processName string, exePath string, selfPID int) (bool, string) {
+    if pid < minKillablePID {
+        return false, "Proses sistem Windows atau reservasi port"
+    }
+    if selfPID > 0 && pid == selfPID {
+        return false, "Proses HavenAMP sendiri"
+    }
+    if IsProtectedSystemProcess(pid, processName, exePath) {
+        return false, "Proses sistem terlindungi"
+    }
+    return true, ""
 }
 
 // PortConflictError adalah error terstruktur ketika layanan gagal start karena port terpakai.
@@ -458,10 +475,15 @@ func detectPortConflictsWithHooks(
     realOS := inspect == nil
     if realOS {
         inspect = InspectPorts
+        if lookupExe == nil {
+            lookupExe = LookupProcessExecutablePath
+        }
         if len(ownPIDs) > 0 {
             ownPIDs = ExpandOwnPIDsWithChildren(ownPIDs)
         }
     }
+    selfPID := os.Getpid()
+    exeByPID := make(map[int]string)
 
     targetPorts := collectValidPorts(httpPort, condPort(checkHTTPS, httpsPort), mysqlPort, phpWorkerPorts)
     statusByPort := make(map[int]PortStatus, len(targetPorts)+20)
@@ -561,14 +583,19 @@ func detectPortConflictsWithHooks(
         if procName == "" {
             procName = "proses lain"
         }
+        exePath := lookupCachedExePath(st.PID, lookupExe, exeByPID)
+        canTerm, blockedReason := EvaluatePortConflictPolicy(st.PID, procName, exePath, selfPID)
         conflicts = append(conflicts, PortConflictInfo{
-            ServiceID:     item.serviceID,
-            ServiceName:   item.serviceName,
-            Port:          item.port,
-            PID:           st.PID,
-            ProcessName:   procName,
-            SuggestedPort: suggested,
-            Message:       FormatPortConflictMessage(item.serviceName, item.port, st.PID, procName, suggested),
+            ServiceID:      item.serviceID,
+            ServiceName:    item.serviceName,
+            Port:           item.port,
+            PID:            st.PID,
+            ProcessName:    procName,
+            ExecutablePath: exePath,
+            CanTerminate:   canTerm,
+            BlockedReason:  blockedReason,
+            SuggestedPort:  suggested,
+            Message:        FormatPortConflictMessage(item.serviceName, item.port, st.PID, procName, suggested),
         })
     }
 
@@ -610,10 +637,15 @@ func resolveSafePortsWithHooks(
     realOS := inspect == nil
     if realOS {
         inspect = InspectPorts
+        if lookupExe == nil {
+            lookupExe = LookupProcessExecutablePath
+        }
         if len(ownPIDs) > 0 {
             ownPIDs = ExpandOwnPIDsWithChildren(ownPIDs)
         }
     }
+    selfPID := os.Getpid()
+    exeByPID := make(map[int]string)
 
     plan := SafePortPlan{
         HTTP:  httpPort,
@@ -676,6 +708,9 @@ func resolveSafePortsWithHooks(
         st := statusByPort[current]
         pid := 0
         procName := "Konfigurasi port internal"
+        var exePath string
+        canTerm := false
+        blockedReason := "Alokasi port internal"
         msg := fmt.Sprintf("Port %s %d bentrok dengan alokasi port layanan lain", serviceName, current)
         if st.InUse && !(ownPIDs != nil && ownPIDs[st.PID]) {
             pid = st.PID
@@ -683,17 +718,22 @@ func resolveSafePortsWithHooks(
             if procName == "" {
                 procName = "proses lain"
             }
+            exePath = lookupCachedExePath(st.PID, lookupExe, exeByPID)
+            canTerm, blockedReason = EvaluatePortConflictPolicy(st.PID, procName, exePath, selfPID)
             msg = FormatPortConflictMessage(serviceName, current, st.PID, procName, nextPort)
         }
 
         plan.Conflicts = append(plan.Conflicts, PortConflictInfo{
-            ServiceID:     serviceID,
-            ServiceName:   serviceName,
-            Port:          current,
-            PID:           pid,
-            ProcessName:   procName,
-            SuggestedPort: nextPort,
-            Message:       msg,
+            ServiceID:      serviceID,
+            ServiceName:    serviceName,
+            Port:           current,
+            PID:            pid,
+            ProcessName:    procName,
+            ExecutablePath: exePath,
+            CanTerminate:   canTerm,
+            BlockedReason:  blockedReason,
+            SuggestedPort:  nextPort,
+            Message:        msg,
         })
         return nextPort, nil
     }
@@ -710,6 +750,19 @@ func resolveSafePortsWithHooks(
     }
 
     return plan, nil
+}
+
+func lookupCachedExePath(pid int, lookupExe func(int) (string, error), cache map[int]string) string {
+    if pid < minKillablePID || lookupExe == nil {
+        return ""
+    }
+    if cached, ok := cache[pid]; ok {
+        return cached
+    }
+    exePath, _ := lookupExe(pid)
+    exePath = normalizeWindowsPath(exePath)
+    cache[pid] = exePath
+    return exePath
 }
 
 func makePortInUseChecker(statusByPort map[int]PortStatus, ownPIDs map[int]bool, inspect func([]int) ([]PortStatus, error)) func(int) bool {

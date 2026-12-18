@@ -27,8 +27,9 @@ func ProbePortConflictsWindows(
 ) PortCheckInput {
 	normalized := normalizeServicePorts(ports)
 
+	selfPID := os.Getpid()
 	expandedOwn := core.ExpandOwnPIDsWithChildren(ownedPIDs)
-	if selfPID := os.Getpid(); selfPID > 0 {
+	if selfPID > 0 {
 		expandedOwn[selfPID] = true
 	}
 
@@ -36,6 +37,7 @@ func ProbePortConflictsWindows(
 		Ports:       normalized,
 		Listeners:   make(map[int]TCPListenerInfo),
 		OwnedPIDs:   expandedOwn,
+		SelfPID:     selfPID,
 		RuntimeRoot: runtimeRoot,
 	}
 

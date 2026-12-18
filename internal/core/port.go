@@ -47,6 +47,8 @@ var (
         "explorer.exe":                      true,
         "fontdrvhost.exe":                   true,
         "spoolsv.exe":                       true,
+        "taskmgr.exe":                       true,
+        "havenamp.exe":                      true,
         "reservasi sistem atau hyper-v/wsl": true,
     }
 )

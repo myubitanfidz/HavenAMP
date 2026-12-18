@@ -211,15 +211,23 @@ func ensurePortAvailableOrConflict(
         return nil
     }
     suggested := core.SuggestSafePortForService(serviceID, st.Port, reserved, nil)
+    var exePath string
+    if st.PID >= 5 {
+        exePath, _ = core.LookupProcessExecutablePath(st.PID)
+    }
+    canTerm, blockedReason := core.EvaluatePortConflictPolicy(st.PID, st.ProcessName, exePath, os.Getpid())
     return &core.PortConflictError{
         Info: core.PortConflictInfo{
-            ServiceID:     serviceID,
-            ServiceName:   serviceName,
-            Port:          st.Port,
-            PID:           st.PID,
-            ProcessName:   st.ProcessName,
-            SuggestedPort: suggested,
-            Message:       core.FormatPortConflictMessage(serviceName, st.Port, st.PID, st.ProcessName, suggested),
+            ServiceID:      serviceID,
+            ServiceName:    serviceName,
+            Port:           st.Port,
+            PID:            st.PID,
+            ProcessName:    st.ProcessName,
+            ExecutablePath: exePath,
+            CanTerminate:   canTerm,
+            BlockedReason:  blockedReason,
+            SuggestedPort:  suggested,
+            Message:        core.FormatPortConflictMessage(serviceName, st.Port, st.PID, st.ProcessName, suggested),
         },
     }
 }

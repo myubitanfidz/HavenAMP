@@ -2,10 +2,35 @@ package diagnostics
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 )
+
+var protectedSystemProcessNames = map[string]bool{
+	"system":                            true,
+	"system idle process":               true,
+	"idle":                              true,
+	"registry":                          true,
+	"memory compression":                true,
+	"secure system":                     true,
+	"ntoskrnl.exe":                      true,
+	"smss.exe":                          true,
+	"csrss.exe":                         true,
+	"wininit.exe":                       true,
+	"services.exe":                      true,
+	"lsass.exe":                         true,
+	"lsaiso.exe":                        true,
+	"winlogon.exe":                      true,
+	"fontdrvhost.exe":                   true,
+	"dwm.exe":                           true,
+	"svchost.exe":                       true,
+	"explorer.exe":                      true,
+	"taskmgr.exe":                       true,
+	"havenamp.exe":                      true,
+	"reservasi sistem atau hyper-v/wsl": true,
+}
 
 var (
 	httpPortCandidates  = []int{8080, 8081, 8888, 8000}
@@ -48,12 +73,26 @@ type PortPlan struct {
 	Changed bool
 }
 
+// PortConflictProcess describes an external process or reservation holding a managed HavenAMP port.
+type PortConflictProcess struct {
+	ServiceID      string `json:"serviceId"`
+	ServiceName    string `json:"serviceName"`
+	Port           int    `json:"port"`
+	PID            int    `json:"pid"`
+	ProcessName    string `json:"processName"`
+	ExecutablePath string `json:"executablePath,omitempty"`
+	CanTerminate   bool   `json:"canTerminate"`
+	BlockedReason  string `json:"blockedReason,omitempty"`
+	SuggestedPort  int    `json:"suggestedPort,omitempty"`
+}
+
 // PortCheckInput aggregates OS probe data for pure port conflict evaluation.
 type PortCheckInput struct {
 	Ports          ServicePorts
 	ExcludedRanges []PortRange
 	Listeners      map[int]TCPListenerInfo
 	OwnedPIDs      map[int]bool
+	SelfPID        int
 	RuntimeRoot    string
 	NetshErr       string
 	ListenerErr    string
@@ -144,6 +183,7 @@ func EvaluatePortConflicts(in PortCheckInput, canBind func(port int) bool) PortE
 	}
 
 	type serviceSpec struct {
+		id         string
 		name       string
 		current    int
 		candidates []int
@@ -153,6 +193,7 @@ func EvaluatePortConflicts(in PortCheckInput, canBind func(port int) bool) PortE
 
 	specs := []serviceSpec{
 		{
+			id:         "nginx",
 			name:       "HTTP",
 			current:    ports.HTTP,
 			candidates: httpPortCandidates,
@@ -160,6 +201,7 @@ func EvaluatePortConflicts(in PortCheckInput, canBind func(port int) bool) PortE
 			applyPlan:  func(p int) { plan.HTTP = p },
 		},
 		{
+			id:         "nginx-https",
 			name:       "HTTPS",
 			current:    ports.HTTPS,
 			candidates: httpsPortCandidates,
@@ -167,6 +209,7 @@ func EvaluatePortConflicts(in PortCheckInput, canBind func(port int) bool) PortE
 			applyPlan:  func(p int) { plan.HTTPS = p },
 		},
 		{
+			id:         "mysql",
 			name:       "MySQL",
 			current:    ports.MySQL,
 			candidates: mysqlPortCandidates,
@@ -245,6 +288,18 @@ func EvaluatePortConflicts(in PortCheckInput, canBind func(port int) bool) PortE
 			if proc == "" {
 				proc = "proses lain"
 			}
+			canTerm, blockedReason := EvaluateConflictTermination(listener.PID, proc, listener.ExePath, in.SelfPID)
+			item.Conflicts = append(item.Conflicts, PortConflictProcess{
+				ServiceID:      spec.id,
+				ServiceName:    spec.name,
+				Port:           spec.current,
+				PID:            listener.PID,
+				ProcessName:    proc,
+				ExecutablePath: strings.TrimSpace(listener.ExePath),
+				CanTerminate:   canTerm,
+				BlockedReason:  blockedReason,
+				SuggestedPort:  replacement,
+			})
 			msg := fmt.Sprintf("Port %s %d dipakai oleh %s (PID %d)", spec.name, spec.current, proc, listener.PID)
 			if replacement > 0 {
 				msg += fmt.Sprintf("; saran port aman: %d", replacement)
@@ -368,4 +423,61 @@ func normalizeDiagPath(raw string) string {
 		}
 	}
 	return filepath.Clean(cleaned)
+}
+
+// IsProtectedSystemProcess reports whether pid or processName identifies a critical Windows
+// system process or HavenAMP itself, blocking forced termination.
+func IsProtectedSystemProcess(pid int, processName string, selfPID int) bool {
+	if pid <= 4 {
+		return true
+	}
+	if selfPID > 0 && pid == selfPID {
+		return true
+	}
+
+	name := strings.ToLower(strings.TrimSpace(processName))
+	if name == "" {
+		return false
+	}
+	if protectedSystemProcessNames[name] {
+		return true
+	}
+	if strings.ContainsAny(name, `/\`) {
+		base := strings.ToLower(filepath.Base(strings.ReplaceAll(name, `\`, `/`)))
+		if protectedSystemProcessNames[base] {
+			return true
+		}
+	}
+	return false
+}
+
+// EvaluateConflictTermination determines whether an external port holder can be safely stopped from the UI.
+func EvaluateConflictTermination(pid int, processName string, exePath string, selfPID int) (bool, string) {
+	if pid <= 0 {
+		return false, "Reservasi sistem atau PID tidak diketahui"
+	}
+	if selfPID > 0 && pid == selfPID {
+		return false, "Proses HavenAMP sendiri"
+	}
+	if IsProtectedSystemProcess(pid, processName, selfPID) || isWindowsSystemExePath(exePath) {
+		return false, "Proses sistem terlindungi"
+	}
+	return true, ""
+}
+
+func isWindowsSystemExePath(exePath string) bool {
+	trimmed := strings.TrimSpace(exePath)
+	if trimmed == "" {
+		return false
+	}
+	cleanExe := normalizeDiagPath(trimmed)
+	if protectedSystemProcessNames[strings.ToLower(filepath.Base(cleanExe))] {
+		return true
+	}
+	sysRoot := strings.TrimSpace(os.Getenv("SystemRoot"))
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
+	}
+	cleanSysRoot := strings.ToLower(strings.TrimRight(filepath.Clean(sysRoot), `\/`)) + `\`
+	return strings.HasPrefix(strings.ToLower(cleanExe), cleanSysRoot)
 }

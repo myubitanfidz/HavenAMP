@@ -22,15 +22,16 @@ const (
 
 // CheckItem holds the diagnostic outcome and optional self-heal metadata for one subsystem.
 type CheckItem struct {
-	ID              CheckID  `json:"id"`
-	Title           string   `json:"title"`
-	Status          Status   `json:"status"`
-	Summary         string   `json:"summary"`
-	Details         []string `json:"details"`
-	CanSelfHeal     bool     `json:"canSelfHeal"`
-	RequiresAdmin   bool     `json:"requiresAdmin"`
-	SuggestedAction string   `json:"suggestedAction,omitempty"`
-	SuggestedPort   int      `json:"suggestedPort,omitempty"`
+	ID              CheckID               `json:"id"`
+	Title           string                `json:"title"`
+	Status          Status                `json:"status"`
+	Summary         string                `json:"summary"`
+	Details         []string              `json:"details"`
+	Conflicts       []PortConflictProcess `json:"conflicts,omitempty"`
+	CanSelfHeal     bool                  `json:"canSelfHeal"`
+	RequiresAdmin   bool                  `json:"requiresAdmin"`
+	SuggestedAction string                `json:"suggestedAction,omitempty"`
+	SuggestedPort   int                   `json:"suggestedPort,omitempty"`
 }
 
 // Report aggregates all diagnostic checks taken at a single point in time.
