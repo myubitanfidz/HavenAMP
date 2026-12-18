@@ -1,6 +1,6 @@
-# HavenAMP v1.9.0 — Repo Map
+# HavenAMP v1.9.2 — Repo Map
 
-Stack: Go 1.26.0 + Wails v2.17.1 + React 19.1 + TypeScript 5.6 + Vite 7 (Windows portable local web server).
+Stack: Go 1.27.5 + Wails v2.17.1 + React 19.1 + TypeScript 5.6 + Vite 7 (Windows portable local web server).
 
 ## Directory Tree (max depth 3)
 ```text
@@ -14,7 +14,7 @@ Stack: Go 1.26.0 + Wails v2.17.1 + React 19.1 + TypeScript 5.6 + Vite 7 (Windows
 ├── app_mailpit.go                   # Local Mailpit lifecycle, status, multi-inbox summary, Open/Clear IPC
 ├── app_phpversions.go               # Multi-PHP version discovery & global/per-domain switching
 ├── app_runtimecontrol.go            # Nginx config validation & PHP extension management
-├── app_runtime_actions.go           # Runtime actions, Mailpit/Adminer domain helpers
+├── app_runtime_actions.go           # Runtime actions, Mailpit/Adminer domain helpers, StopExternalPortProcess
 ├── app_settings.go                  # AppConfig, php.ini quick config, PATH, tray
 ├── app_updater.go                   # GitHub Releases auto-updater with SHA-256 verification
 ├── build.ps1                        # Production build, Core/Full ZIP packaging, checksums
@@ -27,7 +27,7 @@ Stack: Go 1.26.0 + Wails v2.17.1 + React 19.1 + TypeScript 5.6 + Vite 7 (Windows
 │   ├── core/                        # Process supervisor, Win32 port scanner, PID/orphan store, memory, logs
 │   ├── db/                          # MySQL CLI wrapper (list/create/drop/import/export)
 │   ├── dbbackup/                    # Gzipped database snapshot & safe restore engine
-│   ├── diagnostics/                 # Diagnostic checks & self-heal engine
+│   ├── diagnostics/                 # Diagnostic checks, system process guards & self-heal engine
 │   ├── drivers/                     # Nginx (WS map), PHP-CGI, MySQL, Mailpit on-demand driver, version cache
 │   ├── installer/                   # Module ZIP extractor & SHA-256 Mailpit release installer
 │   ├── project/                     # Project scaffolding & .env MAIL_*/Laravel patching
@@ -45,7 +45,7 @@ Stack: Go 1.26.0 + Wails v2.17.1 + React 19.1 + TypeScript 5.6 + Vite 7 (Windows
         ├── main.tsx, App.tsx        # Root shell & lazy-loaded views
         ├── lib/                     # wailsBridge.ts + pure helpers (mailpitHelpers.ts, etc.)
         ├── types/                   # TypeScript IPC contracts (havenamp.ts, etc.)
-        ├── components/              # Sidebar, DiagnosticsView, UpdateModal, NewProjectModal, ToastHost, etc.
+        ├── components/              # Sidebar, DiagnosticsView, PortConflictBanner, StopProcessAction, ToastHost, etc.
         └── views/                   # HomeView, ProjectsView, DatabaseView, MailpitView, LogsPortsView, ModulesView, SettingsView
 ```
 
@@ -58,4 +58,4 @@ Stack: Go 1.26.0 + Wails v2.17.1 + React 19.1 + TypeScript 5.6 + Vite 7 (Windows
 - Go vet & race tests: `go vet ./...` ; `go test -race -count=1 -p 4 ./...`
 - Dashboard benchmark: `go test -run '^$' -bench 'BenchmarkGetDashboardStateMultiPHP' -benchmem -count 3 .`
 - Frontend tests & build: `node --test "frontend/tests/*.test.mjs"` ; `cd frontend; npx tsc --noEmit; npm run build`
-- Release packaging: `.\build.ps1 -SkipTests -Version 1.9.0 -PackageRelease`
+- Release packaging: `.\build.ps1 -SkipTests -Version 1.9.2 -PackageRelease`
