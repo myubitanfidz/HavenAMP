@@ -2069,6 +2069,18 @@ dialog.project-modal {
   height: 26px;
 }
 
+.btn-project-sync-env {
+  min-width: 110px;
+  justify-content: center;
+  white-space: nowrap;
+}
+
+.btn-project-terminal {
+  min-width: 96px;
+  justify-content: center;
+  white-space: nowrap;
+}
+
 .php-quick-card {
   min-width: 0;
 }

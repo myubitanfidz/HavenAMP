@@ -11,9 +11,10 @@ import {
   formatError,
   getPHPVersions,
   havenampApi,
+  openProjectTerminal,
   setDomainPHPVersion,
   subscribeWailsEvent,
-  syncProjectMailEnv,
+  syncProjectFullEnv,
 } from "../lib/wailsBridge";
 import type {
   CreateProjectResult,
@@ -347,11 +348,25 @@ export const ProjectsView = memo(function ProjectsView({
     }
   };
 
-  const handleSyncMailEnv = async (project: Project) => {
-    setBusyKey(`mail-env-${project.id}`);
+  const handleSyncFullEnv = async (project: Project) => {
+    setBusyKey(`full-env-${project.id}`);
     try {
-      const res = await syncProjectMailEnv(project.id);
-      onNotify(res.success ? "ok" : "err", res.message);
+      const res = await syncProjectFullEnv(project.id);
+      const tone = res.success ? (res.warnings?.length ? "warn" : "ok") : "err";
+      onNotify(tone, res.message);
+    } catch (err) {
+      onNotify("err", formatError(err));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleOpenProjectTerminal = async (project: Project) => {
+    setBusyKey(`terminal-${project.id}`);
+    try {
+      const res = await openProjectTerminal(project.id);
+      const tone = res.success ? (res.warnings?.length ? "warn" : "ok") : "err";
+      onNotify(tone, res.message);
     } catch (err) {
       onNotify("err", formatError(err));
     } finally {
@@ -957,6 +972,8 @@ export const ProjectsView = memo(function ProjectsView({
               const activeTunnel = tunnelByProject.get(project.id);
               const sharingThis = busyKey === `share-${project.id}`;
               const changingPHP = busyKey === `php-${project.id}`;
+              const syncingEnv = busyKey === `full-env-${project.id}`;
+              const openingTerminal = busyKey === `terminal-${project.id}`;
               const tunnelProvider: ShareProvider = activeTunnel?.provider ?? "cloudflare";
               const phpVersions = phpOverview?.versions ?? [];
               const phpStatus = resolveDomainPHPStatus(project.phpVersion, phpOverview);
@@ -1088,12 +1105,13 @@ export const ProjectsView = memo(function ProjectsView({
                     {isPhpOrLaravelProject(project.framework) && (
                       <button
                         type="button"
-                        className="btn btn-sm btn-ghost"
+                        className="btn btn-sm btn-ghost btn-project-sync-env"
                         disabled={isBusy}
-                        title="Sinkronkan MAIL_* di .env proyek ke SMTP Mailpit lokal"
-                        onClick={() => void handleSyncMailEnv(project)}
+                        aria-busy={syncingEnv}
+                        title="Sinkronkan APP_URL, DB_* (buat database bila MySQL aktif), dan MAIL_* di .env proyek"
+                        onClick={() => void handleSyncFullEnv(project)}
                       >
-                        {busyKey === `mail-env-${project.id}` ? "Syncing..." : "Sync .env Mail"}
+                        {syncingEnv ? "Syncing..." : "Sync Full .env"}
                       </button>
                     )}
                     <button
@@ -1109,14 +1127,12 @@ export const ProjectsView = memo(function ProjectsView({
                     </button>
                     <button
                       type="button"
-                      className="btn btn-sm btn-ghost btn-icon-compact"
-                      title="Buka Terminal di Folder Proyek"
+                      className="btn btn-sm btn-ghost btn-project-terminal"
+                      disabled={isBusy}
+                      aria-busy={openingTerminal}
+                      title="Buka PowerShell terisolasi di folder proyek dengan versi PHP proyek"
                       aria-label={`Buka Terminal untuk ${project.domain}`}
-                      onClick={() =>
-                        havenampApi
-                          .OpenProjectTerminal(project.rootPath)
-                          .catch((err) => onNotify("err", formatError(err)))
-                      }
+                      onClick={() => void handleOpenProjectTerminal(project)}
                     >
                       <svg
                         width="14"
@@ -1133,6 +1149,7 @@ export const ProjectsView = memo(function ProjectsView({
                         <path d="M4.5 6.2 6.8 8 4.5 9.8" />
                         <path d="M8.5 10h3" />
                       </svg>
+                      <span>{openingTerminal ? "Opening..." : "Terminal"}</span>
                     </button>
                     <button
                       type="button"

@@ -135,7 +135,7 @@ interface WailsAppBindings {
   ClearLog(sourceId: string): Promise<void>;
   InspectCorePorts(): Promise<PortStatus[]>;
   FreeConflictingPort(port: number): Promise<void>;
-  OpenProjectTerminal(projectPath: string): Promise<void>;
+  OpenProjectTerminal(projectId: string): Promise<ActionResult>;
   OpenProjectInVSCode(projectPath: string): Promise<void>;
   GetPHPQuickConfig(): Promise<PHPQuickConfig>;
   UpdatePHPQuickConfig(input: PHPQuickConfig): Promise<PHPQuickConfig>;
@@ -166,6 +166,7 @@ interface WailsAppBindings {
   OpenMailpit(recipientFilter: string): Promise<ActionResult>;
   ClearMailpitInbox(): Promise<ActionResult>;
   SyncProjectMailEnv(projectId: string): Promise<ActionResult>;
+  SyncProjectFullEnv(projectId: string): Promise<ActionResult>;
 }
 
 interface WailsRuntime {
@@ -742,6 +743,36 @@ export async function syncProjectMailEnv(projectId: string): Promise<ActionResul
   if (typeof fn !== "function") {
     throw new Error(
       "Runtime Wails belum siap untuk menyinkronkan konfigurasi .env Mail. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(projectId);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Syncs a project's .env APP_URL, DB_* (auto-creating DB if MySQL runs), and MAIL_* keys. */
+export async function syncProjectFullEnv(projectId: string): Promise<ActionResult> {
+  const fn = typeof window !== "undefined" ? window.go?.main?.App?.SyncProjectFullEnv : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk menyinkronkan Full .env proyek. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(projectId);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Opens an isolated PowerShell terminal at the project root with its PHP version prepended to session PATH. */
+export async function openProjectTerminal(projectId: string): Promise<ActionResult> {
+  const fn = typeof window !== "undefined" ? window.go?.main?.App?.OpenProjectTerminal : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk membuka Terminal proyek. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
     );
   }
   try {
