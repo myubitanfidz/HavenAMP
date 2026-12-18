@@ -10,15 +10,18 @@ import {
 import {
   formatError,
   getPHPVersions,
+  getProjectQueueStatuses,
   havenampApi,
   openProjectTerminal,
   setDomainPHPVersion,
   subscribeWailsEvent,
   syncProjectFullEnv,
+  toggleProjectQueueWorker,
 } from "../lib/wailsBridge";
 import type {
   CreateProjectResult,
   Project,
+  ProjectQueueStatus,
   SSLStatus,
   ShareDownloadProgress,
   ShareProvider,
@@ -116,6 +119,7 @@ export const ProjectsView = memo(function ProjectsView({
   const [ngrokTokenDirty, setNgrokTokenDirty] = useState(false);
   const [ngrokTokenError, setNgrokTokenError] = useState<string | null>(null);
   const [phpOverview, setPhpOverview] = useState<PHPVersionsOverview | null>(null);
+  const [queueStatuses, setQueueStatuses] = useState<Record<string, ProjectQueueStatus>>({});
   const ngrokTokenInputRef = useRef<HTMLInputElement | null>(null);
   const ngrokTokenId = useId();
 
@@ -127,9 +131,18 @@ export const ProjectsView = memo(function ProjectsView({
     }
   }, []);
 
+  const loadQueueStatuses = useCallback(async () => {
+    try {
+      setQueueStatuses(await getProjectQueueStatuses());
+    } catch {
+      // Non-fatal when queue status bridge is unavailable.
+    }
+  }, []);
+
   useEffect(() => {
     void loadPHPOverview();
-  }, [loadPHPOverview]);
+    void loadQueueStatuses();
+  }, [loadPHPOverview, loadQueueStatuses]);
 
   useEffect(() => {
     if (!sharedLoaded) {
@@ -374,6 +387,21 @@ export const ProjectsView = memo(function ProjectsView({
     }
   };
 
+  const handleToggleQueueWorker = async (project: Project, enabled: boolean) => {
+    setBusyKey(`queue-${project.id}`);
+    try {
+      const res = await toggleProjectQueueWorker(project.id, enabled);
+      await loadQueueStatuses();
+      const tone = res.success ? (res.warnings?.length ? "warn" : "ok") : "err";
+      onNotify(tone, res.message);
+    } catch (err) {
+      await loadQueueStatuses();
+      onNotify("err", formatError(err));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const handleStopAllShares = async () => {
     setBusyKey("stop-all-shares");
     try {
@@ -430,6 +458,7 @@ export const ProjectsView = memo(function ProjectsView({
       }
       const res = await havenampApi.RelocateProject(project.id, newFolder);
       onProjectsChange(res.projects);
+      await loadQueueStatuses();
       onNotify(
         res.warning ? "warn" : "ok",
         res.warning || `Lokasi folder ${project.domain} diperbarui.`
@@ -446,6 +475,7 @@ export const ProjectsView = memo(function ProjectsView({
     try {
       const res = await havenampApi.RemoveProject(project.id);
       onProjectsChange(res.projects);
+      await loadQueueStatuses();
       await onRefreshDashboard();
       onNotify(
         res.warning ? "warn" : "ok",
@@ -482,6 +512,7 @@ export const ProjectsView = memo(function ProjectsView({
       const res = await setDomainPHPVersion(project.id, nextVersionId);
       onProjectsChange(res.projects);
       setPhpOverview(res.overview);
+      await loadQueueStatuses();
       await onRefreshDashboard();
       onNotify("ok", res.message);
     } catch (err) {
@@ -974,6 +1005,11 @@ export const ProjectsView = memo(function ProjectsView({
               const changingPHP = busyKey === `php-${project.id}`;
               const syncingEnv = busyKey === `full-env-${project.id}`;
               const openingTerminal = busyKey === `terminal-${project.id}`;
+              const togglingQueue = busyKey === `queue-${project.id}`;
+              const queueStatus = queueStatuses[project.id];
+              const queueRunning = Boolean(queueStatus?.running);
+              const showQueueControl =
+                project.framework === "laravel" || queueRunning || Boolean(queueStatus?.lastError);
               const tunnelProvider: ShareProvider = activeTunnel?.provider ?? "cloudflare";
               const phpVersions = phpOverview?.versions ?? [];
               const phpStatus = resolveDomainPHPStatus(project.phpVersion, phpOverview);
@@ -1114,6 +1150,41 @@ export const ProjectsView = memo(function ProjectsView({
                         {syncingEnv ? "Syncing..." : "Sync Full .env"}
                       </button>
                     )}
+                    {showQueueControl && (
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={queueRunning}
+                        aria-busy={togglingQueue}
+                        aria-label={`Sakelar Queue Worker untuk ${project.domain}`}
+                        className={`btn btn-sm btn-ghost btn-project-queue ${
+                          queueRunning ? "btn-project-queue-running" : ""
+                        }`}
+                        disabled={isBusy}
+                        title={
+                          queueRunning
+                            ? `Queue Worker aktif (PID ${queueStatus?.pid ?? "-"}, ${
+                                queueStatus?.phpVersion ?? "PHP"
+                              }). Klik untuk menghentikan.`
+                            : "Jalankan php artisan queue:work on-demand di bawah Windows Job Object"
+                        }
+                        onClick={() => void handleToggleQueueWorker(project, !queueRunning)}
+                      >
+                        <span className="btn-project-queue-left">
+                          <span className={`dot ${queueRunning ? "dot-ok" : "dot-off"}`} />
+                          <span>Queue Worker</span>
+                        </span>
+                        <span className="queue-state-label mono">
+                          {togglingQueue
+                            ? queueRunning
+                              ? "Stopping..."
+                              : "Starting..."
+                            : queueRunning
+                              ? "Running"
+                              : "Stopped"}
+                        </span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn btn-sm btn-ghost"
@@ -1195,6 +1266,12 @@ export const ProjectsView = memo(function ProjectsView({
                       Remove
                     </button>
                   </div>
+
+                  {!queueRunning && queueStatus?.lastError && (
+                    <div className="project-queue-error mono" role="status">
+                      <strong>Queue Worker berhenti:</strong> {queueStatus.lastError}
+                    </div>
+                  )}
 
                   {activeTunnel && (
                     <div className="tunnel-box">

@@ -400,3 +400,11 @@ export interface CreateProjectResult {
   nginxReloaded: boolean;
   warnings?: string[];
 }
+
+export interface ProjectQueueStatus {
+  running: boolean;
+  pid?: number;
+  phpVersion?: string;
+  startedAt?: string;
+  lastError?: string;
+}

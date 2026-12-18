@@ -37,6 +37,7 @@ import type {
   PortConflictInfo,
   PortStatus,
   Project,
+  ProjectQueueStatus,
   ProjectSyncResult,
   SSLStatus,
   SettingsPayload,
@@ -167,6 +168,8 @@ interface WailsAppBindings {
   ClearMailpitInbox(): Promise<ActionResult>;
   SyncProjectMailEnv(projectId: string): Promise<ActionResult>;
   SyncProjectFullEnv(projectId: string): Promise<ActionResult>;
+  GetProjectQueueStatuses(): Promise<Record<string, ProjectQueueStatus>>;
+  ToggleProjectQueueWorker(projectId: string, enabled: boolean): Promise<ActionResult>;
 }
 
 interface WailsRuntime {
@@ -777,6 +780,40 @@ export async function openProjectTerminal(projectId: string): Promise<ActionResu
   }
   try {
     return await fn(projectId);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Fetches on-demand Laravel queue worker runtime statuses keyed by project ID. */
+export async function getProjectQueueStatuses(): Promise<Record<string, ProjectQueueStatus>> {
+  const fn =
+    typeof window !== "undefined" ? window.go?.main?.App?.GetProjectQueueStatuses : undefined;
+  if (typeof fn !== "function") {
+    return {};
+  }
+  try {
+    const res = await fn();
+    return res && typeof res === "object" ? res : {};
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Starts or stops an isolated Laravel queue:work worker under a Windows Job Object. */
+export async function toggleProjectQueueWorker(
+  projectId: string,
+  enabled: boolean
+): Promise<ActionResult> {
+  const fn =
+    typeof window !== "undefined" ? window.go?.main?.App?.ToggleProjectQueueWorker : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk mengatur Queue Worker proyek. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(projectId, enabled);
   } catch (err) {
     throw new Error(formatError(err));
   }
