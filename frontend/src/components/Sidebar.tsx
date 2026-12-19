@@ -20,6 +20,7 @@ const NAV_ITEMS: Array<{ id: NavPage; label: string }> = [
   { id: "projects", label: "Projects" },
   { id: "database", label: "Database" },
   { id: "mailpit", label: "Local Mailpit" },
+  { id: "devices", label: "Devices" },
   { id: "logs", label: "Logs & Ports" },
   { id: "diagnostics", label: "Diagnostik" },
   { id: "settings", label: "Settings" },
@@ -97,7 +98,23 @@ export const Sidebar = memo(function Sidebar({
                 onClick={() => onSelect(item.id)}
               >
                 <span className="nav-item-label">
-                  {item.id === "diagnostics" ? (
+                  {item.id === "devices" ? (
+                    <svg
+                      className="nav-item-icon"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <rect x="6" y="2" width="12" height="20" rx="2.5" />
+                      <line x1="12" y1="18" x2="12.01" y2="18" />
+                    </svg>
+                  ) : item.id === "diagnostics" ? (
                     <svg
                       className="nav-item-icon"
                       width="15"

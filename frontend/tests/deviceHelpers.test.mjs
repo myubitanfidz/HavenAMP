@@ -1,0 +1,266 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  formatDevicesSummary,
+  getConnectionBadge,
+  getDeviceHint,
+  getDeviceStatusBadge,
+  partitionMobileDevices,
+  validatePairingCode,
+  validateWirelessAddress,
+} from "../src/lib/deviceHelpers.ts";
+
+test("validateWirelessAddress accepts valid IPv4, hostname, and bracketed IPv6 addresses", () => {
+  assert.deepEqual(validateWirelessAddress("192.168.1.50:5555"), {
+    valid: true,
+    normalized: "192.168.1.50:5555",
+    error: "",
+  });
+  assert.deepEqual(validateWirelessAddress("  10.0.0.2:37123  "), {
+    valid: true,
+    normalized: "10.0.0.2:37123",
+    error: "",
+  });
+  assert.deepEqual(validateWirelessAddress("pixel-7.local:5555"), {
+    valid: true,
+    normalized: "pixel-7.local:5555",
+    error: "",
+  });
+  assert.deepEqual(validateWirelessAddress("[::1]:5555"), {
+    valid: true,
+    normalized: "[::1]:5555",
+    error: "",
+  });
+  assert.deepEqual(validateWirelessAddress("[fe80::1]:4242"), {
+    valid: true,
+    normalized: "[fe80::1]:4242",
+    error: "",
+  });
+  assert.deepEqual(validateWirelessAddress("192.168.1.1:65535"), {
+    valid: true,
+    normalized: "192.168.1.1:65535",
+    error: "",
+  });
+});
+
+test("validateWirelessAddress rejects empty, injection, control chars, bad host, and invalid ports", () => {
+  const invalidCases = [
+    "",
+    "   ",
+    "-s 192.168.1.50:5555",
+    "-connect:5555",
+    "192.168.1.50",
+    "192.168.1.50:",
+    "192.168.1.50:0",
+    "192.168.1.50:65536",
+    "192.168.1.50:-5555",
+    "192.168.1.50:+5555",
+    "192.168.1.50:05555",
+    "192.168.1.50:abc",
+    "192.168.1.50:5555 extra",
+    "192.168.1.50:5555\n",
+    "192.168.1.50\u0000:5555",
+    "999.168.1.1:5555",
+    "192.168.1:5555",
+    ".example.com:5555",
+    "example.com.:5555",
+    "example..com:5555",
+    "bad-.example.com:5555",
+    "::1:5555",
+    "[::1]",
+    "[::1]5555",
+    "[not-ipv6]:5555",
+    "[1::2::3]:5555",
+    ":5555",
+  ];
+  for (const input of invalidCases) {
+    const res = validateWirelessAddress(input);
+    assert.equal(res.valid, false, `expected invalid for ${JSON.stringify(input)}`);
+    assert.ok(res.error.length > 0, `expected error message for ${JSON.stringify(input)}`);
+  }
+});
+
+test("validatePairingCode accepts exact 6 ASCII digits and rejects everything else", () => {
+  assert.deepEqual(validatePairingCode("123456"), {
+    valid: true,
+    normalized: "123456",
+    error: "",
+  });
+  assert.deepEqual(validatePairingCode("  004829  "), {
+    valid: true,
+    normalized: "004829",
+    error: "",
+  });
+  for (const bad of ["", "12345", "1234567", "12ab56", "123-456", "12 345", "١٢٣٤٥٦"]) {
+    const res = validatePairingCode(bad);
+    assert.equal(res.valid, false, `expected invalid pairing code for ${JSON.stringify(bad)}`);
+    assert.ok(res.error.length > 0);
+  }
+});
+
+test("status and connection badge helpers map states cleanly", () => {
+  assert.deepEqual(getDeviceStatusBadge("device"), { label: "Online", tone: "ok" });
+  assert.deepEqual(getDeviceStatusBadge("unauthorized"), { label: "Unauthorized", tone: "warn" });
+  assert.deepEqual(getDeviceStatusBadge("offline"), { label: "Offline", tone: "err" });
+  assert.deepEqual(getDeviceStatusBadge("stopped"), { label: "Stopped", tone: "muted" });
+  assert.deepEqual(getDeviceStatusBadge("recovery"), { label: "recovery", tone: "muted" });
+  assert.deepEqual(getDeviceStatusBadge(""), { label: "Unknown", tone: "muted" });
+
+  assert.deepEqual(getConnectionBadge("usb"), { label: "USB", tone: "accent" });
+  assert.deepEqual(getConnectionBadge("wifi"), { label: "Wi-Fi", tone: "ok" });
+  assert.deepEqual(getConnectionBadge("avd"), { label: "AVD", tone: "muted" });
+});
+
+test("getDeviceHint provides actionable guidance for unauthorized and offline states", () => {
+  const unauth = getDeviceHint({ state: "unauthorized", connection: "usb" });
+  assert.match(unauth, /USB Debugging/i);
+
+  const offlineUsb = getDeviceHint({ state: "offline", connection: "usb" });
+  assert.match(offlineUsb, /kabel|USB|ADB/i);
+
+  const offlineWifi = getDeviceHint({ state: "offline", connection: "wifi" });
+  assert.match(offlineWifi, /Wi-Fi/i);
+
+  assert.equal(getDeviceHint({ state: "device", connection: "usb" }), "");
+  assert.equal(getDeviceHint({ state: "stopped", connection: "avd" }), "");
+});
+
+test("partitionMobileDevices splits stopped AVDs from active/connected entries", () => {
+  const devices = [
+    {
+      id: "usb-1",
+      serial: "R5CT123",
+      name: "Galaxy S23",
+      connection: "usb",
+      state: "device",
+      running: true,
+      isActive: true,
+    },
+    {
+      id: "avd-running",
+      serial: "emulator-5554",
+      name: "Pixel 7",
+      avdName: "Pixel_7",
+      connection: "avd",
+      state: "device",
+      running: true,
+      isActive: false,
+    },
+    {
+      id: "avd-stopped",
+      serial: "",
+      name: "Pixel 8",
+      avdName: "Pixel_8",
+      connection: "avd",
+      state: "stopped",
+      running: false,
+      isActive: false,
+    },
+    {
+      id: "wifi-unauth",
+      serial: "192.168.1.50:5555",
+      name: "Pixel WiFi",
+      connection: "wifi",
+      state: "unauthorized",
+      running: true,
+      isActive: false,
+    },
+  ];
+
+  const result = partitionMobileDevices(devices);
+  assert.deepEqual(
+    result.active.map((d) => d.id),
+    ["usb-1", "avd-running", "wifi-unauth"]
+  );
+  assert.deepEqual(
+    result.stoppedAvds.map((d) => d.id),
+    ["avd-stopped"]
+  );
+});
+
+test("formatDevicesSummary handles null, missing tools, empty, and mixed device lists", () => {
+  assert.equal(formatDevicesSummary(null), "Memindai perangkat dan emulator...");
+
+  assert.match(
+    formatDevicesSummary({
+      tools: {
+        adbFound: false,
+        adbPath: "",
+        emulatorFound: false,
+        emulatorPath: "",
+        scrcpyFound: false,
+        scrcpyPath: "",
+        sdkPath: "",
+      },
+      activeTargetId: "",
+      devices: [],
+      scannedAt: "",
+    }),
+    /belum terdeteksi/i
+  );
+
+  assert.equal(
+    formatDevicesSummary({
+      tools: {
+        adbFound: true,
+        adbPath: "adb",
+        emulatorFound: false,
+        emulatorPath: "",
+        scrcpyFound: false,
+        scrcpyPath: "",
+        sdkPath: "",
+      },
+      activeTargetId: "",
+      devices: [],
+      scannedAt: "2026-12-19T00:00:00Z",
+    }),
+    "Belum ada perangkat atau AVD yang terdeteksi."
+  );
+
+  assert.equal(
+    formatDevicesSummary({
+      tools: {
+        adbFound: true,
+        adbPath: "adb",
+        emulatorFound: true,
+        emulatorPath: "emulator",
+        scrcpyFound: true,
+        scrcpyPath: "scrcpy",
+        sdkPath: "C:\\Android\\Sdk",
+      },
+      activeTargetId: "usb-1",
+      devices: [
+        {
+          id: "usb-1",
+          serial: "R5CT123",
+          name: "Galaxy S23",
+          connection: "usb",
+          state: "device",
+          running: true,
+          isActive: true,
+        },
+        {
+          id: "wifi-2",
+          serial: "192.168.1.9:5555",
+          name: "Phone 2",
+          connection: "wifi",
+          state: "unauthorized",
+          running: true,
+          isActive: false,
+        },
+        {
+          id: "avd-1",
+          serial: "",
+          name: "Pixel 8",
+          avdName: "Pixel_8",
+          connection: "avd",
+          state: "stopped",
+          running: false,
+          isActive: false,
+        },
+      ],
+      scannedAt: "2026-12-19T00:00:00Z",
+    }),
+    "1 online · 1 perlu perhatian · 1 AVD berhenti · Target: Galaxy S23"
+  );
+});

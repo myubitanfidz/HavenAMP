@@ -32,6 +32,7 @@ import type {
   LogContent,
   LogSource,
   MailpitStatus,
+  MobileDevicesState,
   ModulesState,
   PHPQuickConfig,
   PortConflictInfo,
@@ -170,6 +171,15 @@ interface WailsAppBindings {
   SyncProjectFullEnv(projectId: string): Promise<ActionResult>;
   GetProjectQueueStatuses(): Promise<Record<string, ProjectQueueStatus>>;
   ToggleProjectQueueWorker(projectId: string, enabled: boolean): Promise<ActionResult>;
+  GetMobileDevicesState(): Promise<MobileDevicesState>;
+  SetActiveMobileTarget(targetId: string): Promise<ActionResult>;
+  StartAndroidAVD(avdName: string, coldBoot: boolean): Promise<ActionResult>;
+  MirrorAndroidDevice(serial: string, screenOff: boolean): Promise<ActionResult>;
+  SwitchAndroidDeviceToWiFi(serial: string): Promise<ActionResult>;
+  ConnectWirelessAndroidDevice(address: string): Promise<ActionResult>;
+  PairWirelessAndroidDevice(address: string, code: string): Promise<ActionResult>;
+  DisconnectWirelessAndroidDevice(address: string): Promise<ActionResult>;
+  UpdateMobileToolPaths(sdkPath: string, scrcpyPath: string): Promise<ActionResult>;
 }
 
 interface WailsRuntime {
@@ -848,6 +858,181 @@ export async function duplicateDatabase(
   }
   try {
     return await fn(sourceName, targetName);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Scans connected Android devices, AVDs, and mobile CLI tools on demand via Wails IPC. */
+export async function getMobileDevicesState(): Promise<MobileDevicesState> {
+  const fn =
+    typeof window !== "undefined" ? window.go?.main?.App?.GetMobileDevicesState : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk memindai perangkat Android. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    const res = await fn();
+    const rawTools = res?.tools;
+    return {
+      tools: {
+        adbFound: Boolean(rawTools?.adbFound),
+        adbPath: typeof rawTools?.adbPath === "string" ? rawTools.adbPath : "",
+        emulatorFound: Boolean(rawTools?.emulatorFound),
+        emulatorPath: typeof rawTools?.emulatorPath === "string" ? rawTools.emulatorPath : "",
+        scrcpyFound: Boolean(rawTools?.scrcpyFound),
+        scrcpyPath: typeof rawTools?.scrcpyPath === "string" ? rawTools.scrcpyPath : "",
+        sdkPath: typeof rawTools?.sdkPath === "string" ? rawTools.sdkPath : "",
+        ...(typeof rawTools?.customSdkPath === "string"
+          ? { customSdkPath: rawTools.customSdkPath }
+          : {}),
+        ...(typeof rawTools?.customScrcpyPath === "string"
+          ? { customScrcpyPath: rawTools.customScrcpyPath }
+          : {}),
+      },
+      activeTargetId: typeof res?.activeTargetId === "string" ? res.activeTargetId : "",
+      devices: Array.isArray(res?.devices) ? res.devices : [],
+      scannedAt: typeof res?.scannedAt === "string" ? res.scannedAt : "",
+      ...(typeof res?.scanError === "string" && res.scanError ? { scanError: res.scanError } : {}),
+    };
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Persists the active mobile target ID (or clears it when targetId is empty). */
+export async function setActiveMobileTarget(targetId: string): Promise<ActionResult> {
+  const fn =
+    typeof window !== "undefined" ? window.go?.main?.App?.SetActiveMobileTarget : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk menetapkan target perangkat aktif. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(targetId);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Launches a detached Android Virtual Device window (optionally with cold boot). */
+export async function startAndroidAvd(avdName: string, coldBoot: boolean): Promise<ActionResult> {
+  const fn = typeof window !== "undefined" ? window.go?.main?.App?.StartAndroidAVD : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk menjalankan emulator Android. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(avdName, coldBoot);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Opens a detached scrcpy mirror window for a connected Android device. */
+export async function mirrorAndroidDevice(
+  serial: string,
+  screenOff: boolean
+): Promise<ActionResult> {
+  const fn = typeof window !== "undefined" ? window.go?.main?.App?.MirrorAndroidDevice : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk membuka mirroring layar perangkat. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(serial, screenOff);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Switches a USB-connected Android device to wireless TCP/IP ADB mode. */
+export async function switchAndroidDeviceToWifi(serial: string): Promise<ActionResult> {
+  const fn =
+    typeof window !== "undefined" ? window.go?.main?.App?.SwitchAndroidDeviceToWiFi : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk beralih ke Wi-Fi ADB. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(serial);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Connects to a wireless Android device via ADB TCP/IP address (IP:Port). */
+export async function connectWirelessAndroidDevice(address: string): Promise<ActionResult> {
+  const fn =
+    typeof window !== "undefined" ? window.go?.main?.App?.ConnectWirelessAndroidDevice : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk menyambungkan perangkat Wi-Fi ADB. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(address);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Pairs an Android 11+ device over Wireless Debugging using IP:Port and a 6-digit code. */
+export async function pairWirelessAndroidDevice(
+  address: string,
+  code: string
+): Promise<ActionResult> {
+  const fn =
+    typeof window !== "undefined" ? window.go?.main?.App?.PairWirelessAndroidDevice : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk melakukan pairing Wi-Fi ADB. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(address, code);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Disconnects a wireless ADB device by serial/address. */
+export async function disconnectWirelessAndroidDevice(address: string): Promise<ActionResult> {
+  const fn =
+    typeof window !== "undefined"
+      ? window.go?.main?.App?.DisconnectWirelessAndroidDevice
+      : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk memutuskan perangkat Wi-Fi ADB. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(address);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+/** Saves custom Android SDK and scrcpy path overrides (empty string resets to auto-detect). */
+export async function updateMobileToolPaths(
+  sdkPath: string,
+  scrcpyPath: string
+): Promise<ActionResult> {
+  const fn =
+    typeof window !== "undefined" ? window.go?.main?.App?.UpdateMobileToolPaths : undefined;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "Runtime Wails belum siap untuk menyimpan path Android SDK / scrcpy. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+    );
+  }
+  try {
+    return await fn(sdkPath, scrcpyPath);
   } catch (err) {
     throw new Error(formatError(err));
   }

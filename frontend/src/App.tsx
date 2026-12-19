@@ -36,6 +36,9 @@ const DatabaseView = lazy(() =>
 const MailpitView = lazy(() =>
   import("./views/MailpitView").then((m) => ({ default: m.MailpitView }))
 );
+const DevicesView = lazy(() =>
+  import("./views/DevicesView").then((m) => ({ default: m.DevicesView }))
+);
 const LogsPortsView = lazy(() =>
   import("./views/LogsPortsView").then((m) => ({ default: m.LogsPortsView }))
 );
@@ -415,6 +418,9 @@ export default function App() {
                   onRefreshDashboard={refreshDashboard}
                   onNotify={notify}
                 />
+              )}
+              {page === "devices" && (
+                <DevicesView onNotify={notify} onRefreshDashboard={refreshDashboard} />
               )}
               {page === "logs" && (
                 <LogsPortsView onNotify={notify} windowVisible={isWindowActive} />

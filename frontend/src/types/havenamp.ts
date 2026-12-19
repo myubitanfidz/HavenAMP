@@ -1,4 +1,4 @@
-export type NavPage = "home" | "projects" | "database" | "mailpit" | "logs" | "diagnostics" | "settings";
+export type NavPage = "home" | "projects" | "database" | "mailpit" | "devices" | "logs" | "diagnostics" | "settings";
 
 export type MailpitStorageMode = "persistent" | "ephemeral";
 
@@ -32,6 +32,9 @@ export interface AppConfig {
   mailpitHttpPort?: number;
   mailpitStorageMode?: "persistent" | "ephemeral" | string;
   mailpitMaxMessages?: number;
+  activeMobileTarget?: string;
+  androidSdkPath?: string;
+  scrcpyPath?: string;
 }
 
 export interface SettingsPayload {
@@ -407,4 +410,39 @@ export interface ProjectQueueStatus {
   phpVersion?: string;
   startedAt?: string;
   lastError?: string;
+}
+
+export type MobileConnectionType = "usb" | "wifi" | "avd";
+export type MobileDeviceState = "device" | "offline" | "unauthorized" | "stopped" | string;
+
+export interface MobileToolStatus {
+  adbFound: boolean;
+  adbPath: string;
+  emulatorFound: boolean;
+  emulatorPath: string;
+  scrcpyFound: boolean;
+  scrcpyPath: string;
+  sdkPath: string;
+  customSdkPath?: string;
+  customScrcpyPath?: string;
+}
+
+export interface MobileDevice {
+  id: string;
+  serial: string;
+  name: string;
+  model?: string;
+  avdName?: string;
+  connection: MobileConnectionType;
+  state: MobileDeviceState;
+  running: boolean;
+  isActive: boolean;
+}
+
+export interface MobileDevicesState {
+  tools: MobileToolStatus;
+  activeTargetId: string;
+  devices: MobileDevice[];
+  scannedAt: string;
+  scanError?: string;
 }
