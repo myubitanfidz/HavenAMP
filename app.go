@@ -57,6 +57,7 @@ type ActionResult struct {
     Success  bool     `json:"success"`
     Message  string   `json:"message"`
     Warnings []string `json:"warnings,omitempty"`
+    Data     string   `json:"data,omitempty"`
 }
 
 // App adalah objek utama yang metode publiknya diekspos oleh Wails ke frontend React.
@@ -70,6 +71,7 @@ type App struct {
     appearanceMu        sync.Mutex   // menserialisasi mutasi berkas latar dan settings tampilan
     bgDialogOpen        atomic.Bool
     dbRestoreDialogOpen atomic.Bool
+    apkDialogOpen       atomic.Bool
     runtimeRoot     string
     trayIconData    []byte
     paths           drivers.RuntimePaths
@@ -114,6 +116,7 @@ type App struct {
     phpExtRunner        runtimecontrol.CommandRunner
     pickBgMediaFn       func(ctx context.Context) (string, error)
     pickDBRestoreFileFn func(ctx context.Context, targetDB string) (string, error)
+    pickAPKFileFn       func(ctx context.Context, defaultDir string) (string, error)
     dbBackupRunningFn   func() bool
     installMailpitFn    func(ctx context.Context, destBinaryPath string, opts installer.MailpitInstallOptions) (installer.MailpitInstallResult, error)
     selectMailpitFileFn func(title string) (string, error)
@@ -129,6 +132,9 @@ type App struct {
     startQueueWorkerFn  func(spec queueWorkerSpec) (queueWorkerProcess, error)
     createMu            sync.Mutex
     createCancel        context.CancelFunc
+    mobileBuildMu       sync.Mutex
+    mobileBuildCancels  map[string]context.CancelFunc
+    mobileBuildStatus   map[string]drivers.MobileBuildStatus
 }
 
 // NewApp membuat instance App dengan deteksi otomatis direktori runtime portabel.
@@ -389,6 +395,7 @@ func (a *App) trimUIWorkingSetAsync() bool {
 func (a *App) shutdown(ctx context.Context) {
     a.quitting.Store(true)
     a.CancelProjectCreate()
+    a.cancelAllMobileBuilds()
 
     a.stateMu.Lock()
     tray := a.tray

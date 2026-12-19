@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -200,5 +201,258 @@ func TestAppMobileBindingsLifecycle(t *testing.T) {
 	}
 	if st := app.GetMobileDevicesState(); !st.Tools.ScrcpyFound || st.Tools.ScrcpyPath != filepath.Clean(tmpScrcpy) {
 		t.Fatalf("expected custom scrcpy detected, got %+v", st.Tools)
+	}
+}
+
+func TestAppMobileProjectBindingsAndLifecycle(t *testing.T) {
+	app, runner, _ := newTestMobileApp(t)
+
+	// Create an android-gradle project with a detected debug APK.
+	projDir := filepath.Join(t.TempDir(), "MyAndroidApp")
+	if err := os.MkdirAll(filepath.Join(projDir, "app", "build", "outputs", "apk", "debug"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "gradlew.bat"), []byte("@echo off\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "app", "build.gradle.kts"), []byte(`android { defaultConfig { applicationId = "com.haven.demo" } }`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	apkPath := filepath.Join(projDir, "app", "build", "outputs", "apk", "debug", "app-debug.apk")
+	if err := os.WriteFile(apkPath, []byte("apk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	proj, err := app.registry.Add(projDir, "demo-mobile.test")
+	if err != nil {
+		t.Fatalf("registry.Add: %v", err)
+	}
+
+	// GetProjectMobileInfos detects mobile project metadata.
+	infos := app.GetProjectMobileInfos()
+	info, ok := infos[proj.ID]
+	if !ok || !info.IsMobile || info.ProjectType != "android-gradle" || info.ApplicationID != "com.haven.demo" || info.DetectedAPKPath != filepath.Clean(apkPath) {
+		t.Fatalf("unexpected mobile info: %+v", infos)
+	}
+
+	var mu sync.Mutex
+	deviceOnline := true
+	pkgInstalled := false
+	var reverseCalls []string
+	var pushCall string
+	runner.runFn = func(ctx context.Context, binary string, args ...string) (string, error) {
+		mu.Lock()
+		online := deviceOnline
+		installed := pkgInstalled
+		mu.Unlock()
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.HasSuffix(binary, "adb.exe") && joined == "devices -l":
+			if !online {
+				return "List of devices attached\nUSB123 offline\n", nil
+			}
+			return "List of devices attached\nUSB123 device model:Pixel_7\n", nil
+		case strings.HasSuffix(binary, "emulator.exe") && joined == "-list-avds":
+			return "", nil
+		case strings.HasSuffix(binary, "adb.exe") && joined == "-s USB123 shell pm list packages com.haven.demo":
+			if installed {
+				return "package:com.haven.demo\n", nil
+			}
+			return "package:com.haven.demo.other\n", nil
+		case strings.HasSuffix(binary, "adb.exe") && joined == "-s USB123 shell monkey -p com.haven.demo -c android.intent.category.LAUNCHER 1":
+			return "Events injected: 1", nil
+		case strings.HasSuffix(binary, "adb.exe") && strings.HasPrefix(joined, "-s USB123 install -r "):
+			return "Success", nil
+		case strings.HasSuffix(binary, "adb.exe") && strings.HasPrefix(joined, "-s USB123 reverse "):
+			mu.Lock()
+			reverseCalls = append(reverseCalls, joined)
+			mu.Unlock()
+			return "ok", nil
+		case strings.HasSuffix(binary, "adb.exe") && strings.HasPrefix(joined, "-s USB123 push "):
+			mu.Lock()
+			pushCall = joined
+			mu.Unlock()
+			return "1 file pushed", nil
+		}
+		return "", errors.New("unexpected call: " + binary + " " + joined)
+	}
+
+	// Invalid project ID.
+	if r := app.RunProjectOnDevice("missing", ""); r.Status != "error" {
+		t.Fatalf("expected error for missing project, got %+v", r)
+	}
+
+	// apk_missing with detectedApkPath.
+	runRes := app.RunProjectOnDevice(proj.ID, "")
+	if runRes.Status != "apk_missing" || runRes.DetectedAPKPath != filepath.Clean(apkPath) || runRes.Serial != "USB123" {
+		t.Fatalf("expected apk_missing, got %+v", runRes)
+	}
+
+	// launched when installed.
+	mu.Lock()
+	pkgInstalled = true
+	mu.Unlock()
+	runRes = app.RunProjectOnDevice(proj.ID, "USB123")
+	if runRes.Status != "launched" || runRes.ApplicationID != "com.haven.demo" {
+		t.Fatalf("expected launched, got %+v", runRes)
+	}
+
+	// Invalid serial syntax returns "error", not "device_offline".
+	if r := app.RunProjectOnDevice(proj.ID, "-bad"); r.Status != "error" {
+		t.Fatalf("expected status=error for invalid serial syntax, got %+v", r)
+	}
+
+	// device_offline when target offline.
+	mu.Lock()
+	deviceOnline = false
+	mu.Unlock()
+	runRes = app.RunProjectOnDevice(proj.ID, "USB123")
+	if runRes.Status != "device_offline" {
+		t.Fatalf("expected device_offline, got %+v", runRes)
+	}
+	mu.Lock()
+	deviceOnline = true
+	mu.Unlock()
+
+	// PickAPKFile: valid, cancel, invalid.
+	app.pickAPKFileFn = func(ctx context.Context, defaultDir string) (string, error) {
+		if filepath.Clean(defaultDir) != filepath.Clean(projDir) {
+			return "", errors.New("unexpected defaultDir: " + defaultDir)
+		}
+		return apkPath, nil
+	}
+	if res := app.PickAPKFile(proj.ID); !res.Success || res.Data != filepath.Clean(apkPath) {
+		t.Fatalf("PickAPKFile valid failed: %+v", res)
+	}
+	app.pickAPKFileFn = func(ctx context.Context, defaultDir string) (string, error) { return "", nil }
+	if res := app.PickAPKFile(proj.ID); res.Success || res.Message != "" {
+		t.Fatalf("PickAPKFile cancel unexpected: %+v", res)
+	}
+	app.pickAPKFileFn = func(ctx context.Context, defaultDir string) (string, error) { return "-bad.apk", nil }
+	if res := app.PickAPKFile(proj.ID); res.Success {
+		t.Fatalf("PickAPKFile invalid expected failure: %+v", res)
+	}
+
+	// InstallProjectAPK.
+	if res := app.InstallProjectAPK(proj.ID, "USB123", apkPath); !res.Success || res.Data != filepath.Clean(apkPath) {
+		t.Fatalf("InstallProjectAPK failed: %+v", res)
+	}
+
+	// BuildAndInstallProjectAPK success.
+	app.androidMgr.BuildCommandFn = func(ctx context.Context, workDir, binary string, args ...string) (string, error) {
+		return "BUILD SUCCESSFUL", nil
+	}
+	if res := app.BuildAndInstallProjectAPK(proj.ID, "USB123"); !res.Success || res.Data != filepath.Clean(apkPath) {
+		t.Fatalf("BuildAndInstallProjectAPK failed: %+v", res)
+	}
+	if st := app.GetProjectMobileInfos()[proj.ID].BuildStatus; st.Running || st.Stage != "idle" || st.APKPath != filepath.Clean(apkPath) {
+		t.Fatalf("unexpected post-build status: %+v", st)
+	}
+
+	// Concurrent build lock rejection + CancelProjectMobileBuild.
+	started := make(chan struct{})
+	app.androidMgr.BuildCommandFn = func(ctx context.Context, workDir, binary string, args ...string) (string, error) {
+		close(started)
+		<-ctx.Done()
+		return "canceled", ctx.Err()
+	}
+	done := make(chan ActionResult, 1)
+	go func() {
+		done <- app.BuildAndInstallProjectAPK(proj.ID, "USB123")
+	}()
+	<-started
+	if dup := app.BuildAndInstallProjectAPK(proj.ID, "USB123"); dup.Success || !strings.Contains(dup.Message, "already running") {
+		t.Fatalf("expected concurrent build rejected, got %+v", dup)
+	}
+	if cRes := app.CancelProjectMobileBuild(proj.ID); !cRes.Success {
+		t.Fatalf("CancelProjectMobileBuild failed: %+v", cRes)
+	}
+	canceledRes := <-done
+	if canceledRes.Success || !strings.Contains(strings.ToLower(canceledRes.Message), "cancel") {
+		t.Fatalf("expected canceled build result, got %+v", canceledRes)
+	}
+	if st := app.GetProjectMobileInfos()[proj.ID].BuildStatus; st.Running || st.Stage != "canceled" {
+		t.Fatalf("unexpected canceled status: %+v", st)
+	}
+
+	// cancelAllMobileBuilds (called from App.shutdown) cancels active builds.
+	started2 := make(chan struct{})
+	app.androidMgr.BuildCommandFn = func(ctx context.Context, workDir, binary string, args ...string) (string, error) {
+		close(started2)
+		<-ctx.Done()
+		return "canceled", ctx.Err()
+	}
+	done2 := make(chan ActionResult, 1)
+	go func() {
+		done2 <- app.BuildAndInstallProjectAPK(proj.ID, "USB123")
+	}()
+	<-started2
+	app.cancelAllMobileBuilds()
+	if res := <-done2; res.Success {
+		t.Fatalf("expected shutdown cancel failure, got %+v", res)
+	}
+
+	// BuildAndInstallProjectAPK preserves Data=apkPath on post-build install failure.
+	app.androidMgr.BuildCommandFn = func(ctx context.Context, workDir, binary string, args ...string) (string, error) {
+		return "BUILD SUCCESSFUL", nil
+	}
+	origRunFn := runner.runFn
+	runner.runFn = func(ctx context.Context, binary string, args ...string) (string, error) {
+		if strings.HasSuffix(binary, "adb.exe") && len(args) >= 3 && args[2] == "install" {
+			return "Failure [INSTALL_FAILED_ABORTED]", nil
+		}
+		return origRunFn(ctx, binary, args...)
+	}
+	if res := app.BuildAndInstallProjectAPK(proj.ID, "USB123"); res.Success || res.Data != filepath.Clean(apkPath) {
+		t.Fatalf("expected failed post-build install to return Data=%q, got %+v", filepath.Clean(apkPath), res)
+	}
+	runner.runFn = origRunFn
+
+	// BuildAndInstallProjectAPK rejects new builds while shutting down.
+	app.quitting.Store(true)
+	if res := app.BuildAndInstallProjectAPK(proj.ID, "USB123"); res.Success || !strings.Contains(strings.ToLower(res.Message), "shutting down") {
+		t.Fatalf("expected shutting down rejection, got %+v", res)
+	}
+	app.quitting.Store(false)
+
+	// SetupDevicePortBridge & ClearDevicePortBridge.
+	if res := app.SetupDevicePortBridge("USB123", []int{80, 443}); !res.Success {
+		t.Fatalf("SetupDevicePortBridge failed: %+v", res)
+	}
+	if res := app.SetupDevicePortBridge("USB123", []int{80, 80}); res.Success {
+		t.Fatalf("expected duplicate bridge ports rejected: %+v", res)
+	}
+	if res := app.ClearDevicePortBridge("USB123"); !res.Success {
+		t.Fatalf("ClearDevicePortBridge failed: %+v", res)
+	}
+
+	// PushRootCAToDevice: missing CA then existing CA.
+	if res := app.PushRootCAToDevice("USB123"); res.Success || !strings.Contains(res.Message, "HavenAMP Root CA not found") {
+		t.Fatalf("expected missing CA guidance error, got %+v", res)
+	}
+	caPath := app.sslMgr.RootCertPath()
+	if err := os.MkdirAll(filepath.Dir(caPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caPath, []byte("PEM"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	app.androidMgr.Stat = os.Stat
+	if res := app.PushRootCAToDevice("USB123"); !res.Success || res.Data != drivers.AndroidRootCADevicePath {
+		t.Fatalf("PushRootCAToDevice failed: %+v", res)
+	}
+
+	mu.Lock()
+	gotReverse := append([]string(nil), reverseCalls...)
+	gotPush := pushCall
+	mu.Unlock()
+	if len(gotReverse) != 3 ||
+		gotReverse[0] != "-s USB123 reverse tcp:80 tcp:80" ||
+		gotReverse[1] != "-s USB123 reverse tcp:443 tcp:443" ||
+		gotReverse[2] != "-s USB123 reverse --remove-all" {
+		t.Fatalf("unexpected reverse calls: %+v", gotReverse)
+	}
+	if !strings.HasSuffix(gotPush, " "+drivers.AndroidRootCADevicePath) {
+		t.Fatalf("unexpected push call: %q", gotPush)
 	}
 }
