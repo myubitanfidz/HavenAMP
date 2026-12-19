@@ -8,6 +8,11 @@ Lingkungan pengembangan web lokal portabel untuk Windows 11 berbasis Go, Wails v
 
 * **Manajemen Layanan Terpadu & Profil Ringan (`v1.8.1`):** Kontrol cepat Nginx, PHP-CGI, dan MySQL dengan deteksi *orphan port*, pilihan **Memory Profile** (*Balanced* vs *Low Memory*), serta opsi *Start minimized to system tray*, *Auto-start services on launch*, dan *Skip MySQL on Start All (On-demand database)*.
 * **Multi-PHP Per-Domain & Kontrol Runtime (`v1.8.1`):** Pengaturan versi PHP global maupun per-domain `.test`, validasi `nginx -t` otomatis sebelum reload (*rollback* aman), serta manajemen ekstensi `php.ini` per versi langsung dari UI.
+* **Mobile Devices & Run on Device (`v1.10.0`):**
+  * Menu **Devices** untuk deteksi on-demand `adb`, `emulator`, dan `scrcpy`, peluncuran AVD terpisah (*Start* / *Cold Boot*), mirroring layar `scrcpy`, koneksi **USB & Wi-Fi ADB** (termasuk *pairing* Android 11+ kode 6 digit), dan penetapan *Active Target* tanpa polling latar belakang (**0 MB idle**).
+  * Tombol **Run on Device** pada kartu proyek Android Gradle (`.kts`/Groovy) dan Flutter dengan pembacaan `Application ID` langsung tanpa memanggil Gradle/JVM serta pengecekan paket eksak di target device.
+  * Modal **APK Not Found on Device** menawarkan **Build & Install APK** (`gradlew.bat assembleDebug --no-daemon` atau `flutter build apk --debug`) di bawah **Windows Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) dengan tombol **Cancel Build**, atau **Install Existing APK...** (instal APK debug terdeteksi maupun pilih berkas `.apk` manual).
+  * Aksi cepat **Port Bridge (`adb reverse`)** (preset `80, 443`, port kustom `1..65535`, serta tombol *Clear*) dan **Send Root CA** untuk mendorong sertifikat Auto-SSL lokal ke `/sdcard/Download/havenamp-rootCA.crt`.
 * **Laravel Workspace Suite (`v1.10.0`):**
   * **Terminal Terisolasi per Versi PHP:** Tombol **Terminal** pada kartu proyek membuka `pwsh.exe`/`powershell.exe` langsung di folder proyek dengan direktori `php.exe` proyek (serta `composer` bila tersedia) di-prepend ke `$env:PATH` sesi tanpa mengubah *Environment Variables* global Windows.
   * **Sync Full `.env`:** Tombol satu klik untuk menyelaraskan `APP_URL`, blok `DB_*` (sekaligus `CREATE DATABASE IF NOT EXISTS` bila MySQL aktif), dan blok `MAIL_*` ke Mailpit secara aman sambil mempertahankan komentar dan kunci `.env` kustom pengguna.

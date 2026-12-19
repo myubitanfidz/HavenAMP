@@ -10,7 +10,7 @@ Stack: Go 1.27.5 + Wails v2.17.1 + React 19.1 + TypeScript 5.6 + Vite 7 (Windows
 ├── app_actions.go                   # VHost, DB, SSL, share, OpenProjectTerminal, SyncProjectFullEnv, SyncProjectMailEnv
 ├── app_appearance.go                # Custom background & panel opacity IPC
 ├── app_dbbackup.go                  # Atomic .sql.gz snapshots & safe pre-restore backup
-├── app_devices.go                   # On-demand Android devices, AVD launcher, Wi-Fi ADB, scrcpy IPC
+├── app_devices.go                   # On-demand Android devices, AVD, Wi-Fi ADB, scrcpy, Run/Build APK, Port Bridge, Root CA IPC
 ├── app_diagnostics.go               # System diagnostics & targeted self-heal IPC
 ├── app_mailpit.go                   # Local Mailpit lifecycle, status, multi-inbox + OTP extract, Open/Clear IPC
 ├── app_phpversions.go               # Multi-PHP version discovery & global/per-domain switching
@@ -30,7 +30,7 @@ Stack: Go 1.27.5 + Wails v2.17.1 + React 19.1 + TypeScript 5.6 + Vite 7 (Windows
 │   ├── db/                          # MySQL CLI wrapper (list/create/drop/import/export/streaming clone)
 │   ├── dbbackup/                    # Gzipped database snapshot & safe restore engine
 │   ├── diagnostics/                 # Diagnostic checks, system process guards & self-heal engine
-│   ├── drivers/                     # Nginx (WS map), PHP-CGI, MySQL, Mailpit, Android ADB/AVD/scrcpy, version cache
+│   ├── drivers/                     # Nginx (WS map), PHP-CGI, MySQL, Mailpit, Android ADB/AVD/scrcpy/project runner, version cache
 │   ├── installer/                   # Module ZIP extractor & SHA-256 Mailpit release installer
 │   ├── project/                     # Project scaffolding & .env MAIL_*/Laravel patching
 │   ├── runtimecontrol/              # php.ini parser, extension toggling, nginx -t validation
@@ -47,7 +47,7 @@ Stack: Go 1.27.5 + Wails v2.17.1 + React 19.1 + TypeScript 5.6 + Vite 7 (Windows
         ├── main.tsx, App.tsx        # Root shell & lazy-loaded views
         ├── lib/                     # wailsBridge.ts + pure helpers (mailpitHelpers.ts, deviceHelpers.ts, etc.)
         ├── types/                   # TypeScript IPC contracts (havenamp.ts, etc.)
-        ├── components/              # Sidebar, DiagnosticsView, PortConflictBanner, StopProcessAction, ToastHost, etc.
+        ├── components/              # Sidebar, DiagnosticsView, MobileApkModal, DevicePortBridgeForm, PortConflictBanner, ToastHost, etc.
         └── views/                   # HomeView, ProjectsView, DatabaseView, MailpitView, DevicesView, LogsPortsView, ModulesView, SettingsView
 ```
 
