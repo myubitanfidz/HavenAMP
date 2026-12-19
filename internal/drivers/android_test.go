@@ -576,3 +576,84 @@ func TestWirelessADBOperations(t *testing.T) {
 		t.Fatalf("DisconnectWirelessADB failed: %q, %v", out, err)
 	}
 }
+
+func TestReversePortsAndPushRootCA(t *testing.T) {
+	tools := MobileToolStatus{ADBFound: true, ADBPath: `C:\Sdk\platform-tools\adb.exe`}
+	tmp := t.TempDir()
+	caFile := filepath.Join(tmp, "rootCA.crt")
+	if err := os.WriteFile(caFile, []byte("PEM"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &fakeAndroidRunner{
+		runFn: func(ctx context.Context, binary string, args ...string) (string, error) {
+			if len(args) >= 4 && args[2] == "reverse" && args[3] == "tcp:443" {
+				return "", errors.New("port busy")
+			}
+			return "ok", nil
+		},
+	}
+	mgr := &AndroidManager{Runner: runner}
+
+	if err := mgr.SetupReversePorts(context.Background(), tools, "USB1", []int{80, 3306}); err != nil {
+		t.Fatalf("SetupReversePorts failed: %v", err)
+	}
+	if len(runner.runCalls) != 2 ||
+		!reflect.DeepEqual(runner.runCalls[0].args, []string{"-s", "USB1", "reverse", "tcp:80", "tcp:80"}) ||
+		!reflect.DeepEqual(runner.runCalls[1].args, []string{"-s", "USB1", "reverse", "tcp:3306", "tcp:3306"}) {
+		t.Fatalf("unexpected reverse calls: %+v", runner.runCalls)
+	}
+	runner.runCalls = nil
+	if err := mgr.SetupReversePorts(context.Background(), tools, "USB1", []int{80, 443}); err == nil || !strings.Contains(err.Error(), "tcp:443") {
+		t.Fatalf("expected port context in error, got %v", err)
+	}
+	if len(runner.runCalls) != 3 ||
+		!reflect.DeepEqual(runner.runCalls[0].args, []string{"-s", "USB1", "reverse", "tcp:80", "tcp:80"}) ||
+		!reflect.DeepEqual(runner.runCalls[1].args, []string{"-s", "USB1", "reverse", "tcp:443", "tcp:443"}) ||
+		!reflect.DeepEqual(runner.runCalls[2].args, []string{"-s", "USB1", "reverse", "--remove", "tcp:80"}) {
+		t.Fatalf("expected rollback of tcp:80 on partial failure, got %+v", runner.runCalls)
+	}
+
+	origPortErr := errors.New("port busy")
+	rbMgr := &AndroidManager{
+		Runner: &fakeAndroidRunner{
+			runFn: func(ctx context.Context, binary string, args ...string) (string, error) {
+				if len(args) >= 4 && args[2] == "reverse" && args[3] == "tcp:443" {
+					return "", origPortErr
+				}
+				if len(args) >= 5 && args[2] == "reverse" && args[3] == "--remove" && args[4] == "tcp:80" {
+					return "", errors.New("remove failed")
+				}
+				return "ok", nil
+			},
+		},
+	}
+	if err := rbMgr.SetupReversePorts(context.Background(), tools, "USB1", []int{80, 443}); err == nil || !errors.Is(err, origPortErr) || !strings.Contains(err.Error(), "rollback failed") || !strings.Contains(err.Error(), "tcp:80") {
+		t.Fatalf("expected wrapped original error with rollback failure details, got %v", err)
+	}
+
+	runner.runCalls = nil
+	if err := mgr.ClearReversePorts(context.Background(), tools, "USB1"); err != nil {
+		t.Fatalf("ClearReversePorts failed: %v", err)
+	}
+	if len(runner.runCalls) != 1 || !reflect.DeepEqual(runner.runCalls[0].args, []string{"-s", "USB1", "reverse", "--remove-all"}) {
+		t.Fatalf("unexpected clear reverse calls: %+v", runner.runCalls)
+	}
+
+	runner.runCalls = nil
+	if err := mgr.PushRootCA(context.Background(), tools, "USB1", caFile); err != nil {
+		t.Fatalf("PushRootCA failed: %v", err)
+	}
+	if len(runner.runCalls) != 1 || !reflect.DeepEqual(runner.runCalls[0].args, []string{"-s", "USB1", "push", filepath.Clean(caFile), AndroidRootCADevicePath}) {
+		t.Fatalf("unexpected PushRootCA calls: %+v", runner.runCalls)
+	}
+	if err := mgr.PushRootCA(context.Background(), tools, "USB1", filepath.Join(tmp, "missing.crt")); err == nil {
+		t.Fatal("expected missing CA error")
+	}
+	if err := mgr.PushRootCA(context.Background(), tools, "USB1", "-bad.crt"); err == nil {
+		t.Fatal("expected leading dash CA rejected")
+	}
+	if err := mgr.PushRootCA(context.Background(), tools, "USB1", tmp); err == nil {
+		t.Fatal("expected directory CA rejected")
+	}
+}

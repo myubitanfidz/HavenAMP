@@ -27,6 +27,7 @@ const (
 	adbWiFiPort                      = "5555"
 	adbTLSConnectSuffix              = "_adb-tls-connect._tcp"
 	wingetScrcpyInstallHint          = "winget install Genymobile.scrcpy"
+	AndroidRootCADevicePath          = "/sdcard/Download/havenamp-rootCA.crt"
 )
 
 var (
@@ -98,8 +99,12 @@ func (defaultAndroidRunner) Run(ctx context.Context, binary string, args ...stri
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	runCtx, cancel := context.WithTimeout(ctx, androidCmdTimeout)
-	defer cancel()
+	runCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(ctx, androidCmdTimeout)
+		defer cancel()
+	}
 	return runHiddenCommand(runCtx, "", binary, args...)
 }
 
@@ -120,12 +125,13 @@ func (defaultAndroidRunner) StartDetached(binary string, args ...string) error {
 
 // AndroidManager coordinates Android SDK tool discovery, ADB commands, AVDs, and scrcpy.
 type AndroidManager struct {
-	Runner   AndroidRunner
-	Getenv   func(string) string
-	LookPath func(string) (string, error)
-	Stat     func(string) (os.FileInfo, error)
-	Glob     func(string) ([]string, error)
-	Now      func() time.Time
+	Runner         AndroidRunner
+	BuildCommandFn func(ctx context.Context, workDir, binary string, args ...string) (string, error)
+	Getenv         func(string) string
+	LookPath       func(string) (string, error)
+	Stat           func(string) (os.FileInfo, error)
+	Glob           func(string) ([]string, error)
+	Now            func() time.Time
 }
 
 // NewAndroidManager creates an AndroidManager configured with Windows defaults.
@@ -207,6 +213,37 @@ func hasControlOrWhitespace(s string) bool {
 
 func isSafePathInput(s string) bool {
 	return s != "" && !hasControlChar(s) && !strings.HasPrefix(s, "-")
+}
+
+func validateRegularFilePath(raw, label, requiredExt string, statFn func(string) (os.FileInfo, error)) (string, error) {
+	if hasControlChar(raw) {
+		return "", fmt.Errorf("%s contains invalid control characters", label)
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", fmt.Errorf("%s cannot be empty", label)
+	}
+	if strings.HasPrefix(s, "-") {
+		return "", fmt.Errorf("%s cannot start with '-'", label)
+	}
+	cleaned := filepath.Clean(s)
+	if strings.HasPrefix(cleaned, "-") {
+		return "", fmt.Errorf("%s cannot start with '-'", label)
+	}
+	if requiredExt != "" && !strings.EqualFold(filepath.Ext(cleaned), requiredExt) {
+		return "", fmt.Errorf("%s %q must end with %s", label, cleaned, requiredExt)
+	}
+	if statFn == nil {
+		statFn = os.Stat
+	}
+	info, err := statFn(cleaned)
+	if err != nil {
+		return "", fmt.Errorf("stat %s %q: %w", label, cleaned, err)
+	}
+	if info.IsDir() || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s %q is not a regular file", label, cleaned)
+	}
+	return cleaned, nil
 }
 
 // ValidateAVDName validates an Android Virtual Device name against injection and invalid chars.
@@ -1019,4 +1056,82 @@ func (m *AndroidManager) DisconnectWirelessADB(ctx context.Context, tools Mobile
 		return "", wrapADBErr("adb disconnect "+validAddr, out, err)
 	}
 	return out, nil
+}
+
+// SetupReversePorts forwards each local TCP port from the Android device back to the host via adb reverse.
+func (m *AndroidManager) SetupReversePorts(ctx context.Context, tools MobileToolStatus, serial string, ports []int) error {
+	validSerial, err := ValidateADBSerial(serial)
+	if err != nil {
+		return err
+	}
+	validPorts, err := ValidateBridgePorts(ports)
+	if err != nil {
+		return err
+	}
+	if err := requireADB(tools); err != nil {
+		return err
+	}
+	applied := make([]int, 0, len(validPorts))
+	for _, port := range validPorts {
+		spec := fmt.Sprintf("tcp:%d", port)
+		out, err := m.runner().Run(ctx, tools.ADBPath, "-s", validSerial, "reverse", spec, spec)
+		if err != nil {
+			origErr := wrapADBErr(fmt.Sprintf("adb reverse tcp:%d on %s", port, validSerial), out, err)
+			rbCtx := ctx
+			if ctx != nil && ctx.Err() != nil {
+				var rbCancel context.CancelFunc
+				rbCtx, rbCancel = context.WithTimeout(context.WithoutCancel(ctx), androidCmdTimeout)
+				defer rbCancel()
+			}
+			var rollbackErrs []string
+			for i := len(applied) - 1; i >= 0; i-- {
+				prevSpec := fmt.Sprintf("tcp:%d", applied[i])
+				if _, rbErr := m.runner().Run(rbCtx, tools.ADBPath, "-s", validSerial, "reverse", "--remove", prevSpec); rbErr != nil {
+					rollbackErrs = append(rollbackErrs, fmt.Sprintf("%s: %v", prevSpec, rbErr))
+				}
+			}
+			if len(rollbackErrs) > 0 {
+				return fmt.Errorf("%w (rollback failed for %s)", origErr, strings.Join(rollbackErrs, ", "))
+			}
+			return origErr
+		}
+		applied = append(applied, port)
+	}
+	return nil
+}
+
+// ClearReversePorts removes all active adb reverse mappings on the target device.
+func (m *AndroidManager) ClearReversePorts(ctx context.Context, tools MobileToolStatus, serial string) error {
+	validSerial, err := ValidateADBSerial(serial)
+	if err != nil {
+		return err
+	}
+	if err := requireADB(tools); err != nil {
+		return err
+	}
+	out, err := m.runner().Run(ctx, tools.ADBPath, "-s", validSerial, "reverse", "--remove-all")
+	if err != nil {
+		return wrapADBErr("adb reverse --remove-all", out, err)
+	}
+	return nil
+}
+
+// PushRootCA pushes the HavenAMP Root CA certificate to /sdcard/Download/havenamp-rootCA.crt.
+func (m *AndroidManager) PushRootCA(ctx context.Context, tools MobileToolStatus, serial string, caPath string) error {
+	validSerial, err := ValidateADBSerial(serial)
+	if err != nil {
+		return err
+	}
+	if err := requireADB(tools); err != nil {
+		return err
+	}
+	cleaned, err := validateRegularFilePath(caPath, "Root CA path", "", m.stat)
+	if err != nil {
+		return err
+	}
+	out, err := m.runner().Run(ctx, tools.ADBPath, "-s", validSerial, "push", cleaned, AndroidRootCADevicePath)
+	if err != nil {
+		return wrapADBErr("adb push Root CA", out, err)
+	}
+	return nil
 }
