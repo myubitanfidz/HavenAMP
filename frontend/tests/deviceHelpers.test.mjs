@@ -2,10 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   formatDevicesSummary,
+  formatMobileProjectTypeLabel,
+  formatRunOnDeviceLabel,
   getConnectionBadge,
   getDeviceHint,
   getDeviceStatusBadge,
+  parseBridgePortsInput,
   partitionMobileDevices,
+  resolveActiveOnlineTarget,
+  resolveActiveTargetSerial,
   validatePairingCode,
   validateWirelessAddress,
 } from "../src/lib/deviceHelpers.ts";
@@ -263,4 +268,146 @@ test("formatDevicesSummary handles null, missing tools, empty, and mixed device 
     }),
     "1 online · 1 perlu perhatian · 1 AVD berhenti · Target: Galaxy S23"
   );
+});
+
+test("parseBridgePortsInput accepts valid comma/whitespace port lists up to 8 ports", () => {
+  assert.deepEqual(parseBridgePortsInput("80, 443"), {
+    valid: true,
+    ports: [80, 443],
+    error: "",
+  });
+  assert.deepEqual(parseBridgePortsInput("80 443 8000"), {
+    valid: true,
+    ports: [80, 443, 8000],
+    error: "",
+  });
+  assert.deepEqual(parseBridgePortsInput("  1, 2,3   4,5, 6, 7, 65535  "), {
+    valid: true,
+    ports: [1, 2, 3, 4, 5, 6, 7, 65535],
+    error: "",
+  });
+});
+
+test("parseBridgePortsInput rejects empty, control chars, invalid tokens, duplicates, out-of-range, and >8 ports", () => {
+  const invalidCases = [
+    "",
+    "   ",
+    ", ,",
+    "80\n443",
+    "80\u0000443",
+    "0",
+    "65536",
+    "abc",
+    "-80",
+    "+80",
+    "080",
+    "80.5",
+    "80:443",
+    "80, 443, 80",
+    "1, 2, 3, 4, 5, 6, 7, 8, 9",
+  ];
+  for (const input of invalidCases) {
+    const res = parseBridgePortsInput(input);
+    assert.equal(res.valid, false, `expected invalid for ${JSON.stringify(input)}`);
+    assert.deepEqual(res.ports, []);
+    assert.ok(res.error.length > 0, `expected error for ${JSON.stringify(input)}`);
+  }
+});
+
+test("resolveActiveTargetSerial and formatRunOnDeviceLabel resolve active online device cleanly", () => {
+  const baseTools = {
+    adbFound: true,
+    adbPath: "adb",
+    emulatorFound: true,
+    emulatorPath: "emulator",
+    scrcpyFound: true,
+    scrcpyPath: "scrcpy",
+    sdkPath: "C:\\Android\\Sdk",
+  };
+
+  assert.equal(resolveActiveOnlineTarget(null), null);
+  assert.equal(resolveActiveTargetSerial(null), "");
+  assert.equal(formatRunOnDeviceLabel(null, false), "Run on Device");
+  assert.equal(formatRunOnDeviceLabel(null, true), "Running...");
+
+  const onlineState = {
+    tools: baseTools,
+    activeTargetId: "usb-1",
+    devices: [
+      {
+        id: "usb-1",
+        serial: "R5CT123",
+        name: "Galaxy S23",
+        connection: "usb",
+        state: "device",
+        running: true,
+        isActive: true,
+      },
+    ],
+    scannedAt: "2026-12-19T00:00:00Z",
+  };
+  assert.equal(resolveActiveOnlineTarget(onlineState)?.id, "usb-1");
+  assert.equal(resolveActiveTargetSerial(onlineState), "R5CT123");
+  assert.equal(formatRunOnDeviceLabel(onlineState, false), "Run on Galaxy S23");
+  assert.equal(formatRunOnDeviceLabel(onlineState, true), "Running...");
+
+  const serialOnlyState = {
+    ...onlineState,
+    devices: [
+      {
+        id: "wifi-1",
+        serial: "192.168.1.50:5555",
+        name: "",
+        connection: "wifi",
+        state: "device",
+        running: true,
+        isActive: true,
+      },
+    ],
+  };
+  assert.equal(resolveActiveOnlineTarget(serialOnlyState)?.id, "wifi-1");
+  assert.equal(resolveActiveTargetSerial(serialOnlyState), "192.168.1.50:5555");
+  assert.equal(formatRunOnDeviceLabel(serialOnlyState, false), "Run on 192.168.1.50:5555");
+
+  const offlineState = {
+    ...onlineState,
+    devices: [
+      {
+        id: "usb-1",
+        serial: "R5CT123",
+        name: "Galaxy S23",
+        connection: "usb",
+        state: "offline",
+        running: true,
+        isActive: true,
+      },
+    ],
+  };
+  assert.equal(resolveActiveOnlineTarget(offlineState), null);
+  assert.equal(resolveActiveTargetSerial(offlineState), "");
+  assert.equal(formatRunOnDeviceLabel(offlineState, false), "Run on Device");
+
+  const noSerialState = {
+    ...onlineState,
+    devices: [
+      {
+        id: "avd-1",
+        serial: "",
+        name: "Pixel 8",
+        connection: "avd",
+        state: "device",
+        running: true,
+        isActive: true,
+      },
+    ],
+  };
+  assert.equal(resolveActiveOnlineTarget(noSerialState), null);
+  assert.equal(resolveActiveTargetSerial(noSerialState), "");
+  assert.equal(formatRunOnDeviceLabel(noSerialState, false), "Run on Device");
+});
+
+test("formatMobileProjectTypeLabel formats android-gradle, flutter, and unknown types", () => {
+  assert.equal(formatMobileProjectTypeLabel("android-gradle"), "Android Gradle");
+  assert.equal(formatMobileProjectTypeLabel("flutter"), "Flutter");
+  assert.equal(formatMobileProjectTypeLabel(undefined), "");
 });

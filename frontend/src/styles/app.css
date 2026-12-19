@@ -4094,3 +4094,247 @@ dialog.project-modal {
     transform: none;
   }
 }
+
+/* Mobile Run on Device, APK Modal & Port Bridge (v1.10.0 Stage 2) */
+@keyframes haven-pop-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.project-mobile-appid {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-btn-run-device {
+  min-width: 124px;
+  max-width: 220px;
+  min-height: 28px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition:
+    transform 140ms var(--ease-out),
+    background-color var(--dur-fast) ease-out,
+    border-color var(--dur-fast) ease-out,
+    color var(--dur-fast) ease-out,
+    opacity var(--dur-fast) ease-out;
+}
+
+.project-btn-run-device:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+dialog.mobile-apk-modal {
+  width: min(560px, calc(100vw - 32px));
+}
+
+dialog.mobile-apk-modal[open] {
+  animation: haven-pop-enter 180ms var(--ease-out) both;
+}
+
+.mobile-apk-close {
+  min-width: 28px;
+  min-height: 28px;
+  font-size: 16px;
+  line-height: 1;
+  transition:
+    transform 140ms var(--ease-out),
+    background-color var(--dur-fast) ease-out,
+    border-color var(--dur-fast) ease-out,
+    color var(--dur-fast) ease-out;
+}
+
+.mobile-apk-close:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.mobile-apk-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.mobile-apk-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+@media (max-width: 520px) {
+  .mobile-apk-meta-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.mobile-apk-meta-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-elevated);
+  min-width: 0;
+}
+
+.mobile-apk-meta-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--text-subtle);
+}
+
+.mobile-apk-meta-value {
+  font-size: 12.5px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.mobile-apk-path-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.mobile-apk-path {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--code-bg);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.mobile-apk-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 22px;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.mobile-apk-error {
+  max-height: 160px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.mobile-apk-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.mobile-apk-action-btn {
+  min-height: 30px;
+  transition:
+    transform 140ms var(--ease-out),
+    background-color var(--dur-fast) ease-out,
+    border-color var(--dur-fast) ease-out,
+    color var(--dur-fast) ease-out,
+    opacity var(--dur-fast) ease-out;
+}
+
+.mobile-apk-action-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.mobile-apk-btn-primary {
+  min-width: 148px;
+}
+
+.mobile-apk-btn-secondary {
+  min-width: 156px;
+}
+
+.device-btn-bridge {
+  min-width: 92px;
+}
+
+.device-btn-rootca {
+  min-width: 108px;
+}
+
+.device-port-bridge-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  transform-origin: top center;
+  animation: haven-pop-enter 160ms var(--ease-out) both;
+}
+
+.device-port-bridge-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.device-port-bridge-input {
+  flex: 1 1 130px;
+  min-width: 112px;
+}
+
+.device-port-bridge-btn {
+  min-width: 78px;
+}
+
+.device-port-bridge-feedback {
+  min-height: 1.4em;
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.device-port-bridge-feedback.is-error {
+  color: var(--danger-text);
+}
+
+.device-port-bridge-feedback.is-ok {
+  color: var(--success-text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  dialog.mobile-apk-modal[open],
+  .device-port-bridge-box {
+    animation: none;
+  }
+
+  .project-btn-run-device,
+  .mobile-apk-close,
+  .mobile-apk-action-btn {
+    transition:
+      background-color var(--dur-fast) ease-out,
+      border-color var(--dur-fast) ease-out,
+      color var(--dur-fast) ease-out,
+      opacity var(--dur-fast) ease-out;
+  }
+
+  .project-btn-run-device:active:not(:disabled),
+  .mobile-apk-close:active:not(:disabled),
+  .mobile-apk-action-btn:active:not(:disabled) {
+    transform: none;
+  }
+}

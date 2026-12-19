@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { DevicePortBridgeForm } from "../components/DevicePortBridgeForm";
 import type { ToastTone } from "../components/ToastHost";
 import {
   formatDevicesSummary,
@@ -16,6 +17,7 @@ import {
   getMobileDevicesState,
   mirrorAndroidDevice,
   pairWirelessAndroidDevice,
+  pushRootCaToDevice,
   setActiveMobileTarget,
   startAndroidAvd,
   switchAndroidDeviceToWifi,
@@ -82,6 +84,7 @@ export const DevicesView = memo(function DevicesView({
 
   const [busyCards, setBusyCards] = useState<Record<string, string>>({});
   const [screenOffBySerial, setScreenOffBySerial] = useState<Record<string, boolean>>({});
+  const [openBridgeIds, setOpenBridgeIds] = useState<string[]>([]);
 
   const mountedRef = useRef(true);
   const inFlightRef = useRef<Promise<void> | null>(null);
@@ -139,6 +142,9 @@ export const DevicesView = memo(function DevicesView({
   }, [scanDevices]);
 
   const setCardBusy = useCallback((cardId: string, action: string | null) => {
+    if (!mountedRef.current) {
+      return;
+    }
     setBusyCards((prev) => {
       if (action === null) {
         if (!(cardId in prev)) {
@@ -151,6 +157,13 @@ export const DevicesView = memo(function DevicesView({
       return { ...prev, [cardId]: action };
     });
   }, []);
+
+  const handleActionResult = useCallback(
+    (res: { success: boolean; message: string; warnings?: string[] }) => {
+      notifyActionResult(onNotify, res);
+    },
+    [onNotify]
+  );
 
   const handleTogglePaths = () => {
     setPathsOpen((prev) => {
@@ -377,6 +390,29 @@ export const DevicesView = memo(function DevicesView({
     }
   };
 
+  const handleToggleBridge = (deviceId: string) => {
+    setOpenBridgeIds((prev) =>
+      prev.includes(deviceId) ? prev.filter((id) => id !== deviceId) : [...prev, deviceId]
+    );
+  };
+
+  const handlePushRootCa = async (device: MobileDevice) => {
+    if (!device.serial || busyCards[device.id]) {
+      return;
+    }
+    setCardBusy(device.id, "rootca");
+    try {
+      const res = await pushRootCaToDevice(device.serial);
+      notifyActionResult(onNotify, res);
+    } catch (err) {
+      onNotify("err", formatError(err));
+    } finally {
+      if (mountedRef.current) {
+        setCardBusy(device.id, null);
+      }
+    }
+  };
+
   const tools = state?.tools;
   const devices = state?.devices ?? [];
   const { active, stoppedAvds } = partitionMobileDevices(devices);
@@ -393,6 +429,8 @@ export const DevicesView = memo(function DevicesView({
     const isUsbOnline = device.connection === "usb" && device.state === "device";
     const isWifiWithSerial = device.connection === "wifi" && Boolean(device.serial);
     const screenOffChecked = device.serial ? Boolean(screenOffBySerial[device.serial]) : false;
+    const bridgeOpen = openBridgeIds.includes(device.id);
+    const bridgePanelId = `device-port-bridge-${device.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
 
     const metaParts: string[] = [];
     if (device.serial) {
@@ -508,6 +546,26 @@ export const DevicesView = memo(function DevicesView({
                   />
                   <span>Screen Off</span>
                 </label>
+                <button
+                  type="button"
+                  className={`btn btn-sm device-btn device-btn-bridge ${
+                    bridgeOpen ? "btn-primary" : "btn-ghost"
+                  }`}
+                  aria-expanded={bridgeOpen}
+                  aria-controls={bridgePanelId}
+                  disabled={isBusy}
+                  onClick={() => handleToggleBridge(device.id)}
+                >
+                  Port Bridge
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost device-btn device-btn-rootca"
+                  disabled={isBusy}
+                  onClick={() => void handlePushRootCa(device)}
+                >
+                  {busyAction === "rootca" ? "Sending..." : "Send Root CA"}
+                </button>
               </>
             ) : null}
 
@@ -533,6 +591,18 @@ export const DevicesView = memo(function DevicesView({
               </button>
             ) : null}
           </div>
+        ) : null}
+
+        {isRunningDevice && device.serial && bridgeOpen ? (
+          <DevicePortBridgeForm
+            device={device}
+            panelId={bridgePanelId}
+            isBusy={isBusy}
+            busyAction={busyAction}
+            onSetBusy={setCardBusy}
+            onNotify={onNotify}
+            onActionResult={handleActionResult}
+          />
         ) : null}
       </article>
     );

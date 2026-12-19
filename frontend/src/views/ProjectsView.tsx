@@ -1,5 +1,21 @@
-import { type FormEvent, memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  type FormEvent,
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { type ApkModalState, MobileApkModal } from "../components/MobileApkModal";
 import { NewProjectModal } from "../components/NewProjectModal";
+import {
+  formatMobileProjectTypeLabel,
+  formatRunOnDeviceLabel,
+  resolveActiveOnlineTarget,
+  resolveActiveTargetSerial,
+} from "../lib/deviceHelpers";
 import { isPhpOrLaravelProject } from "../lib/mailpitHelpers";
 import {
   PHP_VERSION_GLOBAL,
@@ -8,11 +24,15 @@ import {
   resolveDomainPHPStatus,
 } from "../lib/phpVersionHelpers";
 import {
+  cancelProjectMobileBuild,
   formatError,
+  getMobileDevicesState,
   getPHPVersions,
+  getProjectMobileInfos,
   getProjectQueueStatuses,
   havenampApi,
   openProjectTerminal,
+  runProjectOnDevice,
   setDomainPHPVersion,
   subscribeWailsEvent,
   syncProjectFullEnv,
@@ -20,7 +40,9 @@ import {
 } from "../lib/wailsBridge";
 import type {
   CreateProjectResult,
+  MobileDevicesState,
   Project,
+  ProjectMobileInfo,
   ProjectQueueStatus,
   SSLStatus,
   ShareDownloadProgress,
@@ -120,8 +142,20 @@ export const ProjectsView = memo(function ProjectsView({
   const [ngrokTokenError, setNgrokTokenError] = useState<string | null>(null);
   const [phpOverview, setPhpOverview] = useState<PHPVersionsOverview | null>(null);
   const [queueStatuses, setQueueStatuses] = useState<Record<string, ProjectQueueStatus>>({});
+  const [mobileInfos, setMobileInfos] = useState<Record<string, ProjectMobileInfo>>({});
+  const [mobileDevicesState, setMobileDevicesState] = useState<MobileDevicesState | null>(null);
+  const [apkModal, setApkModal] = useState<ApkModalState | null>(null);
   const ngrokTokenInputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
+  const mobileLoadSeqRef = useRef(0);
   const ngrokTokenId = useId();
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadPHPOverview = useCallback(async () => {
     try {
@@ -139,10 +173,45 @@ export const ProjectsView = memo(function ProjectsView({
     }
   }, []);
 
+  const loadMobileInfos = useCallback(async () => {
+    const seq = ++mobileLoadSeqRef.current;
+    try {
+      const infos = await getProjectMobileInfos();
+      if (!mountedRef.current || seq !== mobileLoadSeqRef.current) {
+        return;
+      }
+      setMobileInfos(infos);
+      const hasMobile = Object.values(infos).some((info) => info?.isMobile);
+      if (!hasMobile) {
+        setMobileDevicesState(null);
+        return;
+      }
+      try {
+        const devicesState = await getMobileDevicesState();
+        if (mountedRef.current && seq === mobileLoadSeqRef.current) {
+          setMobileDevicesState(devicesState);
+        }
+      } catch {
+        // Non-fatal when ADB or device scan is unavailable.
+      }
+    } catch {
+      // Non-fatal when mobile info bridge is unavailable.
+    }
+  }, []);
+
+  const projectsMobileKey = useMemo(
+    () => projects.map((p) => `${p.id}:${p.rootPath}`).join("|"),
+    [projects]
+  );
+
   useEffect(() => {
     void loadPHPOverview();
     void loadQueueStatuses();
   }, [loadPHPOverview, loadQueueStatuses]);
+
+  useEffect(() => {
+    void loadMobileInfos();
+  }, [loadMobileInfos, projectsMobileKey]);
 
   useEffect(() => {
     if (!sharedLoaded) {
@@ -522,7 +591,81 @@ export const ProjectsView = memo(function ProjectsView({
     }
   };
 
+  const handleRunOnDevice = async (project: Project, mobileInfo: ProjectMobileInfo) => {
+    if (isBusy || !mobileInfo.applicationId || mobileInfo.buildStatus?.running) {
+      return;
+    }
+    const target = resolveActiveOnlineTarget(mobileDevicesState);
+    const serial = target?.serial ?? "";
+    const activeTargetName = target?.name ?? "";
+
+    setBusyKey(`run-mobile-${project.id}`);
+    try {
+      const res = await runProjectOnDevice(project.id, serial);
+      if (!mountedRef.current) {
+        return;
+      }
+      if (res.status === "launched") {
+        onNotify("ok", res.message || `Launched ${mobileInfo.applicationId}.`);
+      } else if (res.status === "apk_missing") {
+        setApkModal({
+          projectId: project.id,
+          serial: res.serial || serial,
+          deviceName: res.deviceName || activeTargetName || res.serial || serial || "Target Device",
+          applicationId: res.applicationId || mobileInfo.applicationId,
+          projectType: res.projectType || mobileInfo.projectType,
+          detectedApkPath: res.detectedApkPath || mobileInfo.detectedApkPath,
+          busyAction: null,
+          canceling: false,
+          error: "",
+          hint: "",
+        });
+      } else if (res.status === "device_offline") {
+        onNotify("warn", res.message || "Target Android device is offline.");
+      } else {
+        onNotify("err", res.message || "Failed to launch project on device.");
+      }
+    } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
+      onNotify("err", formatError(err));
+    } finally {
+      if (mountedRef.current) {
+        setBusyKey(null);
+      }
+    }
+  };
+
+  const handleCancelMobileBuild = async (project: Project) => {
+    if (isBusy) {
+      return;
+    }
+    setBusyKey(`cancel-mobile-${project.id}`);
+    try {
+      const res = await cancelProjectMobileBuild(project.id);
+      if (!mountedRef.current) {
+        return;
+      }
+      onNotify(
+        res.success ? (res.warnings?.length ? "warn" : "ok") : "err",
+        res.message || (res.success ? "Build cancellation requested." : "Failed to cancel build.")
+      );
+      await loadMobileInfos();
+    } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
+      onNotify("err", formatError(err));
+    } finally {
+      if (mountedRef.current) {
+        setBusyKey(null);
+      }
+    }
+  };
+
   const isBusy = busyKey !== null;
+  const activeTargetSerial = resolveActiveTargetSerial(mobileDevicesState);
   const rootCATrusted = Boolean(sslStatus?.rootTrusted);
   const showSSLTrustBanner = projects.some((p) => p.sslEnabled) && sslStatus !== null && !rootCATrusted;
 
@@ -1010,6 +1153,18 @@ export const ProjectsView = memo(function ProjectsView({
               const queueRunning = Boolean(queueStatus?.running);
               const showQueueControl =
                 project.framework === "laravel" || queueRunning || Boolean(queueStatus?.lastError);
+              const mobileInfo = mobileInfos[project.id];
+              const mobileTypeLabel = formatMobileProjectTypeLabel(mobileInfo?.projectType);
+              const runningMobile = busyKey === `run-mobile-${project.id}`;
+              const mobileBuildRunning = Boolean(mobileInfo?.buildStatus?.running);
+              const cancelingMobileBuild = busyKey === `cancel-mobile-${project.id}`;
+              const mobileBuildStage = mobileInfo?.buildStatus?.stage;
+              const mobileBuildLabel =
+                mobileBuildStage === "installing"
+                  ? "Installing..."
+                  : mobileBuildStage === "launching"
+                    ? "Launching..."
+                    : "Building...";
               const tunnelProvider: ShareProvider = activeTunnel?.provider ?? "cloudflare";
               const phpVersions = phpOverview?.versions ?? [];
               const phpStatus = resolveDomainPHPStatus(project.phpVersion, phpOverview);
@@ -1032,6 +1187,23 @@ export const ProjectsView = memo(function ProjectsView({
                       {project.sslEnabled ? "HTTPS" : "HTTP"}
                     </span>
                     <span className="pill pill-muted">{project.framework}</span>
+                    {mobileInfo?.isMobile && mobileTypeLabel && (
+                      <span className="pill pill-accent">{mobileTypeLabel}</span>
+                    )}
+                    {mobileInfo?.isMobile && mobileInfo.applicationId && (
+                      <span
+                        className="pill pill-muted mono project-mobile-appid"
+                        title={`Application ID: ${mobileInfo.applicationId}`}
+                      >
+                        {mobileInfo.applicationId}
+                      </span>
+                    )}
+                    {mobileInfo?.isMobile && mobileBuildRunning && (
+                      <span className="pill pill-warn" role="status" aria-live="polite">
+                        <span className="diag-spinner" aria-hidden="true" />
+                        <span>{mobileBuildLabel}</span>
+                      </span>
+                    )}
                     {phpVersions.length > 0 && (
                       <span
                         className={`pill mono ${
@@ -1115,6 +1287,39 @@ export const ProjectsView = memo(function ProjectsView({
                     >
                       Open
                     </button>
+                    {mobileInfo?.isMobile && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-success project-btn-run-device"
+                          disabled={isBusy || !mobileInfo.applicationId || mobileBuildRunning}
+                          aria-busy={runningMobile || mobileBuildRunning}
+                          title={
+                            !mobileInfo.applicationId
+                              ? "Application ID not detected for this project"
+                              : mobileBuildRunning
+                                ? `${mobileBuildLabel} in progress for ${mobileInfo.applicationId}`
+                                : activeTargetSerial
+                                  ? `Launch ${mobileInfo.applicationId} on ${activeTargetSerial}`
+                                  : `Launch ${mobileInfo.applicationId} on active Android device`
+                          }
+                          onClick={() => void handleRunOnDevice(project, mobileInfo)}
+                        >
+                          {formatRunOnDeviceLabel(mobileDevicesState, runningMobile)}
+                        </button>
+                        {mobileBuildRunning && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger-ghost"
+                            disabled={isBusy}
+                            aria-busy={cancelingMobileBuild}
+                            onClick={() => void handleCancelMobileBuild(project)}
+                          >
+                            {cancelingMobileBuild ? "Canceling..." : "Cancel Build"}
+                          </button>
+                        )}
+                      </>
+                    )}
                     <button
                       type="button"
                       className={`btn btn-sm ${activeTunnel ? "btn-danger-ghost" : "btn-success"}`}
@@ -1341,6 +1546,17 @@ export const ProjectsView = memo(function ProjectsView({
             }
             await onRefreshDashboard();
           }}
+          onNotify={onNotify}
+        />
+      )}
+
+      {apkModal && (
+        <MobileApkModal
+          modal={apkModal}
+          canBuild={mobileInfos[apkModal.projectId]?.canBuild !== false}
+          onUpdate={setApkModal}
+          onClose={() => setApkModal(null)}
+          onRefreshMobileInfos={loadMobileInfos}
           onNotify={onNotify}
         />
       )}

@@ -32,12 +32,16 @@ import type {
   LogContent,
   LogSource,
   MailpitStatus,
+  MobileBuildStage,
   MobileDevicesState,
+  MobileRunResult,
+  MobileRunStatus,
   ModulesState,
   PHPQuickConfig,
   PortConflictInfo,
   PortStatus,
   Project,
+  ProjectMobileInfo,
   ProjectQueueStatus,
   ProjectSyncResult,
   SSLStatus,
@@ -180,6 +184,15 @@ interface WailsAppBindings {
   PairWirelessAndroidDevice(address: string, code: string): Promise<ActionResult>;
   DisconnectWirelessAndroidDevice(address: string): Promise<ActionResult>;
   UpdateMobileToolPaths(sdkPath: string, scrcpyPath: string): Promise<ActionResult>;
+  GetProjectMobileInfos(): Promise<Record<string, ProjectMobileInfo>>;
+  RunProjectOnDevice(projectId: string, serial: string): Promise<MobileRunResult>;
+  PickAPKFile(projectId: string): Promise<ActionResult>;
+  InstallProjectAPK(projectId: string, serial: string, apkPath: string): Promise<ActionResult>;
+  BuildAndInstallProjectAPK(projectId: string, serial: string): Promise<ActionResult>;
+  CancelProjectMobileBuild(projectId: string): Promise<ActionResult>;
+  SetupDevicePortBridge(serial: string, ports: number[]): Promise<ActionResult>;
+  ClearDevicePortBridge(serial: string): Promise<ActionResult>;
+  PushRootCAToDevice(serial: string): Promise<ActionResult>;
 }
 
 interface WailsRuntime {
@@ -1036,4 +1049,199 @@ export async function updateMobileToolPaths(
   } catch (err) {
     throw new Error(formatError(err));
   }
+}
+
+async function invokeAppBinding<K extends keyof WailsAppBindings>(
+  method: K,
+  errorMsg: string,
+  ...args: Parameters<WailsAppBindings[K]>
+): Promise<Awaited<ReturnType<WailsAppBindings[K]>>> {
+  const app = typeof window !== "undefined" ? window.go?.main?.App : undefined;
+  const candidate = app ? app[method] : undefined;
+  if (typeof candidate !== "function") {
+    throw new Error(errorMsg);
+  }
+  const fn = candidate as (
+    ...callArgs: Parameters<WailsAppBindings[K]>
+  ) => ReturnType<WailsAppBindings[K]>;
+  try {
+    return await fn.apply(app, args);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+}
+
+const VALID_MOBILE_RUN_STATUSES: ReadonlySet<MobileRunStatus> = new Set<MobileRunStatus>([
+  "launched",
+  "apk_missing",
+  "device_offline",
+  "error",
+]);
+
+const VALID_MOBILE_BUILD_STAGES: ReadonlySet<MobileBuildStage> = new Set<MobileBuildStage>([
+  "idle",
+  "building",
+  "installing",
+  "launching",
+  "failed",
+  "canceled",
+]);
+
+/** Fetches on-demand mobile project metadata keyed by project ID. */
+export async function getProjectMobileInfos(): Promise<Record<string, ProjectMobileInfo>> {
+  if (
+    typeof window === "undefined" ||
+    typeof window.go?.main?.App?.GetProjectMobileInfos !== "function"
+  ) {
+    return {};
+  }
+  const res = await invokeAppBinding(
+    "GetProjectMobileInfos",
+    "Runtime Wails belum siap untuk membaca info proyek mobile. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+  );
+  if (!res || typeof res !== "object") {
+    return {};
+  }
+  const normalized: Record<string, ProjectMobileInfo> = {};
+  for (const [id, info] of Object.entries(res)) {
+    if (!info || typeof info !== "object") {
+      continue;
+    }
+    normalized[id] = {
+      isMobile: Boolean(info.isMobile),
+      ...(info.projectType === "android-gradle" || info.projectType === "flutter"
+        ? { projectType: info.projectType }
+        : {}),
+      ...(typeof info.applicationId === "string" && info.applicationId
+        ? { applicationId: info.applicationId }
+        : {}),
+      ...(typeof info.detectedApkPath === "string" && info.detectedApkPath
+        ? { detectedApkPath: info.detectedApkPath }
+        : {}),
+      canBuild: Boolean(info.canBuild),
+      buildStatus: {
+        running: Boolean(info.buildStatus?.running),
+        ...(info.buildStatus?.stage && VALID_MOBILE_BUILD_STAGES.has(info.buildStatus.stage)
+          ? { stage: info.buildStatus.stage }
+          : {}),
+        ...(typeof info.buildStatus?.lastError === "string" && info.buildStatus.lastError
+          ? { lastError: info.buildStatus.lastError }
+          : {}),
+        ...(typeof info.buildStatus?.apkPath === "string" && info.buildStatus.apkPath
+          ? { apkPath: info.buildStatus.apkPath }
+          : {}),
+      },
+    };
+  }
+  return normalized;
+}
+
+/** Launches a mobile project on the target Android device via Wails IPC. */
+export async function runProjectOnDevice(
+  projectId: string,
+  serial: string
+): Promise<MobileRunResult> {
+  const res = await invokeAppBinding(
+    "RunProjectOnDevice",
+    "Runtime Wails belum siap untuk menjalankan proyek mobile di perangkat. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
+    projectId,
+    serial
+  );
+  const status: MobileRunStatus =
+    res && VALID_MOBILE_RUN_STATUSES.has(res.status) ? res.status : "error";
+  return {
+    status,
+    message: typeof res?.message === "string" ? res.message : "",
+    ...(typeof res?.projectId === "string" && res.projectId ? { projectId: res.projectId } : {}),
+    ...(typeof res?.serial === "string" && res.serial ? { serial: res.serial } : {}),
+    ...(typeof res?.deviceName === "string" && res.deviceName
+      ? { deviceName: res.deviceName }
+      : {}),
+    ...(typeof res?.applicationId === "string" && res.applicationId
+      ? { applicationId: res.applicationId }
+      : {}),
+    ...(res?.projectType === "android-gradle" || res?.projectType === "flutter"
+      ? { projectType: res.projectType }
+      : {}),
+    ...(typeof res?.detectedApkPath === "string" && res.detectedApkPath
+      ? { detectedApkPath: res.detectedApkPath }
+      : {}),
+  };
+}
+
+/** Opens native file picker to select an existing APK file for a mobile project. */
+export async function pickApkFile(projectId: string): Promise<ActionResult> {
+  return invokeAppBinding(
+    "PickAPKFile",
+    "Runtime Wails belum siap untuk memilih file APK. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
+    projectId
+  );
+}
+
+/** Installs an APK file onto the target Android device and launches the project app. */
+export async function installProjectApk(
+  projectId: string,
+  serial: string,
+  apkPath: string
+): Promise<ActionResult> {
+  return invokeAppBinding(
+    "InstallProjectAPK",
+    "Runtime Wails belum siap untuk memasang APK ke perangkat. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
+    projectId,
+    serial,
+    apkPath
+  );
+}
+
+/** Builds a debug APK and installs/launches it on the target Android device. */
+export async function buildAndInstallProjectApk(
+  projectId: string,
+  serial: string
+): Promise<ActionResult> {
+  return invokeAppBinding(
+    "BuildAndInstallProjectAPK",
+    "Runtime Wails belum siap untuk membangun dan memasang APK. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
+    projectId,
+    serial
+  );
+}
+
+/** Requests cancellation for an active mobile project APK build. */
+export async function cancelProjectMobileBuild(projectId: string): Promise<ActionResult> {
+  return invokeAppBinding(
+    "CancelProjectMobileBuild",
+    "Runtime Wails belum siap untuk membatalkan build APK. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
+    projectId
+  );
+}
+
+/** Sets up ADB reverse port forwarding bridges from the Android device to localhost. */
+export async function setupDevicePortBridge(
+  serial: string,
+  ports: number[]
+): Promise<ActionResult> {
+  return invokeAppBinding(
+    "SetupDevicePortBridge",
+    "Runtime Wails belum siap untuk mengatur port bridge perangkat. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
+    serial,
+    ports
+  );
+}
+
+/** Clears ADB reverse port forwarding rules on the specified Android device. */
+export async function clearDevicePortBridge(serial: string): Promise<ActionResult> {
+  return invokeAppBinding(
+    "ClearDevicePortBridge",
+    "Runtime Wails belum siap untuk membersihkan port bridge perangkat. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
+    serial
+  );
+}
+
+/** Pushes the local HavenAMP Root CA certificate to the Android device. */
+export async function pushRootCaToDevice(serial: string): Promise<ActionResult> {
+  return invokeAppBinding(
+    "PushRootCAToDevice",
+    "Runtime Wails belum siap untuk mengirim Root CA ke perangkat. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
+    serial
+  );
 }

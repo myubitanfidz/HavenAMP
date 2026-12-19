@@ -127,6 +127,7 @@ export interface DashboardState {
 export interface ActionResult {
   success: boolean;
   message: string;
+  data?: string;
   warnings?: string[];
 }
 
@@ -445,4 +446,42 @@ export interface MobileDevicesState {
   devices: MobileDevice[];
   scannedAt: string;
   scanError?: string;
+}
+
+export type MobileProjectType = "android-gradle" | "flutter";
+export type MobileBuildStage =
+  | "idle"
+  | "building"
+  | "installing"
+  | "launching"
+  | "failed"
+  | "canceled";
+
+export interface MobileBuildStatus {
+  running: boolean;
+  stage?: MobileBuildStage;
+  lastError?: string;
+  apkPath?: string;
+}
+
+export interface ProjectMobileInfo {
+  isMobile: boolean;
+  projectType?: MobileProjectType;
+  applicationId?: string;
+  detectedApkPath?: string;
+  canBuild: boolean;
+  buildStatus: MobileBuildStatus;
+}
+
+export type MobileRunStatus = "launched" | "apk_missing" | "device_offline" | "error";
+
+export interface MobileRunResult {
+  status: MobileRunStatus;
+  message: string;
+  projectId?: string;
+  serial?: string;
+  deviceName?: string;
+  applicationId?: string;
+  projectType?: MobileProjectType;
+  detectedApkPath?: string;
 }

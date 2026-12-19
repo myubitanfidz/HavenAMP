@@ -2,6 +2,7 @@ import type {
   MobileConnectionType,
   MobileDevice,
   MobileDevicesState,
+  MobileProjectType,
 } from "../types/havenamp";
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
@@ -286,4 +287,103 @@ export function formatDevicesSummary(state: MobileDevicesState | null): string {
     parts.push(`Target: ${activeName}`);
   }
   return parts.join(" · ");
+}
+
+const MAX_BRIDGE_PORTS = 8;
+
+/** Parses comma- or whitespace-separated TCP ports (1–65535, unique, max 8). */
+export function parseBridgePortsInput(raw: string): {
+  valid: boolean;
+  ports: number[];
+  error: string;
+} {
+  const input = raw ?? "";
+  if (CONTROL_CHAR_RE.test(input)) {
+    return { valid: false, ports: [], error: "Ports contain invalid control characters." };
+  }
+  const trimmed = input.trim();
+  if (!trimmed) {
+    return { valid: false, ports: [], error: "Enter at least one port (1–65535)." };
+  }
+
+  const tokens = trimmed.split(/[\s,]+/).filter(Boolean);
+  if (tokens.length === 0) {
+    return { valid: false, ports: [], error: "Enter at least one port (1–65535)." };
+  }
+
+  const seen = new Set<number>();
+  const ports: number[] = [];
+  for (const token of tokens) {
+    if (!PORT_RE.test(token)) {
+      return {
+        valid: false,
+        ports: [],
+        error: `Invalid port "${token}". Use integers 1–65535 without leading zeros.`,
+      };
+    }
+    const port = Number(token);
+    if (port > 65535) {
+      return { valid: false, ports: [], error: `Port ${token} is out of range (1–65535).` };
+    }
+    if (seen.has(port)) {
+      return { valid: false, ports: [], error: `Duplicate port ${port}.` };
+    }
+    seen.add(port);
+    ports.push(port);
+  }
+
+  if (ports.length > MAX_BRIDGE_PORTS) {
+    return {
+      valid: false,
+      ports: [],
+      error: `Maximum ${MAX_BRIDGE_PORTS} ports allowed per bridge.`,
+    };
+  }
+
+  return { valid: true, ports, error: "" };
+}
+
+/** Returns the active online Android target with a non-empty serial, or null if none is ready. */
+export function resolveActiveOnlineTarget(
+  devicesState: MobileDevicesState | null
+): MobileDevice | null {
+  if (!devicesState || !Array.isArray(devicesState.devices)) {
+    return null;
+  }
+  return (
+    devicesState.devices.find(
+      (d) => d.isActive && d.state === "device" && Boolean(d.serial)
+    ) ?? null
+  );
+}
+
+/** Returns the serial of the active online Android target, or "" if none is ready. */
+export function resolveActiveTargetSerial(devicesState: MobileDevicesState | null): string {
+  return resolveActiveOnlineTarget(devicesState)?.serial ?? "";
+}
+
+/** Formats the Run on Device button label based on active online target and busy state. */
+export function formatRunOnDeviceLabel(
+  devicesState: MobileDevicesState | null,
+  running: boolean
+): string {
+  if (running) {
+    return "Running...";
+  }
+  const target = resolveActiveOnlineTarget(devicesState);
+  if (target) {
+    return `Run on ${target.name || target.serial}`;
+  }
+  return "Run on Device";
+}
+
+/** Maps a mobile project type identifier to its compact display label. */
+export function formatMobileProjectTypeLabel(projectType?: MobileProjectType): string {
+  if (projectType === "android-gradle") {
+    return "Android Gradle";
+  }
+  if (projectType === "flutter") {
+    return "Flutter";
+  }
+  return "";
 }
