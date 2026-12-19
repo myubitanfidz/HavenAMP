@@ -72,6 +72,9 @@ type AppConfig struct {
     MailpitHTTPPort     int         `json:"mailpitHttpPort,omitempty"`
     MailpitStorageMode  string      `json:"mailpitStorageMode,omitempty"`
     MailpitMaxMessages  int         `json:"mailpitMaxMessages,omitempty"`
+    ActiveMobileTarget  string      `json:"activeMobileTarget,omitempty"`
+    AndroidSDKPath      string      `json:"androidSdkPath,omitempty"`
+    ScrcpyPath          string      `json:"scrcpyPath,omitempty"`
     ngrokAuthToken      string
 }
 
@@ -353,6 +356,9 @@ func normalizeDefaults(cfg *AppConfig) {
     if cfg.MailpitMaxMessages <= 0 {
         cfg.MailpitMaxMessages = DefaultMailpitMaxMessages
     }
+    cfg.ActiveMobileTarget = strings.TrimSpace(cfg.ActiveMobileTarget)
+    cfg.AndroidSDKPath = strings.TrimSpace(cfg.AndroidSDKPath)
+    cfg.ScrcpyPath = strings.TrimSpace(cfg.ScrcpyPath)
 }
 
 // EffectivePHPWorkers mengembalikan jumlah worker PHP efektif sesuai profil memori aktif

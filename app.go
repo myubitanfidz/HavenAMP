@@ -86,6 +86,7 @@ type App struct {
     vhostGen        *vhost.NginxGenerator
     sslMgr          *ssl.Manager
     shareMgr        *share.Manager
+    androidMgr      *drivers.AndroidManager
     appearanceMgr   *appearance.Manager
     tray                *sys.Tray
     windowHidden         bool
@@ -151,6 +152,7 @@ type appSnapshot struct {
     vhostGen     *vhost.NginxGenerator
     sslMgr       *ssl.Manager
     shareMgr         *share.Manager
+    androidMgr       *drivers.AndroidManager
     versionCache     *drivers.BinaryVersionCache
     globalPHPVersion string
     globalPHPPort    int
@@ -191,6 +193,7 @@ func (a *App) snapshot() (appSnapshot, error) {
         vhostGen:         a.vhostGen,
         sslMgr:           a.sslMgr,
         shareMgr:         a.shareMgr,
+        androidMgr:       a.androidMgr,
         versionCache:     a.versionCache,
         globalPHPVersion: a.globalPHPVersion,
         globalPHPPort:    a.globalPHPPort,
