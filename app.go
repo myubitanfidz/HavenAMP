@@ -72,6 +72,7 @@ type App struct {
     bgDialogOpen        atomic.Bool
     dbRestoreDialogOpen atomic.Bool
     apkDialogOpen       atomic.Bool
+    sqlDialogOpen       atomic.Bool
     lanFirewallBusy     atomic.Bool
     runtimeRoot     string
     trayIconData    []byte
@@ -118,7 +119,13 @@ type App struct {
     pickBgMediaFn       func(ctx context.Context) (string, error)
     pickDBRestoreFileFn func(ctx context.Context, targetDB string) (string, error)
     pickAPKFileFn       func(ctx context.Context, defaultDir string) (string, error)
+    pickSQLFileFn       func(ctx context.Context) (string, error)
     dbBackupRunningFn   func() bool
+    dbImportMu          sync.Mutex
+    dbImportActive      *dbImportSession
+    dbImportLast        DatabaseImportStatus
+    dbImportRunner      drivers.SQLImportRunner
+    logCleanerRootsFn   func(drivers.RuntimePaths) []core.LogCategoryRoot
     installMailpitFn    func(ctx context.Context, destBinaryPath string, opts installer.MailpitInstallOptions) (installer.MailpitInstallResult, error)
     selectMailpitFileFn func(title string) (string, error)
     mailpitHTTPClient   *http.Client
@@ -422,6 +429,7 @@ func (a *App) trimUIWorkingSetAsync() bool {
 func (a *App) shutdown(ctx context.Context) {
     a.quitting.Store(true)
     a.CancelProjectCreate()
+    a.cancelDatabaseImport()
     a.cancelAllMobileBuilds()
 
     a.stateMu.Lock()
@@ -1096,6 +1104,7 @@ func formatStartAllResult(startedCount int, warnings []string, skipMySQL bool) A
 
 // StopAllServices mematikan tunnel aktif, Nginx, PHP pool, dan MySQL secara paralel lalu menyapu proses tersisa.
 func (a *App) StopAllServices() (ActionResult, error) {
+    a.cancelDatabaseImport()
     a.opMu.Lock()
     defer a.opMu.Unlock()
 
@@ -1212,6 +1221,9 @@ func (a *App) StopService(serviceID string) error {
         return err
     }
 
+    if serviceID == "mysql" {
+        a.cancelDatabaseImport()
+    }
     if serviceID == "php" {
         err = stopPHPPoolsForSnapshot(s)
     } else {

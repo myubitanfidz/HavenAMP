@@ -188,15 +188,6 @@ func (a *App) DropDatabase(name string) error {
 	return mgr.DropDatabase(context.Background(), name)
 }
 
-// ImportDatabaseSQL mengimpor file .sql ke database target secara streaming.
-func (a *App) ImportDatabaseSQL(dbName string, sqlFilePath string) error {
-	mgr, err := a.requireRunningDBManager()
-	if err != nil {
-		return err
-	}
-	return mgr.ImportSQL(context.Background(), dbName, sqlFilePath)
-}
-
 // ExportDatabaseSQL mengekspor satu database ke file .sql secara atomik.
 func (a *App) ExportDatabaseSQL(dbName string, outFilePath string) error {
 	mgr, err := a.requireRunningDBManager()
