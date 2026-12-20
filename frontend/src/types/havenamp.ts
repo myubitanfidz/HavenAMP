@@ -417,6 +417,18 @@ export interface ProjectQueueStatus {
   lastError?: string;
 }
 
+export interface ProjectDevServerStatus {
+  supported: boolean;
+  runtime?: string;
+  commandLabel?: string;
+  reason?: string;
+  running: boolean;
+  pid?: number;
+  startedAt?: string;
+  lastError?: string;
+  lastOutput?: string;
+}
+
 export type MobileConnectionType = "usb" | "wifi" | "avd";
 export type MobileDeviceState = "device" | "offline" | "unauthorized" | "stopped" | string;
 

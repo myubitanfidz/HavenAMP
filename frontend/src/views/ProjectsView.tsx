@@ -11,6 +11,12 @@ import {
 import { type ApkModalState, MobileApkModal } from "../components/MobileApkModal";
 import { NewProjectModal } from "../components/NewProjectModal";
 import {
+  formatDevServerButtonState,
+  formatDevServerErrorSnippet,
+  formatDevServerRuntimeLabel,
+  formatDevServerStatusBadge,
+} from "../lib/devServerHelpers";
+import {
   formatMobileProjectTypeLabel,
   formatRunOnDeviceLabel,
   resolveActiveOnlineTarget,
@@ -34,6 +40,7 @@ import {
   formatError,
   getMobileDevicesState,
   getPHPVersions,
+  getProjectDevServerStatuses,
   getProjectMobileInfos,
   getProjectQueueStatuses,
   havenampApi,
@@ -42,6 +49,7 @@ import {
   setDomainPHPVersion,
   subscribeWailsEvent,
   syncProjectFullEnv,
+  toggleProjectDevServer,
   toggleProjectQueueWorker,
   updateProjectProxyPort,
 } from "../lib/wailsBridge";
@@ -49,6 +57,7 @@ import type {
   CreateProjectResult,
   MobileDevicesState,
   Project,
+  ProjectDevServerStatus,
   ProjectMobileInfo,
   ProjectQueueStatus,
   ProjectSyncResult,
@@ -150,6 +159,9 @@ export const ProjectsView = memo(function ProjectsView({
   const [ngrokTokenError, setNgrokTokenError] = useState<string | null>(null);
   const [phpOverview, setPhpOverview] = useState<PHPVersionsOverview | null>(null);
   const [queueStatuses, setQueueStatuses] = useState<Record<string, ProjectQueueStatus>>({});
+  const [devServerStatuses, setDevServerStatuses] = useState<
+    Record<string, ProjectDevServerStatus>
+  >({});
   const [mobileInfos, setMobileInfos] = useState<Record<string, ProjectMobileInfo>>({});
   const [mobileDevicesState, setMobileDevicesState] = useState<MobileDevicesState | null>(null);
   const [apkModal, setApkModal] = useState<ApkModalState | null>(null);
@@ -165,6 +177,7 @@ export const ProjectsView = memo(function ProjectsView({
   const ngrokTokenInputRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
   const mobileLoadSeqRef = useRef(0);
+  const devServerLoadSeqRef = useRef(0);
   const ngrokTokenId = useId();
 
   useEffect(() => {
@@ -244,6 +257,18 @@ export const ProjectsView = memo(function ProjectsView({
     }
   }, []);
 
+  const loadDevServerStatuses = useCallback(async () => {
+    const seq = ++devServerLoadSeqRef.current;
+    try {
+      const next = await getProjectDevServerStatuses();
+      if (mountedRef.current && seq === devServerLoadSeqRef.current) {
+        setDevServerStatuses(next);
+      }
+    } catch {
+      // Non-fatal when dev server status bridge is unavailable.
+    }
+  }, []);
+
   const loadMobileInfos = useCallback(async () => {
     const seq = ++mobileLoadSeqRef.current;
     try {
@@ -275,6 +300,14 @@ export const ProjectsView = memo(function ProjectsView({
     [projects]
   );
 
+  const projectsProxyKey = useMemo(
+    () =>
+      projects
+        .map((p) => `${p.id}:${p.type ?? ""}:${p.rootPath}:${p.proxyPort ?? 0}`)
+        .join("|"),
+    [projects]
+  );
+
   useEffect(() => {
     void loadPHPOverview();
     void loadQueueStatuses();
@@ -283,6 +316,10 @@ export const ProjectsView = memo(function ProjectsView({
   useEffect(() => {
     void loadMobileInfos();
   }, [loadMobileInfos, projectsMobileKey]);
+
+  useEffect(() => {
+    void loadDevServerStatuses();
+  }, [loadDevServerStatuses, projectsProxyKey]);
 
   useEffect(() => {
     if (!sharedLoaded) {
@@ -539,6 +576,32 @@ export const ProjectsView = memo(function ProjectsView({
       onNotify("err", formatError(err));
     } finally {
       setBusyKey(null);
+    }
+  };
+
+  const handleToggleDevServer = async (project: Project, enabled: boolean) => {
+    if (isBusy) {
+      return;
+    }
+    setBusyKey(`devserver-${project.id}`);
+    try {
+      const res = await toggleProjectDevServer(project.id, enabled);
+      await loadDevServerStatuses();
+      if (!mountedRef.current) {
+        return;
+      }
+      const tone = res.success ? (res.warnings?.length ? "warn" : "ok") : "err";
+      onNotify(tone, res.message);
+    } catch (err) {
+      await loadDevServerStatuses();
+      if (!mountedRef.current) {
+        return;
+      }
+      onNotify("err", formatError(err));
+    } finally {
+      if (mountedRef.current) {
+        setBusyKey(null);
+      }
     }
   };
 
@@ -1292,6 +1355,16 @@ export const ProjectsView = memo(function ProjectsView({
               const showQueueControl =
                 !isProxy &&
                 (project.framework === "laravel" || queueRunning || Boolean(queueStatus?.lastError));
+              const devStatus = isProxy ? devServerStatuses[project.id] : undefined;
+              const devRunning = Boolean(devStatus?.running);
+              const togglingDevServer = busyKey === `devserver-${project.id}`;
+              const devBadge = isProxy ? formatDevServerStatusBadge(devStatus) : null;
+              const devRuntimeLabel = isProxy ? formatDevServerRuntimeLabel(devStatus?.runtime) : "";
+              const devPresetLabel =
+                [devRuntimeLabel, devStatus?.commandLabel].filter(Boolean).join(" · ") ||
+                "Dev Server";
+              const devErrorSnippet =
+                isProxy && !devRunning ? formatDevServerErrorSnippet(devStatus) : "";
               const mobileInfo = mobileInfos[project.id];
               const mobileTypeLabel = formatMobileProjectTypeLabel(mobileInfo?.projectType);
               const runningMobile = busyKey === `run-mobile-${project.id}`;
@@ -1334,6 +1407,15 @@ export const ProjectsView = memo(function ProjectsView({
                       </span>
                     ) : (
                       <span className="pill pill-muted">{project.framework}</span>
+                    )}
+                    {isProxy && (devStatus?.supported || devRunning) && devRunning && devBadge && (
+                      <span
+                        className={`pill pill-${devBadge.tone} mono tabular`}
+                        title={devPresetLabel}
+                      >
+                        <span className="dot dot-ok" aria-hidden="true" />
+                        {devBadge.label}
+                      </span>
                     )}
                     {mobileInfo?.isMobile && mobileTypeLabel && (
                       <span className="pill pill-accent">{mobileTypeLabel}</span>
@@ -1385,15 +1467,23 @@ export const ProjectsView = memo(function ProjectsView({
                     </div>
 
                     {isProxy ? (
-                      <div className="project-path-row muted">
-                        <span className="project-path-label">Upstream:</span>
-                        <span
-                          className="mono subtle project-path-text tabular"
-                          title={upstream === "-" ? "-" : `http://${upstream}`}
-                        >
-                          {upstream === "-" ? "-" : `http://${upstream}`}
-                        </span>
-                      </div>
+                      <>
+                        <div className="project-path-row muted">
+                          <span className="project-path-label">Upstream:</span>
+                          <span
+                            className="mono subtle project-path-text tabular"
+                            title={upstream === "-" ? "-" : `http://${upstream}`}
+                          >
+                            {upstream === "-" ? "-" : `http://${upstream}`}
+                          </span>
+                        </div>
+                        {devStatus && !devStatus.supported && (
+                          <div className="project-devserver-hint muted">
+                            {devStatus.reason ||
+                              "Preset Dev Server otomatis belum terdeteksi (package.json, go.mod, atau manage.py) — jalankan server manual di target port."}
+                          </div>
+                        )}
+                      </>
                     ) : (
                       <div className="project-path-row muted">
                         <span className="project-path-label">Document root:</span>
@@ -1563,6 +1653,43 @@ export const ProjectsView = memo(function ProjectsView({
                         </span>
                       </button>
                     )}
+                    {isProxy && (devStatus?.supported || devRunning) && (
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={devRunning}
+                        aria-busy={togglingDevServer}
+                        aria-label={`Sakelar Dev Server untuk ${project.domain}`}
+                        className={`btn btn-sm btn-ghost btn-project-devserver ${
+                          devRunning ? "btn-project-devserver-running" : ""
+                        }`}
+                        disabled={isBusy}
+                        title={
+                          devRunning
+                            ? `${devPresetLabel} aktif${
+                                devStatus?.pid && devStatus.pid > 0 ? ` (PID ${devStatus.pid})` : ""
+                              }. Klik untuk menghentikan.`
+                            : `Jalankan ${devPresetLabel} on-demand di bawah Windows Job Object`
+                        }
+                        onClick={() => void handleToggleDevServer(project, !devRunning)}
+                      >
+                        <span className="btn-project-queue-left">
+                          <span
+                            className={`dot ${devRunning ? "dot-ok" : "dot-off"}`}
+                            aria-hidden="true"
+                          />
+                          <span>Dev Server</span>
+                          {devStatus?.commandLabel && (
+                            <span className="devserver-cmd-label mono">
+                              {devStatus.commandLabel}
+                            </span>
+                          )}
+                        </span>
+                        <span className="queue-state-label mono">
+                          {formatDevServerButtonState(devStatus, togglingDevServer)}
+                        </span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn btn-sm btn-ghost"
@@ -1727,6 +1854,12 @@ export const ProjectsView = memo(function ProjectsView({
                   {!isProxy && !queueRunning && queueStatus?.lastError && (
                     <div className="project-queue-error mono" role="status">
                       <strong>Queue Worker berhenti:</strong> {queueStatus.lastError}
+                    </div>
+                  )}
+
+                  {isProxy && devErrorSnippet && (
+                    <div className="project-devserver-error mono" role="status">
+                      <strong>Dev Server berhenti:</strong> {devErrorSnippet}
                     </div>
                   )}
 

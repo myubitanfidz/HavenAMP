@@ -41,6 +41,7 @@ import type {
   PortConflictInfo,
   PortStatus,
   Project,
+  ProjectDevServerStatus,
   ProjectMobileInfo,
   ProjectQueueStatus,
   ProjectSyncResult,
@@ -177,6 +178,8 @@ interface WailsAppBindings {
   SyncProjectFullEnv(projectId: string): Promise<ActionResult>;
   GetProjectQueueStatuses(): Promise<Record<string, ProjectQueueStatus>>;
   ToggleProjectQueueWorker(projectId: string, enabled: boolean): Promise<ActionResult>;
+  GetProjectDevServerStatuses(): Promise<Record<string, ProjectDevServerStatus>>;
+  ToggleProjectDevServer(projectId: string, enabled: boolean): Promise<ActionResult>;
   GetMobileDevicesState(): Promise<MobileDevicesState>;
   SetActiveMobileTarget(targetId: string): Promise<ActionResult>;
   StartAndroidAVD(avdName: string, coldBoot: boolean): Promise<ActionResult>;
@@ -1273,5 +1276,66 @@ export async function updateProjectProxyPort(
     "Runtime Wails belum siap untuk memperbarui port target reverse proxy. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
     projectId,
     proxyPort
+  );
+}
+
+/** Fetches on-demand Dev Server runtime statuses keyed by project ID. */
+export async function getProjectDevServerStatuses(): Promise<
+  Record<string, ProjectDevServerStatus>
+> {
+  if (
+    typeof window === "undefined" ||
+    typeof window.go?.main?.App?.GetProjectDevServerStatuses !== "function"
+  ) {
+    return {};
+  }
+  const raw = await invokeAppBinding(
+    "GetProjectDevServerStatuses",
+    "Runtime Wails belum siap untuk membaca status Dev Server proyek. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+  );
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
+  const normalized: Record<string, ProjectDevServerStatus> = {};
+  for (const [id, entry] of Object.entries(raw)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      continue;
+    }
+    const item = entry as Partial<ProjectDevServerStatus>;
+    normalized[id] = {
+      supported: Boolean(item.supported),
+      running: Boolean(item.running),
+      ...(typeof item.runtime === "string" && item.runtime ? { runtime: item.runtime } : {}),
+      ...(typeof item.commandLabel === "string" && item.commandLabel
+        ? { commandLabel: item.commandLabel }
+        : {}),
+      ...(typeof item.reason === "string" && item.reason ? { reason: item.reason } : {}),
+      ...(typeof item.pid === "number" && Number.isInteger(item.pid) && item.pid > 0
+        ? { pid: item.pid }
+        : {}),
+      ...(typeof item.startedAt === "string" && item.startedAt
+        ? { startedAt: item.startedAt }
+        : {}),
+      ...(typeof item.lastError === "string" && item.lastError
+        ? { lastError: item.lastError }
+        : {}),
+      ...(typeof item.lastOutput === "string" && item.lastOutput
+        ? { lastOutput: item.lastOutput }
+        : {}),
+    };
+  }
+  return normalized;
+}
+
+/** Starts or stops an on-demand proxy project Dev Server under a Windows Job Object. */
+export async function toggleProjectDevServer(
+  projectId: string,
+  enabled: boolean
+): Promise<ActionResult> {
+  return invokeAppBinding(
+    "ToggleProjectDevServer",
+    "Runtime Wails belum siap untuk mengatur Dev Server proyek. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
+    projectId,
+    enabled
   );
 }
