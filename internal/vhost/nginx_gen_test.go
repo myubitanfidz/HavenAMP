@@ -334,3 +334,146 @@ func TestNginxGeneratorMailpitConditionalHTTPAndHTTPSProxy(t *testing.T) {
 		t.Fatalf("auto.mail.test.conf seharusnya otomatis dihapus saat mailpit.exe tidak ada")
 	}
 }
+
+func TestNginxGeneratorReverseProxyHTTPHTTPSAndValidation(t *testing.T) {
+	base := t.TempDir()
+	sitesDir := filepath.Join(base, "sites-enabled")
+	confDir := filepath.Join(base, "nginx", "conf")
+	sslDir := filepath.Join(base, "ssl")
+
+	gen, err := NewNginxGenerator(NginxGeneratorConfig{
+		SitesEnabledDir: sitesDir,
+		NginxConfDir:    confDir,
+		SSLDir:          sslDir,
+		HTTPPort:        8080,
+		HTTPSPort:       8443,
+	})
+	if err != nil {
+		t.Fatalf("NewNginxGenerator: %v", err)
+	}
+
+	httpProj := Project{
+		Name:        "vite-app",
+		Domain:      "vite-app.test",
+		Type:        ProjectTypeProxy,
+		Framework:   FrameworkProxy,
+		ProxyPort:   5173,
+		AutoManaged: true,
+	}
+	httpConf, err := gen.RenderProjectConfig(httpProj)
+	if err != nil {
+		t.Fatalf("RenderProjectConfig(proxy HTTP) failed: %v", err)
+	}
+
+	proxyMustHave := []string{
+		"proxy_pass http://127.0.0.1:5173;",
+		"proxy_http_version 1.1;",
+		"proxy_set_header Upgrade $http_upgrade;",
+		"proxy_set_header Connection $connection_upgrade;",
+		"proxy_set_header Host $host;",
+		"proxy_set_header X-Real-IP $remote_addr;",
+		"proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+		"proxy_set_header X-Forwarded-Proto $scheme;",
+		"proxy_read_timeout 86400s;",
+		"proxy_buffering off;",
+	}
+	for _, want := range append([]string{
+		"listen 127.0.0.1:8080;",
+		"server_name vite-app.test *.vite-app.test;",
+	}, proxyMustHave...) {
+		if !strings.Contains(httpConf, want) {
+			t.Fatalf("proxy HTTP vhost missing %q:\n%s", want, httpConf)
+		}
+	}
+	for _, forbidden := range []string{"fastcgi_pass", `root "`, "ssl_certificate"} {
+		if strings.Contains(httpConf, forbidden) {
+			t.Fatalf("proxy HTTP vhost must not contain %q:\n%s", forbidden, httpConf)
+		}
+	}
+
+	httpsProj := httpProj
+	httpsProj.SSLEnabled = true
+	httpsConf, err := gen.RenderProjectConfig(httpsProj)
+	if err != nil {
+		t.Fatalf("RenderProjectConfig(proxy HTTPS) failed: %v", err)
+	}
+	for _, want := range append([]string{
+		"listen 127.0.0.1:8080;",
+		"return 301 https://$host:8443$request_uri;",
+		"listen 127.0.0.1:8443 ssl;",
+		"http2 on;",
+		`ssl_certificate     "` + filepath.ToSlash(filepath.Join(sslDir, "vite-app.test.crt")) + `";`,
+		`ssl_certificate_key "` + filepath.ToSlash(filepath.Join(sslDir, "vite-app.test.key")) + `";`,
+		"ssl_protocols       TLSv1.2 TLSv1.3;",
+		"ssl_session_cache   shared:SSL:10m;",
+		"ssl_session_timeout 10m;",
+	}, proxyMustHave...) {
+		if !strings.Contains(httpsConf, want) {
+			t.Fatalf("proxy HTTPS vhost missing %q:\n%s", want, httpsConf)
+		}
+	}
+	for _, forbidden := range []string{"fastcgi_pass", `root "`} {
+		if strings.Contains(httpsConf, forbidden) {
+			t.Fatalf("proxy HTTPS vhost must not contain %q:\n%s", forbidden, httpsConf)
+		}
+	}
+
+	for _, badPort := range []int{0, -5, 65536, 8080, 8443} {
+		bad := httpProj
+		bad.ProxyPort = badPort
+		if _, err := gen.RenderProjectConfig(bad); err == nil {
+			t.Fatalf("RenderProjectConfig should reject invalid/loop proxy port %d", badPort)
+		}
+	}
+
+	noSSLGen, err := NewNginxGenerator(NginxGeneratorConfig{
+		SitesEnabledDir: sitesDir,
+		NginxConfDir:    confDir,
+		HTTPPort:        80,
+		HTTPSPort:       443,
+	})
+	if err != nil {
+		t.Fatalf("NewNginxGenerator noSSL: %v", err)
+	}
+	if _, err := noSSLGen.RenderProjectConfig(httpsProj); err == nil {
+		t.Fatalf("RenderProjectConfig(proxy HTTPS) should fail when SSLDir is empty")
+	}
+
+	// Default port 443 redirect omits :443, and SyncAll writes mixed PHP + proxy vhosts cleanly.
+	defaultGen, err := NewNginxGenerator(NginxGeneratorConfig{
+		SitesEnabledDir: sitesDir,
+		NginxConfDir:    confDir,
+		SSLDir:          sslDir,
+		HTTPPort:        80,
+		HTTPSPort:       443,
+		GlobalFastCGIPort: 9082,
+	})
+	if err != nil {
+		t.Fatalf("NewNginxGenerator default ports: %v", err)
+	}
+	defaultHTTPS, err := defaultGen.RenderProjectConfig(httpsProj)
+	if err != nil {
+		t.Fatalf("RenderProjectConfig(proxy HTTPS default 443) failed: %v", err)
+	}
+	if !strings.Contains(defaultHTTPS, "return 301 https://$host$request_uri;") {
+		t.Fatalf("default HTTPS redirect should omit :443:\n%s", defaultHTTPS)
+	}
+	phpProj := Project{
+		Name:         "php-site",
+		Domain:       "php-site.test",
+		DocumentRoot: filepath.Join(base, "php-site"),
+		Framework:    FrameworkPHP,
+		AutoManaged:  true,
+	}
+	if _, err := defaultGen.SyncAll([]Project{phpProj, httpsProj}); err != nil {
+		t.Fatalf("SyncAll mixed PHP+proxy failed: %v", err)
+	}
+	mixedPHP, err := os.ReadFile(filepath.Join(sitesDir, AutoConfigFilename(phpProj.Domain)))
+	if err != nil || !strings.Contains(string(mixedPHP), "fastcgi_pass 127.0.0.1:9082;") {
+		t.Fatalf("mixed PHP vhost invalid: err=%v content=%s", err, string(mixedPHP))
+	}
+	mixedProxy, err := os.ReadFile(filepath.Join(sitesDir, AutoConfigFilename(httpsProj.Domain)))
+	if err != nil || !strings.Contains(string(mixedProxy), "proxy_pass http://127.0.0.1:5173;") {
+		t.Fatalf("mixed proxy vhost invalid: err=%v content=%s", err, string(mixedProxy))
+	}
+}

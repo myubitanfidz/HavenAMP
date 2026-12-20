@@ -960,3 +960,93 @@ func TestSyncHostsContentDeduplicatesUnmanagedEntries(t *testing.T) {
         })
     }
 }
+
+func TestRegistryProxyLifecycleAndLegacyBackwardCompat(t *testing.T) {
+    baseDir := t.TempDir()
+    registryPath := filepath.Join(baseDir, "config", "projects.json")
+    if err := os.MkdirAll(filepath.Dir(registryPath), 0o755); err != nil {
+        t.Fatalf("mkdir config: %v", err)
+    }
+
+    legacyDir := filepath.Join(baseDir, "legacy-app")
+    if err := os.MkdirAll(legacyDir, 0o755); err != nil {
+        t.Fatalf("mkdir legacy-app: %v", err)
+    }
+    legacyJSON := fmt.Sprintf(`{"projects":[{"id":"prj_legacy","name":"legacy-app","domain":"legacy-app.test","rootPath":%q,"documentRoot":%q,"framework":"php","sslEnabled":false,"autoManaged":true}]}`, legacyDir, legacyDir)
+    if err := os.WriteFile(registryPath, []byte(legacyJSON), 0o644); err != nil {
+        t.Fatalf("write legacy projects.json: %v", err)
+    }
+
+    reg, err := NewRegistry(registryPath)
+    if err != nil {
+        t.Fatalf("NewRegistry legacy: %v", err)
+    }
+    legacy, ok := reg.Get("prj_legacy")
+    if !ok {
+        t.Fatalf("proyek legacy tidak ditemukan")
+    }
+    if legacy.EffectiveProjectType() != ProjectTypePHP || legacy.IsProxy() {
+        t.Fatalf("proyek legacy tanpa field type harus default ke php: %+v", legacy)
+    }
+
+    if _, err := reg.SetProxyPort(legacy.ID, 3000, 80, 443); err == nil {
+        t.Fatalf("SetProxyPort harus menolak proyek non-proxy")
+    }
+
+    nodeDir := filepath.Join(baseDir, "node-api")
+    if err := os.MkdirAll(nodeDir, 0o755); err != nil {
+        t.Fatalf("mkdir node-api: %v", err)
+    }
+    if _, err := reg.AddProxy(nodeDir, "api-loop", 80, 80, 443); err == nil {
+        t.Fatalf("AddProxy harus menolak port bentrok HTTP")
+    }
+    if _, err := reg.AddProxy(nodeDir, "api-ssl-loop", 443, 80, 443); err == nil {
+        t.Fatalf("AddProxy harus menolak port bentrok HTTPS")
+    }
+    if _, err := reg.AddProxy(nodeDir, "api-zero", 0, 80, 443); err == nil {
+        t.Fatalf("AddProxy harus menolak port 0")
+    }
+
+    proxyProj, err := reg.AddProxy(nodeDir, "node-api", 3000, 80, 443)
+    if err != nil {
+        t.Fatalf("AddProxy valid gagal: %v", err)
+    }
+    if !proxyProj.IsProxy() || proxyProj.Type != ProjectTypeProxy || proxyProj.Framework != FrameworkProxy || proxyProj.ProxyPort != 3000 || proxyProj.PHPVersion != "" {
+        t.Fatalf("proyek proxy tidak sesuai: %+v", proxyProj)
+    }
+
+    if _, err := reg.SetPHPVersion(proxyProj.ID, "php-8.3"); err == nil {
+        t.Fatalf("SetPHPVersion harus menolak proyek proxy")
+    }
+    if _, err := reg.SetProxyPort(proxyProj.ID, 443, 80, 443); err == nil {
+        t.Fatalf("SetProxyPort harus menolak port bentrok HTTPS")
+    }
+    updated, err := reg.SetProxyPort(proxyProj.ID, 5173, 80, 443)
+    if err != nil || updated.ProxyPort != 5173 {
+        t.Fatalf("SetProxyPort(5173) gagal: %+v (%v)", updated, err)
+    }
+
+    movedDir := filepath.Join(baseDir, "node-api-moved")
+    if err := os.MkdirAll(filepath.Join(movedDir, "public"), 0o755); err != nil {
+        t.Fatalf("mkdir movedDir: %v", err)
+    }
+    if err := os.WriteFile(filepath.Join(movedDir, "public", "index.php"), []byte("<?php"), 0o644); err != nil {
+        t.Fatalf("write dummy index.php: %v", err)
+    }
+    relocated, err := reg.Relocate(proxyProj.ID, movedDir)
+    if err != nil {
+        t.Fatalf("Relocate proyek proxy gagal: %v", err)
+    }
+    if relocated.Framework != FrameworkProxy || relocated.DocumentRoot != movedDir || relocated.ProxyPort != 5173 || !relocated.IsProxy() {
+        t.Fatalf("Relocate proyek proxy harus mempertahankan FrameworkProxy dan DocumentRoot=absRoot: %+v", relocated)
+    }
+
+    reloaded, err := NewRegistry(registryPath)
+    if err != nil {
+        t.Fatalf("reload Registry: %v", err)
+    }
+    got, ok := reloaded.Get(proxyProj.ID)
+    if !ok || !got.IsProxy() || got.ProxyPort != 5173 || got.Framework != FrameworkProxy {
+        t.Fatalf("proyek proxy setelah reload tidak cocok: %+v", got)
+    }
+}

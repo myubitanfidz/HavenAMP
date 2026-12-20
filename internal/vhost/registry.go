@@ -10,6 +10,8 @@ import (
     "strings"
     "sync"
     "time"
+
+    "havenamp/internal/config"
 )
 
 const (
@@ -18,7 +20,10 @@ const (
     FrameworkWordPress = "wordpress"
     FrameworkPHP       = "php"
     FrameworkStatic    = "static"
+    FrameworkProxy     = "proxy"
     PHPVersionGlobal   = "global"
+    ProjectTypePHP     = config.ProjectTypePHP
+    ProjectTypeProxy   = config.ProjectTypeProxy
 )
 
 var safeProjectPHPVersionPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
@@ -31,11 +36,23 @@ type Project struct {
     RootPath     string    `json:"rootPath"`
     DocumentRoot string    `json:"documentRoot"`
     Framework    string    `json:"framework"`
+    Type         string    `json:"type,omitempty"`
+    ProxyPort    int       `json:"proxyPort,omitempty"`
     PHPVersion   string    `json:"phpVersion,omitempty"`
     SSLEnabled   bool      `json:"sslEnabled"`
     AutoManaged  bool      `json:"autoManaged"`
     CreatedAt    time.Time `json:"createdAt"`
     UpdatedAt    time.Time `json:"updatedAt"`
+}
+
+// EffectiveProjectType mengembalikan tipe proyek efektif ("php" bila kosong untuk kompatibilitas projects.json lama).
+func (p Project) EffectiveProjectType() string {
+    return config.EffectiveProjectType(p.Type)
+}
+
+// IsProxy mengembalikan true jika proyek ini memakai upstream reverse proxy loopback.
+func (p Project) IsProxy() bool {
+    return p.EffectiveProjectType() == ProjectTypeProxy
 }
 
 type registryFile struct {
@@ -148,6 +165,109 @@ func (r *Registry) Add(rootPath string, customDomain string) (Project, error) {
     return project, nil
 }
 
+// AddProxy mendaftarkan proyek reverse proxy loopback (127.0.0.1:<proxyPort>) tanpa syarat public/ atau file PHP.
+func (r *Registry) AddProxy(rootPath string, customDomain string, proxyPort, nginxHTTPPort, nginxHTTPSPort int) (Project, error) {
+    absRoot, err := validateDirectory(rootPath)
+    if err != nil {
+        return Project{}, err
+    }
+    if err := config.ValidateProxyPort(proxyPort, nginxHTTPPort, nginxHTTPSPort); err != nil {
+        return Project{}, err
+    }
+
+    projectName := filepath.Base(absRoot)
+    rawDomain := customDomain
+    if strings.TrimSpace(rawDomain) == "" {
+        rawDomain = projectName
+    }
+
+    domain, err := NormalizeDomain(rawDomain)
+    if err != nil {
+        return Project{}, err
+    }
+    if IsReservedDomain(domain) {
+        return Project{}, fmt.Errorf("domain %q dicadangkan oleh HavenAMP dan tidak boleh dipakai proyek", domain)
+    }
+
+    r.mu.Lock()
+    defer r.mu.Unlock()
+
+    for _, existing := range r.projects {
+        if strings.EqualFold(existing.Domain, domain) {
+            return Project{}, fmt.Errorf("domain %q sudah digunakan oleh proyek %q", domain, existing.Name)
+        }
+        if normalizePathKey(existing.RootPath) == normalizePathKey(absRoot) {
+            return Project{}, fmt.Errorf("folder %q sudah terdaftar sebagai proyek %q", absRoot, existing.Domain)
+        }
+    }
+
+    now := time.Now().UTC()
+    project := Project{
+        ID:           r.generateUniqueIDLocked(projectName),
+        Name:         projectName,
+        Domain:       domain,
+        RootPath:     absRoot,
+        DocumentRoot: absRoot,
+        Framework:    FrameworkProxy,
+        Type:         ProjectTypeProxy,
+        ProxyPort:    proxyPort,
+        PHPVersion:   "",
+        SSLEnabled:   false,
+        AutoManaged:  true,
+        CreatedAt:    now,
+        UpdatedAt:    now,
+    }
+
+    r.projects = append(r.projects, project)
+    if err := r.saveLocked(); err != nil {
+        r.projects = r.projects[:len(r.projects)-1]
+        return Project{}, err
+    }
+
+    return project, nil
+}
+
+// SetProxyPort memperbarui port upstream loopback proyek reverse proxy secara atomik.
+func (r *Registry) SetProxyPort(id string, proxyPort, nginxHTTPPort, nginxHTTPSPort int) (Project, error) {
+    if err := config.ValidateProxyPort(proxyPort, nginxHTTPPort, nginxHTTPSPort); err != nil {
+        return Project{}, err
+    }
+
+    r.mu.Lock()
+    defer r.mu.Unlock()
+
+    targetIdx := -1
+    for i, existing := range r.projects {
+        if existing.ID == id {
+            targetIdx = i
+            break
+        }
+    }
+    if targetIdx == -1 {
+        return Project{}, fmt.Errorf("proyek dengan ID %q tidak ditemukan", id)
+    }
+
+    previous := r.projects[targetIdx]
+    if !previous.IsProxy() {
+        return Project{}, fmt.Errorf("proyek %s bukan proyek reverse proxy", previous.Domain)
+    }
+    if previous.ProxyPort == proxyPort {
+        return previous, nil
+    }
+
+    updated := previous
+    updated.ProxyPort = proxyPort
+    updated.UpdatedAt = time.Now().UTC()
+
+    r.projects[targetIdx] = updated
+    if err := r.saveLocked(); err != nil {
+        r.projects[targetIdx] = previous
+        return Project{}, err
+    }
+
+    return updated, nil
+}
+
 // Relocate memindahkan jalur folder proyek yang sudah terdaftar ke lokasi/drive baru
 // sambil mendeteksi ulang document root dan mempertahankan domain proyek.
 func (r *Registry) Relocate(id string, newRootPath string) (Project, error) {
@@ -179,8 +299,13 @@ func (r *Registry) Relocate(id string, newRootPath string) (Project, error) {
     previous := r.projects[targetIdx]
     updated := previous
     updated.RootPath = absRoot
-    updated.DocumentRoot = docRoot
-    updated.Framework = framework
+    if previous.IsProxy() {
+        updated.DocumentRoot = absRoot
+        updated.Framework = FrameworkProxy
+    } else {
+        updated.DocumentRoot = docRoot
+        updated.Framework = framework
+    }
     updated.UpdatedAt = time.Now().UTC()
 
     r.projects[targetIdx] = updated
@@ -223,6 +348,9 @@ func (r *Registry) SetPHPVersion(id string, phpVersion string) (Project, error) 
     }
 
     previous := r.projects[targetIdx]
+    if previous.IsProxy() {
+        return Project{}, fmt.Errorf("proyek reverse proxy %s tidak menggunakan PHP-FPM", previous.Domain)
+    }
     if previous.PHPVersion == normalized {
         return previous, nil
     }

@@ -30,6 +30,9 @@ const (
     ProviderCloudflare = "cloudflare"
     ProviderNgrok      = "ngrok"
 
+    ProjectTypePHP   = "php"
+    ProjectTypeProxy = "proxy"
+
     MinValidPort  = 1
     MaxValidPort  = 65535
     MinPHPWorkers = 1
@@ -308,6 +311,29 @@ func Save(filePath string, cfg AppConfig) error {
 func validatePortRange(label string, port int) error {
     if port < MinValidPort || port > MaxValidPort {
         return fmt.Errorf("port %s (%d) harus berada di rentang %d-%d", label, port, MinValidPort, MaxValidPort)
+    }
+    return nil
+}
+
+// EffectiveProjectType menormalkan tipe proyek menjadi "proxy" atau default "php" (backward-compatible).
+func EffectiveProjectType(raw string) string {
+    if strings.EqualFold(strings.TrimSpace(raw), ProjectTypeProxy) {
+        return ProjectTypeProxy
+    }
+    return ProjectTypePHP
+}
+
+// ValidateProxyPort memvalidasi port upstream reverse proxy loopback dan mencegah infinite loop
+// jika port bertabrakan dengan port HTTP atau HTTPS Nginx yang aktif.
+func ValidateProxyPort(port, nginxHTTPPort, nginxHTTPSPort int) error {
+    if err := validatePortRange("Reverse Proxy", port); err != nil {
+        return err
+    }
+    if nginxHTTPPort > 0 && port == nginxHTTPPort {
+        return fmt.Errorf("port Reverse Proxy (%d) tidak boleh sama dengan port HTTP Nginx aktif (%d) untuk mencegah infinite proxy loop", port, nginxHTTPPort)
+    }
+    if nginxHTTPSPort > 0 && port == nginxHTTPSPort {
+        return fmt.Errorf("port Reverse Proxy (%d) tidak boleh sama dengan port HTTPS Nginx aktif (%d) untuk mencegah infinite proxy loop", port, nginxHTTPSPort)
     }
     return nil
 }

@@ -7,6 +7,8 @@ import (
     "os"
     "path/filepath"
     "strings"
+
+    "havenamp/internal/config"
 )
 
 const (
@@ -285,6 +287,9 @@ func (g *NginxGenerator) RenderProjectConfig(project Project) (string, error) {
     if err := ValidateDomain(project.Domain); err != nil {
         return "", fmt.Errorf("domain proyek %q tidak valid: %w", project.Name, err)
     }
+    if project.IsProxy() {
+        return g.renderProxyProjectConfig(project)
+    }
 
     docRoot := filepath.ToSlash(filepath.Clean(project.DocumentRoot))
     if strings.TrimSpace(docRoot) == "" || strings.ContainsAny(docRoot, "\r\n\";") {
@@ -406,6 +411,86 @@ server {
         tryFilesRule,
         fastCGIPass,
         fastCGIParams,
+    ), nil
+}
+
+func (g *NginxGenerator) renderProxyProjectConfig(project Project) (string, error) {
+    if err := config.ValidateProxyPort(project.ProxyPort, g.cfg.HTTPPort, g.cfg.HTTPSPort); err != nil {
+        return "", fmt.Errorf("konfigurasi reverse proxy %s tidak valid: %w", project.Domain, err)
+    }
+
+    proxyBlock := fmt.Sprintf(`    location / {
+        proxy_pass http://127.0.0.1:%d;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 86400s;
+        proxy_buffering off;
+    }`, project.ProxyPort)
+
+    if !project.SSLEnabled {
+        return fmt.Sprintf(`# Dihasilkan otomatis oleh HavenAMP (Reverse Proxy). Hapus awalan "auto." pada nama file ini jika ingin mengedit manual.
+server {
+    listen 127.0.0.1:%d;
+    server_name %s *.%s;
+
+%s
+}
+`,
+            g.cfg.HTTPPort,
+            project.Domain,
+            project.Domain,
+            proxyBlock,
+        ), nil
+    }
+
+    if strings.TrimSpace(g.cfg.SSLDir) == "" {
+        return "", errors.New("SSLDir belum dikonfigurasi pada NginxGenerator")
+    }
+
+    certPath := filepath.ToSlash(filepath.Join(g.cfg.SSLDir, project.Domain+".crt"))
+    keyPath := filepath.ToSlash(filepath.Join(g.cfg.SSLDir, project.Domain+".key"))
+
+    redirectTarget := "https://$host$request_uri"
+    if g.cfg.HTTPSPort != defaultHTTPSVHost {
+        redirectTarget = fmt.Sprintf("https://$host:%d$request_uri", g.cfg.HTTPSPort)
+    }
+
+    return fmt.Sprintf(`# Dihasilkan otomatis oleh HavenAMP (Reverse Proxy HTTPS aktif). Hapus awalan "auto." jika ingin mengedit manual.
+server {
+    listen 127.0.0.1:%d;
+    server_name %s *.%s;
+    return 301 %s;
+}
+
+server {
+    listen 127.0.0.1:%d ssl;
+    http2 on;
+    server_name %s *.%s;
+
+    ssl_certificate     "%s";
+    ssl_certificate_key "%s";
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_timeout 10m;
+
+%s
+}
+`,
+        g.cfg.HTTPPort,
+        project.Domain,
+        project.Domain,
+        redirectTarget,
+        g.cfg.HTTPSPort,
+        project.Domain,
+        project.Domain,
+        certPath,
+        keyPath,
+        proxyBlock,
     ), nil
 }
 

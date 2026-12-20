@@ -470,3 +470,45 @@ func TestMailpitConfigBackwardCompatRoundTripAndValidation(t *testing.T) {
         }
     }
 }
+
+func TestEffectiveProjectTypeAndValidateProxyPort(t *testing.T) {
+    typeCases := []struct {
+        raw  string
+        want string
+    }{
+        {"", ProjectTypePHP},
+        {"   ", ProjectTypePHP},
+        {"php", ProjectTypePHP},
+        {"PHP", ProjectTypePHP},
+        {"unknown", ProjectTypePHP},
+        {"proxy", ProjectTypeProxy},
+        {" PROXY ", ProjectTypeProxy},
+    }
+    for _, tc := range typeCases {
+        if got := EffectiveProjectType(tc.raw); got != tc.want {
+            t.Fatalf("EffectiveProjectType(%q) = %q, harap %q", tc.raw, got, tc.want)
+        }
+    }
+
+    if err := ValidateProxyPort(3000, 80, 443); err != nil {
+        t.Fatalf("ValidateProxyPort(3000, 80, 443) seharusnya valid, dapat: %v", err)
+    }
+    for _, tc := range []struct {
+        name  string
+        port  int
+        http  int
+        https int
+    }{
+        {"zero", 0, 80, 443},
+        {"negative", -1, 80, 443},
+        {"overflow", 65536, 80, 443},
+        {"collides-http", 80, 80, 443},
+        {"collides-https", 443, 80, 443},
+        {"collides-custom-http", 8080, 8080, 8443},
+        {"collides-custom-https", 8443, 8080, 8443},
+    } {
+        if err := ValidateProxyPort(tc.port, tc.http, tc.https); err == nil {
+            t.Fatalf("%s: ValidateProxyPort(%d, %d, %d) seharusnya ditolak", tc.name, tc.port, tc.http, tc.https)
+        }
+    }
+}
