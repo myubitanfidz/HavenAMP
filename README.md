@@ -6,6 +6,11 @@ Lingkungan pengembangan web lokal portabel untuk Windows 11 berbasis Go, Wails v
 
 ## Fitur Utama
 
+* **Streaming Import `.sql`/`.sql.gz`, Log & Disk Cleaner, Laci Output 4 KB & Sakelar Ekstensi PHP (`v1.13.0`):**
+  * **Streaming Import SQL/Gzip di Database:** Tombol **Import** per database pengguna (plus drag-drop `.sql` / `.sql.gz`) mengalirkan isi dump langsung lewat buffer 64 KB ke `stdin` `mysql.exe` (dekompresi `compress/gzip` on-the-fly tanpa file sementara di disk, autentikasi `MYSQL_PWD` env-only, **Windows Job Object**, ring-buffer stderr 4 KB, progress bar deterministik & tombol **Cancel**).
+  * **Log & Disk Cleaner di System Health:** Pemindaian on-demand ukuran folder log (`Nginx`, `PHP`, `MySQL / MariaDB`, `HavenAMP & Tunnel`) dengan validasi kanonis non-symlink/reparse, allowlist ketat berkas log/rotasi (data & konfigurasi MySQL terlindungi), serta aksi **Clear** per kategori / **Clear All Logs** berkonfirmasi dua langkah yang melewati berkas terkunci Windows secara anggun.
+  * **Laci Output 4 KB (Dev Server & Queue Worker):** Tombol **Output** pada kartu proyek membuka laci monospace berbatas memori (`max-height` tetap, **Refresh**/**Copy**/**Close**) yang membaca ring-buffer memori 4 KB tanpa file log disk baru. Polling 1,5 detik hanya berjalan saat laci terbuka, tab terlihat, dan proses berstatus `running` (**0 MB idle**).
+  * **Sakelar Ekstensi PHP per Versi:** Panel **Ekstensi PHP (`php.ini`)** menampilkan 16 ekstensi terkurasi (+ `.dll` tambahan di `ext/`), penanda `zend_extension`, validasi keberadaan `.dll` aktual, penulisan `php.ini` atomik (mempertahankan komentar, urutan bagian, dan mixed EOL), serialisasi `phpExtMu` + `opMu`, serta restart otomatis khusus pool PHP versi terkait.
 * **Wi-Fi LAN Access (`sslip.io`), Private Firewall & App Logcat On-Demand (`v1.12.0`):**
   * Sakelar **LAN Access** per proyek (`php` maupun `proxy`) untuk membuka proyek lokal langsung dari HP fisik di jaringan Wi-Fi yang sama lewat `<slug>.<ip>.sslip.io` (lengkap dengan **Copy URL**, deteksi perubahan IP + tombol **Sync LAN IP**, serta SAN otomatis pada sertifikat Auto-SSL lokal).
   * Isolasi ketat antarmuka LAN: proyek non-LAN tetap terkunci *loopback-only*, sementara `auto._00_lan_default.conf` menolak permintaan HTTP tak cocok dengan `return 444;` (dan `ssl_reject_handshake on;` + `return 444;` untuk HTTPS).
@@ -110,13 +115,13 @@ wails doctor
 
 ```powershell
 # Build biner lokal
-.\build.ps1 -Version "1.12.0"
+.\build.ps1 -Version "1.13.0"
 
 # Kemas paket Core ZIP + checksums.sha256
-.\build.ps1 -Version "1.12.0" -PackageRelease
+.\build.ps1 -Version "1.13.0" -PackageRelease
 
 # Kemas paket Full ZIP (memerlukan biner runtime di build\bin\runtime\bin)
-.\build.ps1 -Version "1.12.0" -PackageRelease -IncludeBinaries
+.\build.ps1 -Version "1.13.0" -PackageRelease -IncludeBinaries
 
 # Verifikasi unit test & benchmark
 go vet ./...

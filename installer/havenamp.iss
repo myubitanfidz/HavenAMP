@@ -4,7 +4,7 @@
 ;   Full: ISCC.exe /DAppVersion="1.8.1" /DFullBuild installer\havenamp.iss
 
 #ifndef AppVersion
-  #define AppVersion "1.12.0"
+  #define AppVersion "1.13.0"
 #endif
 
 #define AppName "HavenAMP"
