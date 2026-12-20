@@ -111,6 +111,78 @@ func TestParseGradleAndManifestAndPMList(t *testing.T) {
 		t.Fatalf("namespace fallback = %q, want com.example.onlyns", got)
 	}
 
+	ktsDebugSuffix := `
+	android {
+		defaultConfig {
+			applicationId = "com.example.ktsdebug"
+		}
+		buildTypes {
+			release {
+				applicationIdSuffix = ".release"
+			}
+			debug {
+				if (true) {
+					isDebuggable = true
+				}
+				applicationIdSuffix = ".debug"
+			}
+		}
+	}`
+	if got := ParseGradleApplicationID(ktsDebugSuffix); got != "com.example.ktsdebug.debug" {
+		t.Fatalf("kts debug suffix = %q, want com.example.ktsdebug.debug", got)
+	}
+
+	groovyDebugSuffix := `
+	android {
+		defaultConfig {
+			applicationId 'com.example.groovydebug'
+		}
+		buildTypes {
+			debug {
+				applicationIdSuffix '.debug'
+			}
+			release {
+				applicationIdSuffix '.release'
+			}
+		}
+	}`
+	if got := ParseGradleApplicationID(groovyDebugSuffix); got != "com.example.groovydebug.debug" {
+		t.Fatalf("groovy debug suffix = %q, want com.example.groovydebug.debug", got)
+	}
+
+	releaseOnlySuffix := `
+	android {
+		defaultConfig {
+			applicationId = "com.example.relonly"
+		}
+		buildTypes {
+			release {
+				applicationIdSuffix = ".release"
+			}
+			debug {
+				isDebuggable = true
+			}
+		}
+	}`
+	if got := ParseGradleApplicationID(releaseOnlySuffix); got != "com.example.relonly" {
+		t.Fatalf("release-only suffix = %q, want com.example.relonly", got)
+	}
+
+	invalidDebugSuffix := `
+	android {
+		defaultConfig {
+			applicationId = "com.example.badsuffix"
+		}
+		buildTypes {
+			getByName("debug") {
+				applicationIdSuffix = ".-invalid!"
+			}
+		}
+	}`
+	if got := ParseGradleApplicationID(invalidDebugSuffix); got != "com.example.badsuffix" {
+		t.Fatalf("invalid debug suffix = %q, want com.example.badsuffix", got)
+	}
+
 	manifest := `
 	<?xml version="1.0" encoding="utf-8"?>
 	<!-- <manifest package="com.commented.manifest"> -->

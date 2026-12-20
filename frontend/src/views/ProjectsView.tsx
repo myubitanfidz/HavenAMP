@@ -1568,7 +1568,9 @@ export const ProjectsView = memo(function ProjectsView({
                           }
                           onClick={() => void handleRunOnDevice(project, mobileInfo)}
                         >
-                          {formatRunOnDeviceLabel(mobileDevicesState, runningMobile)}
+                          <span className="project-btn-run-device-label">
+                            {formatRunOnDeviceLabel(mobileDevicesState, runningMobile)}
+                          </span>
                         </button>
                         {mobileBuildRunning && (
                           <button

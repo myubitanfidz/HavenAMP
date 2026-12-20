@@ -31,9 +31,11 @@ const (
 )
 
 var (
-	reApplicationID  = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$`)
-	reGradleAppID    = regexp.MustCompile(`\bapplicationId\s*(?:=\s*)?["']([^"']+)["']`)
-	reGradleNS       = regexp.MustCompile(`\bnamespace\s*(?:=\s*)?["']([^"']+)["']`)
+	reApplicationID     = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$`)
+	reGradleAppID       = regexp.MustCompile(`\bapplicationId\s*(?:=\s*)?["']([^"']+)["']`)
+	reGradleAppIDSuffix = regexp.MustCompile(`\bapplicationIdSuffix\s*(?:=\s*)?["']([^"']+)["']`)
+	reGradleDebugBlock  = regexp.MustCompile(`\b(?:debug|(?:getByName|named|maybeCreate|create)\s*\(\s*["']debug["']\s*\))\s*\{`)
+	reGradleNS          = regexp.MustCompile(`\bnamespace\s*(?:=\s*)?["']([^"']+)["']`)
 	reManifestTag    = regexp.MustCompile(`(?s)<manifest\b(?:[^>"']|"[^"]*"|'[^']*')*>`)
 	reManifestPkg    = regexp.MustCompile(`(?:^|\s)package\s*=\s*(?:"([^"]+)"|'([^']+)')`)
 	reXMLCommentSpan = regexp.MustCompile(`(?s)<!--.*?-->`)
@@ -177,13 +179,67 @@ func firstValidSubmatch(re *regexp.Regexp, content string) string {
 	return ""
 }
 
-// ParseGradleApplicationID extracts applicationId (falling back to namespace) from Groovy or Kotlin DSL build.gradle(.kts).
+func gradleBlockBody(content string, openBrace int) string {
+	depth := 0
+	for i := openBrace; i < len(content); i++ {
+		c := content[i]
+		if c == '"' || c == '\'' {
+			quote := c
+			i++
+			for i < len(content) {
+				ch := content[i]
+				if ch == '\\' && i+1 < len(content) {
+					i += 2
+					continue
+				}
+				if ch == quote {
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if c == '{' {
+			depth++
+		} else if c == '}' {
+			depth--
+			if depth == 0 {
+				return content[openBrace+1 : i]
+			}
+		}
+	}
+	return ""
+}
+
+func extractDebugApplicationIDSuffix(cleaned string) string {
+	for _, idx := range reGradleDebugBlock.FindAllStringIndex(cleaned, -1) {
+		body := gradleBlockBody(cleaned, idx[1]-1)
+		if body == "" {
+			continue
+		}
+		if m := reGradleAppIDSuffix.FindStringSubmatch(body); len(m) > 1 {
+			return m[1]
+		}
+	}
+	return ""
+}
+
+// ParseGradleApplicationID extracts applicationId (falling back to namespace) plus any valid debug applicationIdSuffix from Groovy or Kotlin DSL build.gradle(.kts).
 func ParseGradleApplicationID(content string) string {
 	cleaned := stripGradleComments(content)
-	if id := firstValidSubmatch(reGradleAppID, cleaned); id != "" {
-		return id
+	baseID := firstValidSubmatch(reGradleAppID, cleaned)
+	if baseID == "" {
+		baseID = firstValidSubmatch(reGradleNS, cleaned)
 	}
-	return firstValidSubmatch(reGradleNS, cleaned)
+	if baseID == "" {
+		return ""
+	}
+	if suffix := extractDebugApplicationIDSuffix(cleaned); suffix != "" {
+		if combined, err := ValidateApplicationID(baseID + suffix); err == nil {
+			return combined
+		}
+	}
+	return baseID
 }
 
 // ParseManifestPackage extracts the package attribute from an AndroidManifest.xml <manifest> tag.

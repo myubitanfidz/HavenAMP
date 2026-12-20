@@ -4167,7 +4167,6 @@ dialog.project-modal {
   max-width: 220px;
   min-height: 28px;
   overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
   transition:
     transform 140ms var(--ease-out),
@@ -4175,6 +4174,14 @@ dialog.project-modal {
     border-color var(--dur-fast) ease-out,
     color var(--dur-fast) ease-out,
     opacity var(--dur-fast) ease-out;
+}
+
+.project-btn-run-device-label {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .project-btn-run-device:active:not(:disabled) {
