@@ -548,3 +548,45 @@ export interface AppLogcatSnapshot {
   error?: string;
   startedAt?: string;
 }
+
+export interface DatabaseImportStatus {
+  running: boolean;
+  database?: string;
+  fileName?: string;
+  filePath?: string;
+  isGzip?: boolean;
+  bytesRead: number;
+  totalBytes: number;
+  startedAt?: string;
+  finishedAt?: string;
+  durationMs?: number;
+  cancelled?: boolean;
+  completed?: boolean;
+  error?: string;
+}
+
+export type LogCategoryId = "nginx" | "php" | "mysql" | "app";
+
+export interface LogCategoryUsage {
+  category: LogCategoryId;
+  label: string;
+  fileCount: number;
+  sizeBytes: number;
+}
+
+export interface LogDiskUsageReport {
+  totalBytes: number;
+  totalFiles: number;
+  categories: LogCategoryUsage[];
+  scannedAt: string;
+}
+
+export interface LogCleanResult {
+  success: boolean;
+  message: string;
+  freedBytes: number;
+  cleanedFiles: number;
+  skippedFiles: number;
+  categories: LogCategoryId[];
+  warnings?: string[];
+}

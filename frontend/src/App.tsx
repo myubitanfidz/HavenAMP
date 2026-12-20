@@ -9,6 +9,7 @@ import {
   isCustomBackgroundActive,
   normalizeAppearanceSettings,
 } from "./lib/appearanceHelpers";
+import { isSupportedSQLDumpPath } from "./lib/importLogHelpers";
 import {
   formatError,
   getAppearanceSettings,
@@ -267,7 +268,7 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [isWindowActive, refreshDashboard]);
 
-  // Arahkan file .zip ke Modul & Versi, .sql ke Database, dan folder ke Proyek.
+  // Arahkan file .zip ke Modul & Versi, .sql / .sql.gz ke Database, dan folder ke Proyek.
   useEffect(() => {
     return subscribeWailsEvent<string[]>("havenamp:file-drop", (paths) => {
       if (!Array.isArray(paths) || paths.length === 0) {
@@ -280,7 +281,7 @@ export default function App() {
         setDroppedZipPath(firstPath);
         return;
       }
-      if (lower.endsWith(".sql")) {
+      if (isSupportedSQLDumpPath(firstPath)) {
         setPage("database");
         setDroppedSQLPath(firstPath);
         return;

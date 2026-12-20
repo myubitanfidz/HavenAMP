@@ -4934,3 +4934,243 @@ dialog.logcat-modal[open] {
     transform: none;
   }
 }
+
+/* Streaming SQL Import Progress Banner */
+.db-import-progress {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-height: 68px;
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  font-variant-numeric: tabular-nums;
+}
+
+.db-import-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+}
+
+.db-import-progress-meta {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.db-import-progress-title {
+  font-size: 13px;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.db-import-progress-file {
+  font-size: 12px;
+  color: var(--text-muted);
+  min-width: 0;
+}
+
+.db-import-progress-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-shrink: 0;
+}
+
+.db-import-progress-bytes {
+  font-size: 12px;
+  color: var(--text-muted);
+  min-width: 155px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.db-import-progress-pct {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  min-width: 40px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.db-import-progress-track {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: var(--border);
+}
+
+.db-import-progress-fill {
+  width: 100%;
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform var(--dur-fast) var(--ease-out);
+  will-change: transform;
+}
+
+.db-import-progress-fill.is-indeterminate {
+  transform: scaleX(0.35);
+  animation: db-import-indeterminate 1.2s var(--ease-out) infinite;
+}
+
+@keyframes db-import-indeterminate {
+  0% {
+    transform: translateX(-35%) scaleX(0.35);
+  }
+  100% {
+    transform: translateX(100%) scaleX(0.35);
+  }
+}
+
+/* Log & Disk Cleaner Card */
+.log-cleaner-card {
+  margin-top: var(--space-4);
+}
+
+.log-cleaner-header {
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.log-cleaner-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.log-cleaner-total-pill {
+  font-variant-numeric: tabular-nums;
+}
+
+.log-cleaner-actions {
+  flex-wrap: wrap;
+}
+
+.log-cleaner-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-height: 224px;
+}
+
+.log-cleaner-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+@media (max-width: 720px) {
+  .log-cleaner-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.log-cleaner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-height: 52px;
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+}
+
+.log-cleaner-row-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.log-cleaner-cat-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.log-cleaner-cat-count {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.log-cleaner-row-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-shrink: 0;
+}
+
+.log-cleaner-cat-size {
+  font-size: 12.5px;
+  color: var(--text);
+  min-width: 68px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.log-cleaner-clear-btn {
+  min-width: 64px;
+}
+
+.log-cleaner-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-height: 112px;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+}
+
+.log-cleaner-error-text {
+  font-size: 13px;
+  color: var(--danger-text);
+}
+
+.log-cleaner-feedback {
+  min-height: 20px;
+  font-size: 12.5px;
+  line-height: 20px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.log-cleaner-feedback.is-ok {
+  color: var(--success-text);
+}
+
+.log-cleaner-feedback.is-warn {
+  color: var(--warning-text);
+}
+
+.log-cleaner-feedback.is-err {
+  color: var(--danger-text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .db-import-progress-fill {
+    transition: none;
+  }
+
+  .db-import-progress-fill.is-indeterminate {
+    animation: none;
+    transform: scaleX(0.35);
+  }
+}

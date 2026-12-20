@@ -1,12 +1,25 @@
-import { Fragment, memo, useCallback, useEffect, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useRef, useState } from "react";
 import { DatabaseSnapshotCard } from "../components/DatabaseSnapshotCard";
 import {
   isSystemDatabase,
   suggestCloneDatabaseName,
   validateCloneTargetName,
 } from "../lib/dbBackupHelpers";
-import { duplicateDatabase, formatError, havenampApi } from "../lib/wailsBridge";
-import type { DatabaseInfo, DatabaseOverview } from "../types/havenamp";
+import {
+  calculateProgressPercent,
+  extractWindowsFileName,
+  formatByteSize,
+} from "../lib/importLogHelpers";
+import {
+  cancelDatabaseImport,
+  duplicateDatabase,
+  formatError,
+  getDatabaseImportStatus,
+  havenampApi,
+  importDatabaseSQL,
+  pickSQLDumpFile,
+} from "../lib/wailsBridge";
+import type { DatabaseImportStatus, DatabaseInfo, DatabaseOverview } from "../types/havenamp";
 
 interface DatabaseViewProps {
   droppedSQLPath: string | null;
@@ -33,6 +46,21 @@ export const DatabaseView = memo(function DatabaseView({
   const [cloneTargetName, setCloneTargetName] = useState("");
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [snapshotRefreshToken, setSnapshotRefreshToken] = useState(0);
+  const [importStatus, setImportStatus] = useState<DatabaseImportStatus | null>(null);
+  const [cancelPending, setCancelPending] = useState(false);
+
+  const mountedRef = useRef(true);
+  const pollTimerRef = useRef<number | null>(null);
+  const pollGenRef = useRef(0);
+  const importInFlightRef = useRef(false);
+
+  const stopImportPolling = useCallback(() => {
+    pollGenRef.current += 1;
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
 
   const loadData = useCallback(async () => {
     try {
@@ -71,13 +99,79 @@ export const DatabaseView = memo(function DatabaseView({
     void loadData();
   }, [loadData]);
 
+  const startImportPolling = useCallback(
+    (activeGen: number, notifyOnDone: boolean) => {
+      let inFlight = false;
+      const pollOnce = () => {
+        if (inFlight || !mountedRef.current || pollGenRef.current !== activeGen) {
+          return;
+        }
+        inFlight = true;
+        void getDatabaseImportStatus()
+          .then((status) => {
+            if (!mountedRef.current || pollGenRef.current !== activeGen) {
+              return;
+            }
+            if (status.running) {
+              setImportStatus(status);
+              return;
+            }
+            stopImportPolling();
+            setImportStatus(null);
+            setCancelPending(false);
+            if (notifyOnDone) {
+              void loadData();
+              if (status.cancelled) {
+                onNotify("warn", "Impor SQL dibatalkan.");
+              } else if (status.error) {
+                onNotify("err", status.error);
+              } else if (status.completed) {
+                const target = status.database ? ` ke database ${status.database}` : "";
+                onNotify("ok", `Impor SQL${target} berhasil.`);
+              }
+            }
+          })
+          .catch(() => {
+            // Keep polling active import; transient status read errors resolve on next tick.
+          })
+          .finally(() => {
+            inFlight = false;
+          });
+      };
+      pollTimerRef.current = window.setInterval(pollOnce, 500);
+    },
+    [loadData, onNotify, stopImportPolling]
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const recoveryGen = pollGenRef.current;
+    void getDatabaseImportStatus()
+      .then((status) => {
+        if (!mountedRef.current || pollGenRef.current !== recoveryGen) {
+          return;
+        }
+        if (status.running) {
+          setImportStatus(status);
+          startImportPolling(recoveryGen, true);
+        }
+      })
+      .catch(() => {
+        // Ignore recovery errors when Wails binding is unavailable.
+      });
+    return () => {
+      mountedRef.current = false;
+      stopImportPolling();
+    };
+  }, [startImportPolling, stopImportPolling]);
+
   useEffect(() => {
     if (!droppedSQLPath) {
       return;
     }
     setPendingSQLPath(droppedSQLPath);
     onConsumeSQLDrop();
-    onNotify("ok", "File .sql diterima. Pilih database target lalu klik Jalankan Impor.");
+    onNotify("ok", "File .sql / .sql.gz diterima. Pilih database target lalu klik Run Import.");
   }, [droppedSQLPath, onConsumeSQLDrop, onNotify]);
 
   const toggleMySQL = async () => {
@@ -154,24 +248,108 @@ export const DatabaseView = memo(function DatabaseView({
     }
   };
 
-  const handleImportForDB = async (dbName: string, presetFile?: string) => {
-    setBusyKey(`import-${dbName}`);
-    try {
-      const sqlFile =
-        presetFile || (await havenampApi.PickSQLFileDialog(`Pilih File .sql untuk ${dbName}`));
-      if (!sqlFile) {
+  const runImport = useCallback(
+    async (dbName: string, filePath: string, fromPicker = false) => {
+      if ((!fromPicker && importInFlightRef.current) || busyKey !== null || importStatus?.running) {
+        if (fromPicker) {
+          importInFlightRef.current = false;
+        }
         return;
       }
-      await havenampApi.ImportDatabaseSQL(dbName, sqlFile);
-      if (presetFile) {
-        setPendingSQLPath(null);
+      importInFlightRef.current = true;
+      stopImportPolling();
+      const activeGen = pollGenRef.current;
+      setBusyKey(`import-${dbName}`);
+      setCancelPending(false);
+      setImportStatus({
+        running: true,
+        database: dbName,
+        fileName: extractWindowsFileName(filePath),
+        filePath,
+        isGzip: filePath.toLowerCase().endsWith(".sql.gz"),
+        bytesRead: 0,
+        totalBytes: 0,
+      });
+      startImportPolling(activeGen, false);
+
+      try {
+        const res = await importDatabaseSQL(dbName, filePath);
+        stopImportPolling();
+        const finalStatus = await getDatabaseImportStatus().catch(() => null);
+        if (!mountedRef.current) {
+          return;
+        }
+        setImportStatus(finalStatus?.running ? finalStatus : null);
+        setPendingSQLPath((curr) => (curr === filePath ? null : curr));
+        await loadData();
+        if (!mountedRef.current) {
+          return;
+        }
+        if (finalStatus?.cancelled) {
+          onNotify("warn", res.message || "Impor SQL dibatalkan.");
+        } else if (res.success) {
+          onNotify("ok", res.message || `Impor SQL ke database ${dbName} berhasil.`);
+        } else {
+          onNotify("err", res.message || "Impor SQL gagal.");
+        }
+      } catch (err) {
+        stopImportPolling();
+        if (mountedRef.current) {
+          setImportStatus(null);
+          onNotify("err", formatError(err));
+        }
+      } finally {
+        importInFlightRef.current = false;
+        if (mountedRef.current) {
+          setBusyKey(null);
+          setCancelPending(false);
+        }
       }
-      await loadData();
-      onNotify("ok", `Impor SQL ke database ${dbName} berhasil.`);
+    },
+    [busyKey, importStatus?.running, loadData, onNotify, startImportPolling, stopImportPolling]
+  );
+
+  const handlePickAndImport = async (dbName: string) => {
+    if (importInFlightRef.current || busyKey !== null || importStatus?.running) {
+      return;
+    }
+    importInFlightRef.current = true;
+    try {
+      const picked = await pickSQLDumpFile();
+      if (!picked.success && !picked.message) {
+        importInFlightRef.current = false;
+        return;
+      }
+      if (!picked.success) {
+        importInFlightRef.current = false;
+        onNotify("err", picked.message);
+        return;
+      }
+      if (!picked.data) {
+        importInFlightRef.current = false;
+        return;
+      }
+      await runImport(dbName, picked.data, true);
     } catch (err) {
+      importInFlightRef.current = false;
       onNotify("err", formatError(err));
-    } finally {
-      setBusyKey(null);
+    }
+  };
+
+  const handleCancelImport = async () => {
+    if (cancelPending || !importStatus?.running) {
+      return;
+    }
+    setCancelPending(true);
+    try {
+      const res = await cancelDatabaseImport();
+      if (!res.success && res.message) {
+        setCancelPending(false);
+        onNotify("warn", res.message);
+      }
+    } catch (err) {
+      setCancelPending(false);
+      onNotify("err", formatError(err));
     }
   };
 
@@ -239,6 +417,16 @@ export const DatabaseView = memo(function DatabaseView({
   };
 
   const mysqlRunning = info?.mysql.running ?? false;
+  const importing = Boolean(importStatus?.running) || Boolean(busyKey?.startsWith("import-"));
+  const interactionLocked = busyKey !== null || importing;
+  const importBytesRead = importStatus?.bytesRead ?? 0;
+  const importTotalBytes = importStatus?.totalBytes ?? 0;
+  const hasImportTotal = importTotalBytes > 0;
+  const importPercent = hasImportTotal
+    ? calculateProgressPercent(importBytesRead, importTotalBytes)
+    : 0;
+  const importDisplayFile =
+    importStatus?.fileName || extractWindowsFileName(importStatus?.filePath ?? "") || "dump.sql";
 
   return (
     <div className="page">
@@ -247,7 +435,7 @@ export const DatabaseView = memo(function DatabaseView({
           <h2 className="page-title">Database</h2>
           <p className="page-desc">
             Manage local MySQL, open Adminer at <span className="mono">db.test</span>, and
-            import or export <span className="mono">.sql</span> dumps.
+            import or export <span className="mono">.sql / .sql.gz</span> dumps.
           </p>
         </div>
 
@@ -255,7 +443,7 @@ export const DatabaseView = memo(function DatabaseView({
           <button
             type="button"
             className="btn btn-primary"
-            disabled={busyKey !== null || !info?.adminerAvailable}
+            disabled={interactionLocked || !info?.adminerAvailable}
             onClick={handleOpenAdminer}
           >
             {busyKey === "adminer" ? "Opening..." : "Open db.test"}
@@ -263,7 +451,7 @@ export const DatabaseView = memo(function DatabaseView({
           <button
             type="button"
             className={`btn ${mysqlRunning ? "btn-danger-ghost" : "btn-success"}`}
-            disabled={busyKey !== null || !info?.mysql.installed}
+            disabled={interactionLocked || !info?.mysql.installed}
             onClick={toggleMySQL}
           >
             {mysqlRunning ? "Stop MySQL" : "Start MySQL"}
@@ -351,6 +539,57 @@ export const DatabaseView = memo(function DatabaseView({
         </div>
       </div>
 
+      {importStatus?.running && (
+        <section
+          className="db-import-progress"
+          role="status"
+          aria-live="polite"
+          aria-label="Streaming SQL import progress"
+        >
+          <div className="db-import-progress-head">
+            <div className="db-import-progress-meta">
+              <strong className="db-import-progress-title">
+                Importing into <span className="mono">{importStatus.database || "database"}</span>
+              </strong>
+              <span className="db-import-progress-file mono truncate" title={importDisplayFile}>
+                {importDisplayFile}
+              </span>
+            </div>
+            <div className="db-import-progress-actions">
+              <span className="db-import-progress-bytes mono">
+                {hasImportTotal
+                  ? `${formatByteSize(importBytesRead)} / ${formatByteSize(importTotalBytes)}`
+                  : formatByteSize(importBytesRead)}
+              </span>
+              <span className="db-import-progress-pct mono">
+                {hasImportTotal ? `${importPercent}%` : "…"}
+              </span>
+              <button
+                type="button"
+                className="btn btn-xs btn-danger-ghost"
+                disabled={cancelPending}
+                onClick={() => void handleCancelImport()}
+              >
+                {cancelPending ? "Cancelling..." : "Cancel"}
+              </button>
+            </div>
+          </div>
+          <div
+            className="db-import-progress-track"
+            role="progressbar"
+            aria-label={`Import progress for ${importStatus.database ?? "database"}`}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={hasImportTotal ? importPercent : undefined}
+          >
+            <div
+              className={`db-import-progress-fill${hasImportTotal ? "" : " is-indeterminate"}`}
+              style={hasImportTotal ? { transform: `scaleX(${importPercent / 100})` } : undefined}
+            />
+          </div>
+        </section>
+      )}
+
       {pendingSQLPath && (
         <div className="notice notice-info" style={{ flexWrap: "wrap", alignItems: "center" }}>
           <div style={{ minWidth: 0, flex: "1 1 260px" }}>
@@ -362,7 +601,7 @@ export const DatabaseView = memo(function DatabaseView({
               aria-label="Target database for SQL import"
               value={importTargetDB}
               onChange={(e) => setImportTargetDB(e.target.value)}
-              disabled={!mysqlRunning || databases.length === 0}
+              disabled={interactionLocked || !mysqlRunning || databases.length === 0}
             >
               {databases.length === 0 ? (
                 <option value="">Create a database first</option>
@@ -377,15 +616,15 @@ export const DatabaseView = memo(function DatabaseView({
             <button
               type="button"
               className="btn btn-sm btn-primary"
-              disabled={busyKey !== null || !mysqlRunning || !importTargetDB}
-              onClick={() => handleImportForDB(importTargetDB, pendingSQLPath)}
+              disabled={interactionLocked || !mysqlRunning || !importTargetDB}
+              onClick={() => void runImport(importTargetDB, pendingSQLPath)}
             >
-              {busyKey?.startsWith("import-") ? "Importing..." : "Run Import"}
+              {importing ? "Importing..." : "Run Import"}
             </button>
             <button
               type="button"
               className="btn btn-sm btn-ghost"
-              disabled={busyKey !== null}
+              disabled={interactionLocked}
               onClick={() => setPendingSQLPath(null)}
             >
               Cancel
@@ -405,7 +644,7 @@ export const DatabaseView = memo(function DatabaseView({
             </div>
             <div className="panel-subtitle">
               <span className="mono">utf8mb4_unicode_ci</span> · drop{" "}
-              <span className="mono">.sql</span> to import
+              <span className="mono">.sql / .sql.gz</span> to import
             </div>
           </div>
 
@@ -416,20 +655,20 @@ export const DatabaseView = memo(function DatabaseView({
               aria-label="New database name"
               placeholder="new_database_name"
               value={newDBName}
-              disabled={!mysqlRunning || busyKey !== null}
+              disabled={!mysqlRunning || interactionLocked}
               onChange={(e) => setNewDBName(e.target.value)}
             />
             <button
               type="submit"
               className="btn btn-sm btn-primary"
-              disabled={!mysqlRunning || busyKey !== null || !newDBName.trim()}
+              disabled={!mysqlRunning || interactionLocked || !newDBName.trim()}
             >
               {busyKey === "create-db" ? "Creating..." : "Create"}
             </button>
             <button
               type="button"
               className="btn btn-sm btn-ghost"
-              disabled={!mysqlRunning || busyKey !== null}
+              disabled={!mysqlRunning || interactionLocked}
               onClick={() => void loadData()}
             >
               Refresh
@@ -440,12 +679,12 @@ export const DatabaseView = memo(function DatabaseView({
         {!mysqlRunning ? (
           <div className="empty-state">
             Start MySQL to inspect local databases and import or export{" "}
-            <span className="mono">.sql</span> files.
+            <span className="mono">.sql / .sql.gz</span> files.
           </div>
         ) : databases.length === 0 ? (
           <div className="empty-state">
             No user databases yet. Create a database above or drop a{" "}
-            <span className="mono">.sql</span> file to import.
+            <span className="mono">.sql / .sql.gz</span> file to import.
           </div>
         ) : (
           <div
@@ -466,6 +705,10 @@ export const DatabaseView = memo(function DatabaseView({
               <tbody>
                 {databases.map((dbItem) => {
                   const isCloningThis = busyKey === `clone-${dbItem.name}`;
+                  const isImportingThis =
+                    busyKey === `import-${dbItem.name}` ||
+                    (Boolean(importStatus?.running) && importStatus?.database === dbItem.name);
+                  const isSystemDB = isSystemDatabase(dbItem.name);
                   const showCloneRow = cloneSourceDB === dbItem.name;
                   return (
                     <Fragment key={dbItem.name}>
@@ -475,27 +718,29 @@ export const DatabaseView = memo(function DatabaseView({
                         <td className="col-num mono">{dbItem.sizeMb.toFixed(2)} MB</td>
                         <td className="col-actions">
                           <div className="btn-row">
+                            {!isSystemDB && (
+                              <button
+                                type="button"
+                                className="btn btn-xs btn-ghost"
+                                disabled={interactionLocked}
+                                onClick={() => void handlePickAndImport(dbItem.name)}
+                              >
+                                {isImportingThis ? "Importing..." : "Import"}
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="btn btn-xs btn-ghost"
-                              disabled={busyKey !== null}
-                              onClick={() => handleImportForDB(dbItem.name)}
-                            >
-                              {busyKey === `import-${dbItem.name}` ? "Importing..." : "Import .sql"}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-xs btn-ghost"
-                              disabled={busyKey !== null}
+                              disabled={interactionLocked}
                               onClick={() => handleExportForDB(dbItem.name)}
                             >
                               {busyKey === `export-${dbItem.name}` ? "Exporting..." : "Export .sql"}
                             </button>
-                            {!isSystemDatabase(dbItem.name) && (
+                            {!isSystemDB && (
                               <button
                                 type="button"
                                 className="btn btn-xs btn-ghost"
-                                disabled={busyKey !== null}
+                                disabled={interactionLocked}
                                 onClick={() => openCloneRow(dbItem.name)}
                               >
                                 {isCloningThis ? "Cloning..." : "Duplicate"}
@@ -504,7 +749,7 @@ export const DatabaseView = memo(function DatabaseView({
                             <button
                               type="button"
                               className="btn btn-xs btn-danger-ghost"
-                              disabled={busyKey !== null}
+                              disabled={interactionLocked}
                               onClick={() => handleDropDB(dbItem.name)}
                             >
                               {confirmDropDB === dbItem.name ? "Confirm Drop" : "Drop"}

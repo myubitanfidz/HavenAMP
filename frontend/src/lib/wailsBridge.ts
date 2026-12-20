@@ -27,12 +27,17 @@ import type {
   CreateProjectRequest,
   CreateProjectResult,
   DashboardState,
+  DatabaseImportStatus,
   DatabaseInfo,
   DatabaseOverview,
   HealthReport,
   LANIPCandidate,
   LANNetworkState,
+  LogCategoryId,
+  LogCategoryUsage,
+  LogCleanResult,
   LogContent,
+  LogDiskUsageReport,
   LogSource,
   LogcatEntry,
   LogcatFilter,
@@ -137,7 +142,12 @@ interface WailsAppBindings {
   ListDatabases(): Promise<DatabaseInfo[]>;
   CreateDatabase(name: string): Promise<void>;
   DropDatabase(name: string): Promise<void>;
-  ImportDatabaseSQL(dbName: string, sqlFilePath: string): Promise<void>;
+  ImportDatabaseSQL(dbName: string, filePath: string): Promise<ActionResult>;
+  PickSQLDumpFile(): Promise<ActionResult>;
+  CancelDatabaseImport(): Promise<ActionResult>;
+  GetDatabaseImportStatus(): Promise<DatabaseImportStatus>;
+  GetLogDiskUsage(): Promise<LogDiskUsageReport>;
+  ClearHavenAMPLogs(categories: LogCategoryId[]): Promise<LogCleanResult>;
   ExportDatabaseSQL(dbName: string, outFilePath: string): Promise<void>;
   DuplicateDatabase(sourceName: string, targetName: string): Promise<ActionResult>;
   OpenFolderInExplorer(path: string): Promise<void>;
@@ -1547,4 +1557,185 @@ export async function clearAppLogcat(): Promise<ActionResult> {
     "ClearAppLogcat",
     "Runtime Wails belum siap untuk membersihkan buffer App Logcat. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
   );
+}
+
+const VALID_LOG_CATEGORIES: ReadonlySet<string> = new Set([
+  "nginx",
+  "php",
+  "mysql",
+  "app",
+]);
+
+const LOG_CATEGORY_DEFAULT_LABELS: Record<LogCategoryId, string> = {
+  nginx: "Nginx",
+  php: "PHP",
+  mysql: "MySQL / MariaDB",
+  app: "HavenAMP & Tunnel",
+};
+
+function normalizeNonNegativeNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+function normalizeStringArray(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const list = raw.filter((item): item is string => typeof item === "string");
+  return list.length > 0 ? list : undefined;
+}
+
+function isLogCategoryId(raw: unknown): raw is LogCategoryId {
+  return typeof raw === "string" && VALID_LOG_CATEGORIES.has(raw);
+}
+
+function normalizeActionResult(raw: unknown): ActionResult {
+  const item =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Partial<Record<keyof ActionResult, unknown>>)
+      : {};
+  const warnings = normalizeStringArray(item.warnings);
+  return {
+    success: Boolean(item.success),
+    message: typeof item.message === "string" ? item.message : "",
+    ...(typeof item.data === "string" ? { data: item.data } : {}),
+    ...(warnings ? { warnings } : {}),
+  };
+}
+
+function normalizeDatabaseImportStatus(raw: unknown): DatabaseImportStatus {
+  const item =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Partial<Record<keyof DatabaseImportStatus, unknown>>)
+      : {};
+  return {
+    running: Boolean(item.running),
+    bytesRead: normalizeNonNegativeNumber(item.bytesRead),
+    totalBytes: normalizeNonNegativeNumber(item.totalBytes),
+    ...(typeof item.database === "string" && item.database ? { database: item.database } : {}),
+    ...(typeof item.fileName === "string" && item.fileName ? { fileName: item.fileName } : {}),
+    ...(typeof item.filePath === "string" && item.filePath ? { filePath: item.filePath } : {}),
+    ...(typeof item.isGzip === "boolean" ? { isGzip: item.isGzip } : {}),
+    ...(typeof item.startedAt === "string" && item.startedAt ? { startedAt: item.startedAt } : {}),
+    ...(typeof item.finishedAt === "string" && item.finishedAt
+      ? { finishedAt: item.finishedAt }
+      : {}),
+    ...(typeof item.durationMs === "number" && Number.isFinite(item.durationMs) && item.durationMs >= 0
+      ? { durationMs: item.durationMs }
+      : {}),
+    ...(typeof item.cancelled === "boolean" ? { cancelled: item.cancelled } : {}),
+    ...(typeof item.completed === "boolean" ? { completed: item.completed } : {}),
+    ...(typeof item.error === "string" && item.error ? { error: item.error } : {}),
+  };
+}
+
+function normalizeLogDiskUsageReport(raw: unknown): LogDiskUsageReport {
+  const item =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Partial<Record<keyof LogDiskUsageReport, unknown>>)
+      : {};
+  const categories: LogCategoryUsage[] = [];
+  if (Array.isArray(item.categories)) {
+    for (const entry of item.categories) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        continue;
+      }
+      const cat = entry as Partial<Record<keyof LogCategoryUsage, unknown>>;
+      if (!isLogCategoryId(cat.category)) {
+        continue;
+      }
+      categories.push({
+        category: cat.category,
+        label:
+          typeof cat.label === "string" && cat.label.trim()
+            ? cat.label
+            : LOG_CATEGORY_DEFAULT_LABELS[cat.category],
+        fileCount: normalizeNonNegativeInt(cat.fileCount),
+        sizeBytes: normalizeNonNegativeNumber(cat.sizeBytes),
+      });
+    }
+  }
+  return {
+    totalBytes: normalizeNonNegativeNumber(item.totalBytes),
+    totalFiles: normalizeNonNegativeInt(item.totalFiles),
+    categories,
+    scannedAt: typeof item.scannedAt === "string" ? item.scannedAt : "",
+  };
+}
+
+function normalizeLogCleanResult(raw: unknown): LogCleanResult {
+  const item =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Partial<Record<keyof LogCleanResult, unknown>>)
+      : {};
+  const categories = Array.isArray(item.categories)
+    ? item.categories.filter(isLogCategoryId)
+    : [];
+  const warnings = normalizeStringArray(item.warnings);
+  return {
+    success: Boolean(item.success),
+    message: typeof item.message === "string" ? item.message : "",
+    freedBytes: normalizeNonNegativeNumber(item.freedBytes),
+    cleanedFiles: normalizeNonNegativeInt(item.cleanedFiles),
+    skippedFiles: normalizeNonNegativeInt(item.skippedFiles),
+    categories,
+    ...(warnings ? { warnings } : {}),
+  };
+}
+
+/** Opens native file picker for .sql and .sql.gz database dump files. */
+export async function pickSQLDumpFile(): Promise<ActionResult> {
+  const res = await invokeAppBinding(
+    "PickSQLDumpFile",
+    "Runtime Wails belum siap untuk memilih file dump SQL. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+  );
+  return normalizeActionResult(res);
+}
+
+/** Streams a .sql or .sql.gz dump file into the target MySQL database. */
+export async function importDatabaseSQL(dbName: string, filePath: string): Promise<ActionResult> {
+  const res = await invokeAppBinding(
+    "ImportDatabaseSQL",
+    "Runtime Wails belum siap untuk mengimpor dump SQL. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
+    dbName,
+    filePath
+  );
+  return normalizeActionResult(res);
+}
+
+/** Requests cancellation for an active streaming SQL database import. */
+export async function cancelDatabaseImport(): Promise<ActionResult> {
+  const res = await invokeAppBinding(
+    "CancelDatabaseImport",
+    "Runtime Wails belum siap untuk membatalkan impor SQL. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+  );
+  return normalizeActionResult(res);
+}
+
+/** Fetches the current streaming SQL import status snapshot. */
+export async function getDatabaseImportStatus(): Promise<DatabaseImportStatus> {
+  const res = await invokeAppBinding(
+    "GetDatabaseImportStatus",
+    "Runtime Wails belum siap untuk membaca status impor SQL. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+  );
+  return normalizeDatabaseImportStatus(res);
+}
+
+/** Scans disk usage across Nginx, PHP, MySQL, and HavenAMP log folders on demand. */
+export async function getLogDiskUsage(): Promise<LogDiskUsageReport> {
+  const res = await invokeAppBinding(
+    "GetLogDiskUsage",
+    "Runtime Wails belum siap untuk memindai ukuran file log. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+  );
+  return normalizeLogDiskUsageReport(res);
+}
+
+/** Clears log files for the selected categories (empty array clears all categories). */
+export async function clearHavenAMPLogs(categories: LogCategoryId[]): Promise<LogCleanResult> {
+  const res = await invokeAppBinding(
+    "ClearHavenAMPLogs",
+    "Runtime Wails belum siap untuk membersihkan file log. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
+    categories
+  );
+  return normalizeLogCleanResult(res);
 }

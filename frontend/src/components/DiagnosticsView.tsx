@@ -13,6 +13,7 @@ import {
 } from "../lib/wailsBridge";
 import type { DiagnosticCheckID, DiagnosticReport, DiagnosticStatus } from "../types/diagnostics";
 import { DiagnosticCard, type DiagnosticHealFeedback } from "./DiagnosticCard";
+import { LogCleanerCard } from "./LogCleanerCard";
 
 interface DiagnosticsViewProps {
   report: DiagnosticReport | null;
@@ -272,6 +273,8 @@ export const DiagnosticsView = memo(function DiagnosticsView({
           </section>
         </>
       ) : null}
+
+      <LogCleanerCard onNotify={onNotify} />
     </div>
   );
 });
