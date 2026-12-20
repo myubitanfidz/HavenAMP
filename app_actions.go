@@ -477,6 +477,134 @@ func (a *App) AddProject(rootPath string, customDomain string) (ProjectSyncResul
     return result, nil
 }
 
+// AddProxyProject mendaftarkan proyek reverse proxy loopback (*.test -> 127.0.0.1:<proxyPort>),
+// mencetak vhost Nginx, reload Nginx bila aktif, lalu menyinkronkan file hosts Windows.
+func (a *App) AddProxyProject(rootPath string, customDomain string, proxyPort int) (ProjectSyncResult, error) {
+    a.opMu.Lock()
+    defer a.opMu.Unlock()
+
+    s, err := a.snapshot()
+    if err != nil {
+        return ProjectSyncResult{}, err
+    }
+    if s.registry == nil || s.vhostGen == nil {
+        return ProjectSyncResult{}, errors.New("registry proyek atau generator vhost belum siap")
+    }
+
+    proj, err := s.registry.AddProxy(rootPath, customDomain, proxyPort, s.cfg.Ports.HTTP, s.cfg.Ports.HTTPS)
+    if err != nil {
+        return ProjectSyncResult{}, err
+    }
+
+    result := a.syncVHostsAndHosts(s.registry, s.vhostGen, s.nginx, s.paths, s.runHosts, s.mailpit)
+    result.Project = &proj
+    return result, nil
+}
+
+// UpdateProjectProxyPort memperbarui port upstream loopback proyek reverse proxy,
+// menjalankan pra-validasi nginx -t, reload jika Nginx aktif, dan rollback otomatis jika gagal.
+func (a *App) UpdateProjectProxyPort(projectID string, proxyPort int) ActionResult {
+    a.opMu.Lock()
+    defer a.opMu.Unlock()
+
+    s, err := a.snapshot()
+    if err != nil {
+        return ActionResult{Success: false, Message: err.Error()}
+    }
+    if s.registry == nil || s.vhostGen == nil {
+        return ActionResult{Success: false, Message: "Registry proyek atau generator vhost belum siap"}
+    }
+
+    trimmedID := strings.TrimSpace(projectID)
+    if trimmedID == "" {
+        return ActionResult{Success: false, Message: "ID proyek tidak boleh kosong"}
+    }
+
+    proj, ok := s.registry.Get(trimmedID)
+    if !ok {
+        return ActionResult{Success: false, Message: fmt.Sprintf("Proyek dengan ID %q tidak ditemukan", trimmedID)}
+    }
+    if !proj.IsProxy() {
+        return ActionResult{Success: false, Message: fmt.Sprintf("Proyek %s bukan proyek reverse proxy", proj.Domain)}
+    }
+    if err := config.ValidateProxyPort(proxyPort, s.cfg.Ports.HTTP, s.cfg.Ports.HTTPS); err != nil {
+        return ActionResult{Success: false, Message: err.Error()}
+    }
+    if proj.ProxyPort == proxyPort {
+        return ActionResult{
+            Success: true,
+            Message: fmt.Sprintf("Port upstream %s sudah mengarah ke 127.0.0.1:%d", proj.Domain, proxyPort),
+            Data:    fmt.Sprintf("127.0.0.1:%d", proxyPort),
+        }
+    }
+
+    prevAutoConfigs, err := s.vhostGen.SnapshotAutoConfigs()
+    if err != nil {
+        return ActionResult{Success: false, Message: fmt.Sprintf("Gagal mengambil snapshot vhost: %v", err)}
+    }
+    nginxConfPath := s.paths.NginxConfFile()
+    prevNginxConf, prevNginxConfExists := readOptionalFile(nginxConfPath)
+    nginxConfTouched := false
+
+    prevPort := proj.ProxyPort
+    updated, err := s.registry.SetProxyPort(proj.ID, proxyPort, s.cfg.Ports.HTTP, s.cfg.Ports.HTTPS)
+    if err != nil {
+        return ActionResult{Success: false, Message: err.Error()}
+    }
+
+    rollback := func(cause error) ActionResult {
+        var warnings []string
+        if _, rbPortErr := s.registry.SetProxyPort(proj.ID, prevPort, s.cfg.Ports.HTTP, s.cfg.Ports.HTTPS); rbPortErr != nil {
+            warnings = append(warnings, fmt.Sprintf("rollback port registry gagal: %v", rbPortErr))
+        }
+        if rbVHostErr := s.vhostGen.RestoreAutoConfigs(prevAutoConfigs); rbVHostErr != nil {
+            warnings = append(warnings, fmt.Sprintf("rollback vhost gagal: %v", rbVHostErr))
+        }
+        if nginxConfTouched {
+            restoreOptionalFile(nginxConfPath, prevNginxConf, prevNginxConfExists)
+        }
+        msg := cause.Error()
+        if len(warnings) > 0 {
+            msg = fmt.Sprintf("%s | %s", msg, strings.Join(warnings, " | "))
+        }
+        return ActionResult{Success: false, Message: msg, Warnings: warnings}
+    }
+
+    projects := s.registry.List()
+    if _, syncErr := s.vhostGen.SyncAll(projects); syncErr != nil {
+        return rollback(fmt.Errorf("gagal menyinkronkan vhost Nginx: %w", syncErr))
+    }
+
+    // Pastikan map $connection_upgrade ada di nginx.conf sebelum pra-validasi nginx -t.
+    if s.nginx != nil && (s.nginx.IsInstalled() || pathExists(nginxConfPath)) {
+        nginxConfTouched = true
+        if mapErr := s.nginx.EnsureWebSocketMap(); mapErr != nil {
+            return rollback(fmt.Errorf("gagal memperbarui map WebSocket nginx.conf (perubahan port proxy dibatalkan otomatis): %w", mapErr))
+        }
+    }
+
+    ctx := s.ctx
+    if ctx == nil {
+        ctx = context.Background()
+    }
+    if _, valErr := a.validateNginxBeforeReload(ctx, s); valErr != nil {
+        return rollback(fmt.Errorf("pra-validasi nginx -t gagal (perubahan port proxy dibatalkan otomatis): %w", valErr))
+    }
+
+    if s.nginx != nil && s.nginx.Status().Running {
+        if reloadErr := s.nginx.Reload(); reloadErr != nil {
+            return rollback(fmt.Errorf("reload Nginx gagal (perubahan port proxy dibatalkan otomatis): %w", reloadErr))
+        }
+    }
+
+    target := fmt.Sprintf("127.0.0.1:%d", updated.ProxyPort)
+    return ActionResult{
+        Success: true,
+        Message: fmt.Sprintf("Upstream reverse proxy %s diperbarui ke %s", updated.Domain, target),
+        Data:    target,
+    }
+}
+
 // RelocateProject memindahkan jalur folder proyek yang sudah terdaftar ke lokasi/drive baru.
 func (a *App) RelocateProject(id string, newRootPath string) (ProjectSyncResult, error) {
     a.opMu.Lock()
@@ -561,6 +689,9 @@ func (a *App) SyncProjectMailEnv(projectID string) ActionResult {
     if !ok {
         return ActionResult{Success: false, Message: fmt.Sprintf("Proyek dengan ID %q tidak ditemukan", trimmedID)}
     }
+    if proj.IsProxy() {
+        return ActionResult{Success: false, Message: fmt.Sprintf("Proyek reverse proxy %s tidak menggunakan sinkronisasi MAIL_* .env PHP", proj.Domain)}
+    }
 
     rootPath := strings.TrimSpace(proj.RootPath)
     if rootPath == "" {
@@ -618,6 +749,20 @@ func (a *App) OpenProjectTerminal(projectID string) ActionResult {
         return ActionResult{Success: false, Message: err.Error()}
     }
 
+    if proj.IsProxy() {
+        launchFn := s.launchTerminalFn
+        if launchFn == nil {
+            launchFn = defaultLaunchProjectTerminal
+        }
+        if err := launchFn(absRoot, nil); err != nil {
+            return ActionResult{Success: false, Message: fmt.Sprintf("Gagal membuka terminal proyek %s: %v", proj.Name, err)}
+        }
+        return ActionResult{
+            Success: true,
+            Message: fmt.Sprintf("Terminal PowerShell dibuka di %s", absRoot),
+        }
+    }
+
     phpBinDir, err := resolveProjectPHPBinDir(&s, proj.ID)
     if err != nil {
         return ActionResult{Success: false, Message: err.Error()}
@@ -665,6 +810,9 @@ func (a *App) SyncProjectFullEnv(projectID string) ActionResult {
     proj, ok := s.registry.Get(trimmedID)
     if !ok {
         return ActionResult{Success: false, Message: fmt.Sprintf("Proyek dengan ID %q tidak ditemukan", trimmedID)}
+    }
+    if proj.IsProxy() {
+        return ActionResult{Success: false, Message: fmt.Sprintf("Proyek reverse proxy %s tidak menggunakan sinkronisasi .env PHP/Laravel", proj.Domain)}
     }
 
     absRoot, err := validateProjectRootDir(proj.RootPath, proj.Name)
@@ -915,17 +1063,21 @@ func defaultLaunchProjectTerminal(projectDir string, prependedPaths []string) er
         return fmt.Errorf("folder proyek tidak ditemukan di %s", absDir)
     }
 
-    psCmd, err := buildIsolatedPowerShellCommand(prependedPaths)
-    if err != nil {
-        return err
-    }
-
     shellExe := "powershell.exe"
     if pwshPath, lookErr := exec.LookPath("pwsh.exe"); lookErr == nil && strings.TrimSpace(pwshPath) != "" {
         shellExe = pwshPath
     }
 
-    cmd := exec.Command(shellExe, "-NoExit", "-Command", psCmd)
+    var cmd *exec.Cmd
+    if len(prependedPaths) == 0 {
+        cmd = exec.Command(shellExe, "-NoExit")
+    } else {
+        psCmd, err := buildIsolatedPowerShellCommand(prependedPaths)
+        if err != nil {
+            return err
+        }
+        cmd = exec.Command(shellExe, "-NoExit", "-Command", psCmd)
+    }
     cmd.Dir = absDir
     cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNewConsoleFlag}
     if err := cmd.Start(); err != nil {

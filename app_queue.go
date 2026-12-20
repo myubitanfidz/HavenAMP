@@ -470,6 +470,12 @@ func (a *App) ToggleProjectQueueWorker(projectID string, enabled bool) ActionRes
 	if !ok {
 		return ActionResult{Success: false, Message: fmt.Sprintf("Proyek dengan ID %q tidak ditemukan", trimmedID)}
 	}
+	if proj.IsProxy() {
+		return ActionResult{
+			Success: false,
+			Message: fmt.Sprintf("Proyek reverse proxy %s tidak mendukung Laravel Queue Worker", proj.Domain),
+		}
+	}
 
 	absRoot, err := validateProjectRootDir(proj.RootPath, proj.Name)
 	if err != nil {
@@ -550,6 +556,9 @@ func (a *App) stopAllProjectQueueWorkers() {
 
 func (a *App) stopGlobalInheritedQueueWorkers(projects []vhost.Project) {
 	for _, p := range projects {
+		if p.IsProxy() {
+			continue
+		}
 		if vhost.NormalizeProjectPHPVersion(p.PHPVersion) == vhost.PHPVersionGlobal {
 			_, _ = a.stopProjectQueueWorker(p.ID)
 		}

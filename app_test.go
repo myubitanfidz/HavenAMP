@@ -2880,3 +2880,222 @@ func TestAppProjectQueueWorkerLifecycle(t *testing.T) {
 		t.Fatalf("App.shutdown harus menghentikan dan membersihkan seluruh queue worker aktif")
 	}
 }
+
+func TestAppProxyProjectLifecycleGuardsAndRollback(t *testing.T) {
+	baseDir := t.TempDir()
+	runtimeRoot := filepath.Join(baseDir, "runtime")
+	app := newAppWithRuntimeRoot(runtimeRoot)
+	app.runHostsHelper = func(context.Context, string, string, []string) error {
+		return nil
+	}
+
+	proxyDir := filepath.Join(baseDir, "projects", "next-web")
+	if err := os.MkdirAll(proxyDir, 0o755); err != nil {
+		t.Fatalf("mkdir proxyDir: %v", err)
+	}
+
+	// 1. AddProxyProject tanpa public/ atau file PHP.
+	addRes, err := app.AddProxyProject(proxyDir, "next-web", 3000)
+	if err != nil || addRes.Project == nil {
+		t.Fatalf("AddProxyProject gagal: %v", err)
+	}
+	proj := *addRes.Project
+	if !proj.IsProxy() || proj.Type != vhost.ProjectTypeProxy || proj.Framework != vhost.FrameworkProxy || proj.ProxyPort != 3000 {
+		t.Fatalf("AddProxyProject hasil tidak sesuai: %+v", proj)
+	}
+	vhostFile := filepath.Join(runtimeRoot, "etc", "nginx", "sites-enabled", "auto.next-web.test.conf")
+	rawVHost, err := os.ReadFile(vhostFile)
+	if err != nil {
+		t.Fatalf("vhost proxy tidak terbentuk: %v", err)
+	}
+	if !strings.Contains(string(rawVHost), "proxy_pass http://127.0.0.1:3000;") || strings.Contains(string(rawVHost), "fastcgi_pass") {
+		t.Fatalf("isi vhost proxy awal tidak sesuai:\n%s", string(rawVHost))
+	}
+
+	// 2. Tolak port bentrok / tidak valid saat AddProxyProject.
+	otherDir := filepath.Join(baseDir, "projects", "other-web")
+	if err := os.MkdirAll(otherDir, 0o755); err != nil {
+		t.Fatalf("mkdir otherDir: %v", err)
+	}
+	if _, err := app.AddProxyProject(otherDir, "loop-http", 80); err == nil {
+		t.Fatalf("AddProxyProject harus menolak port bentrok HTTP")
+	}
+	if _, err := app.AddProxyProject(otherDir, "loop-https", 443); err == nil {
+		t.Fatalf("AddProxyProject harus menolak port bentrok HTTPS")
+	}
+
+	// 3. Guard metode khusus PHP.
+	if _, err := app.SetDomainPHPVersion(proj.ID, "php-8.3"); err == nil {
+		t.Fatalf("SetDomainPHPVersion harus menolak proyek proxy")
+	}
+	if res := app.SyncProjectFullEnv(proj.ID); res.Success {
+		t.Fatalf("SyncProjectFullEnv harus menolak proyek proxy: %+v", res)
+	}
+	if res := app.SyncProjectMailEnv(proj.ID); res.Success {
+		t.Fatalf("SyncProjectMailEnv harus menolak proyek proxy: %+v", res)
+	}
+	if res := app.ToggleProjectQueueWorker(proj.ID, true); res.Success {
+		t.Fatalf("ToggleProjectQueueWorker harus menolak proyek proxy: %+v", res)
+	}
+
+	// 4. OpenProjectTerminal berjalan tanpa php.exe dan tanpa prependedPaths.
+	var launchedDir string
+	var launchedPaths []string
+	var launchCalled bool
+	app.stateMu.Lock()
+	app.launchTerminalFn = func(projectDir string, prependedPaths []string) error {
+		launchCalled = true
+		launchedDir = projectDir
+		launchedPaths = append([]string(nil), prependedPaths...)
+		return nil
+	}
+	app.stateMu.Unlock()
+	termRes := app.OpenProjectTerminal(proj.ID)
+	if !termRes.Success || !launchCalled || launchedDir != proxyDir || len(launchedPaths) != 0 {
+		t.Fatalf("OpenProjectTerminal proxy tidak sesuai: res=%+v called=%v dir=%q paths=%v", termRes, launchCalled, launchedDir, launchedPaths)
+	}
+
+	// 5. UpdateProjectProxyPort: same-port no-op, invalid/loop port, rollback on validation failure, dan success.
+	var validateCalls int
+	var failValidate bool
+	app.stateMu.Lock()
+	app.nginxValidateFn = func(context.Context, appSnapshot) (runtimecontrol.NginxValidationResult, error) {
+		validateCalls++
+		if failValidate {
+			return runtimecontrol.NginxValidationResult{Valid: false, ErrorMessage: "mock nginx -t gagal"}, nil
+		}
+		return runtimecontrol.NginxValidationResult{Valid: true}, nil
+	}
+	app.stateMu.Unlock()
+
+	noopRes := app.UpdateProjectProxyPort(proj.ID, 3000)
+	if !noopRes.Success || noopRes.Data != "127.0.0.1:3000" || validateCalls != 0 {
+		t.Fatalf("UpdateProjectProxyPort same-port harus no-op: res=%+v validateCalls=%d", noopRes, validateCalls)
+	}
+	for _, badPort := range []int{0, 65536, 80, 443} {
+		if badRes := app.UpdateProjectProxyPort(proj.ID, badPort); badRes.Success {
+			t.Fatalf("UpdateProjectProxyPort(%d) harus gagal: %+v", badPort, badRes)
+		}
+	}
+
+	failValidate = true
+	rbRes := app.UpdateProjectProxyPort(proj.ID, 4000)
+	if rbRes.Success {
+		t.Fatalf("UpdateProjectProxyPort harus gagal dan rollback saat nginx -t gagal: %+v", rbRes)
+	}
+	afterRB, ok := app.registry.Get(proj.ID)
+	if !ok || afterRB.ProxyPort != 3000 {
+		t.Fatalf("port proxy di registry tidak rollback ke 3000: %+v", afterRB)
+	}
+	rawAfterRB, err := os.ReadFile(vhostFile)
+	if err != nil {
+		t.Fatalf("gagal membaca vhost setelah rollback: %v", err)
+	}
+	if !strings.Contains(string(rawAfterRB), "proxy_pass http://127.0.0.1:3000;") {
+		t.Fatalf("vhost proxy tidak rollback ke port 3000:\n%s", string(rawAfterRB))
+	}
+
+	// Pastikan EnsureWebSocketMap memperbarui nginx.conf lama SEBELUM nginx -t, dan ikut rollback saat validasi gagal.
+	nginxConfFile := filepath.Join(runtimeRoot, "etc", "nginx", "nginx.conf")
+	if err := os.MkdirAll(filepath.Dir(nginxConfFile), 0o755); err != nil {
+		t.Fatalf("mkdir nginx conf dir: %v", err)
+	}
+	legacyNginxConf := "events {}\nhttp {}\n"
+	if err := os.WriteFile(nginxConfFile, []byte(legacyNginxConf), 0o644); err != nil {
+		t.Fatalf("write legacy nginx.conf: %v", err)
+	}
+	sawWSMapBeforeValidate := false
+	app.stateMu.Lock()
+	app.nginxValidateFn = func(context.Context, appSnapshot) (runtimecontrol.NginxValidationResult, error) {
+		validateCalls++
+		rawConf, readErr := os.ReadFile(nginxConfFile)
+		if readErr == nil && strings.Contains(string(rawConf), "$connection_upgrade") {
+			sawWSMapBeforeValidate = true
+		}
+		if failValidate {
+			return runtimecontrol.NginxValidationResult{Valid: false, ErrorMessage: "mock nginx -t gagal"}, nil
+		}
+		return runtimecontrol.NginxValidationResult{Valid: true}, nil
+	}
+	app.stateMu.Unlock()
+
+	failValidate = true
+	if res := app.UpdateProjectProxyPort(proj.ID, 4001); res.Success {
+		t.Fatalf("UpdateProjectProxyPort seharusnya gagal saat mock nginx -t gagal: %+v", res)
+	}
+	if !sawWSMapBeforeValidate {
+		t.Fatalf("EnsureWebSocketMap harus dijalankan sebelum pra-validasi nginx -t")
+	}
+	restoredNginxConf, err := os.ReadFile(nginxConfFile)
+	if err != nil {
+		t.Fatalf("gagal membaca nginx.conf setelah rollback: %v", err)
+	}
+	if string(restoredNginxConf) != legacyNginxConf {
+		t.Fatalf("nginx.conf tidak rollback ke kondisi awal:\n%s", string(restoredNginxConf))
+	}
+
+	failValidate = false
+	okRes := app.UpdateProjectProxyPort(proj.ID, 5173)
+	if !okRes.Success || okRes.Data != "127.0.0.1:5173" {
+		t.Fatalf("UpdateProjectProxyPort(5173) gagal: %+v", okRes)
+	}
+	rawAfterOK, err := os.ReadFile(vhostFile)
+	if err != nil {
+		t.Fatalf("gagal membaca vhost setelah update: %v", err)
+	}
+	if !strings.Contains(string(rawAfterOK), "proxy_pass http://127.0.0.1:5173;") {
+		t.Fatalf("vhost proxy belum diperbarui ke port 5173:\n%s", string(rawAfterOK))
+	}
+
+	// 6. ToggleProjectSSL pada proyek proxy.
+	sslRes, err := app.ToggleProjectSSL(proj.ID, true)
+	if err != nil || sslRes.Project == nil || !sslRes.Project.SSLEnabled {
+		t.Fatalf("ToggleProjectSSL(true) pada proyek proxy gagal: %+v (%v)", sslRes, err)
+	}
+	rawSSL, err := os.ReadFile(vhostFile)
+	if err != nil {
+		t.Fatalf("gagal membaca vhost SSL proxy: %v", err)
+	}
+	if !strings.Contains(string(rawSSL), "listen 127.0.0.1:443 ssl;") || !strings.Contains(string(rawSSL), "proxy_pass http://127.0.0.1:5173;") || strings.Contains(string(rawSSL), "fastcgi_pass") {
+		t.Fatalf("vhost SSL proxy tidak sesuai:\n%s", string(rawSSL))
+	}
+
+	// 7. UpdateSettings menolak port Nginx HTTP/HTTPS yang bertabrakan dengan proxy aktif,
+	//    namun tidak memblokir perubahan unrelated jika ada proyek proxy lama berport 0.
+	if _, err := app.UpdateSettings(SettingsPayload{
+		HTTPPort:       5173,
+		HTTPSPort:      443,
+		MySQLPort:      3306,
+		PHPCGIBasePort: 9001,
+		PHPPoolWorkers: 4,
+	}); err == nil {
+		t.Fatalf("UpdateSettings harus menolak HTTPPort yang bentrok dengan proyek proxy")
+	}
+	if _, err := app.UpdateSettings(SettingsPayload{
+		HTTPPort:       80,
+		HTTPSPort:      5173,
+		MySQLPort:      3306,
+		PHPCGIBasePort: 9001,
+		PHPPoolWorkers: 4,
+	}); err == nil {
+		t.Fatalf("UpdateSettings harus menolak HTTPSPort yang bentrok dengan proyek proxy")
+	}
+	if _, err := app.UpdateSettings(SettingsPayload{
+		HTTPPort:       80,
+		HTTPSPort:      443,
+		MySQLPort:      3306,
+		PHPCGIBasePort: 9001,
+		PHPPoolWorkers: 4,
+		MinimizeToTray: false,
+	}); err != nil {
+		t.Fatalf("UpdateSettings non-bentrok harus sukses: %v", err)
+	}
+
+	// 8. RemoveProject menghapus vhost proxy.
+	if _, err := app.RemoveProject(proj.ID); err != nil {
+		t.Fatalf("RemoveProject proxy gagal: %v", err)
+	}
+	if _, statErr := os.Stat(vhostFile); !os.IsNotExist(statErr) {
+		t.Fatalf("file vhost proxy seharusnya terhapus setelah RemoveProject")
+	}
+}

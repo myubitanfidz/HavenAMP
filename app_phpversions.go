@@ -222,6 +222,9 @@ func (a *App) SetDomainPHPVersion(projectID string, versionID string) (DomainPHP
 	if !ok {
 		return DomainPHPVersionResult{}, fmt.Errorf("proyek dengan ID %q tidak ditemukan", projectID)
 	}
+	if prevProject.IsProxy() {
+		return DomainPHPVersionResult{}, fmt.Errorf("proyek reverse proxy %s tidak menggunakan PHP-FPM", prevProject.Domain)
+	}
 
 	versions, portMap := discoverPHPVersionsForSnapshot(s)
 	targetVer, err := runtimecontrol.ResolvePHPVersion(versions, normalized)
@@ -509,6 +512,9 @@ func neededPHPVersionIDs(
 		add(runtimecontrol.PHPVersionGlobal)
 	}
 	for _, p := range projects {
+		if p.IsProxy() {
+			continue
+		}
 		norm := vhost.NormalizeProjectPHPVersion(p.PHPVersion)
 		if norm != vhost.PHPVersionGlobal {
 			add(norm)

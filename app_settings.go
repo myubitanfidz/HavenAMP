@@ -103,6 +103,16 @@ func (a *App) applyConfigUpdateLocked(nextCfg config.AppConfig, forceStartChange
     if err := config.Validate(nextCfg); err != nil {
         return SettingsResult{}, err
     }
+    if registry != nil {
+        for _, p := range registry.List() {
+            if !p.IsProxy() || p.ProxyPort <= 0 {
+                continue
+            }
+            if p.ProxyPort == nextCfg.Ports.HTTP || p.ProxyPort == nextCfg.Ports.HTTPS {
+                return SettingsResult{}, fmt.Errorf("port Nginx bentrok dengan proyek reverse proxy %s: %w", p.Domain, config.ValidateProxyPort(p.ProxyPort, nextCfg.Ports.HTTP, nextCfg.Ports.HTTPS))
+            }
+        }
+    }
 
     prevProfile := normalizeMemoryProfileValue(prevCfg.MemoryProfile)
     nextCfg.MemoryProfile = normalizeMemoryProfileValue(nextCfg.MemoryProfile)
