@@ -8,6 +8,10 @@ Lingkungan pengembangan web lokal portabel untuk Windows 11 berbasis Go, Wails v
 
 * **Manajemen Layanan Terpadu & Profil Ringan (`v1.8.1`):** Kontrol cepat Nginx, PHP-CGI, dan MySQL dengan deteksi *orphan port*, pilihan **Memory Profile** (*Balanced* vs *Low Memory*), serta opsi *Start minimized to system tray*, *Auto-start services on launch*, dan *Skip MySQL on Start All (On-demand database)*.
 * **Multi-PHP Per-Domain & Kontrol Runtime (`v1.8.1`):** Pengaturan versi PHP global maupun per-domain `.test`, validasi `nginx -t` otomatis sebelum reload (*rollback* aman), serta manajemen ekstensi `php.ini` per versi langsung dari UI.
+* **Reverse Proxy VHost & Dev Server On-Demand (`v1.11.0`):**
+  * Dukungan proyek non-PHP (`Node.js`, `Vite`, `Next.js`, `Go`, `Python`) dengan domain lokal `*.test`, proxy WebSocket/HMR penuh (`$connection_upgrade`), serta **Auto-SSL** `https://*.test` yang terkunci ketat ke loopback `127.0.0.1:<port>` (menolak bentrok port HTTP/HTTPS Nginx).
+  * Sakelar **Dev Server** on-demand pada kartu proyek reverse proxy (**0 MB RAM** saat nonaktif) dengan detektor preset otomatis aman tanpa input shell bebas (`npm`/`pnpm`/`yarn`/`bun` `dev`/`start`, `go run .`, `python manage.py runserver` via `.venv`/`venv`/PATH), eksekusi `.cmd` tervalidasi via `System32\cmd.exe /d /v:off /s /c`, terikat ke **Windows Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), dan *ring-buffer* memori 4 KB.
+  * Berhenti otomatis saat port target diubah, proyek dipindahkan/dihapus, atau aplikasi ditutup.
 * **Mobile Devices & Run on Device (`v1.10.0`):**
   * Menu **Devices** untuk deteksi on-demand `adb`, `emulator`, dan `scrcpy`, peluncuran AVD terpisah (*Start* / *Cold Boot*), mirroring layar `scrcpy`, koneksi **USB & Wi-Fi ADB** (termasuk *pairing* Android 11+ kode 6 digit), dan penetapan *Active Target* tanpa polling latar belakang (**0 MB idle**).
   * Tombol **Run on Device** pada kartu proyek Android Gradle (`.kts`/Groovy) dan Flutter dengan pembacaan `Application ID` langsung tanpa memanggil Gradle/JVM serta pengecekan paket eksak di target device.
@@ -100,13 +104,13 @@ wails doctor
 
 ```powershell
 # Build biner lokal
-.\build.ps1 -Version "1.10.0"
+.\build.ps1 -Version "1.11.0"
 
 # Kemas paket Core ZIP + checksums.sha256
-.\build.ps1 -Version "1.10.0" -PackageRelease
+.\build.ps1 -Version "1.11.0" -PackageRelease
 
 # Kemas paket Full ZIP (memerlukan biner runtime di build\bin\runtime\bin)
-.\build.ps1 -Version "1.10.0" -PackageRelease -IncludeBinaries
+.\build.ps1 -Version "1.11.0" -PackageRelease -IncludeBinaries
 
 # Verifikasi unit test & benchmark
 go vet ./...
