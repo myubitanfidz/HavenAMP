@@ -6,6 +6,12 @@ Lingkungan pengembangan web lokal portabel untuk Windows 11 berbasis Go, Wails v
 
 ## Fitur Utama
 
+* **Wi-Fi LAN Access (`sslip.io`), Private Firewall & App Logcat On-Demand (`v1.12.0`):**
+  * Sakelar **LAN Access** per proyek (`php` maupun `proxy`) untuk membuka proyek lokal langsung dari HP fisik di jaringan Wi-Fi yang sama lewat `<slug>.<ip>.sslip.io` (lengkap dengan **Copy URL**, deteksi perubahan IP + tombol **Sync LAN IP**, serta SAN otomatis pada sertifikat Auto-SSL lokal).
+  * Isolasi ketat antarmuka LAN: proyek non-LAN tetap terkunci *loopback-only*, sementara `auto._00_lan_default.conf` menolak permintaan HTTP tak cocok dengan `return 444;` (dan `ssl_reject_handshake on;` + `return 444;` untuk HTTPS).
+  * Kontrol satu klik **Windows Firewall (Profil `Private`)** via elevasi UAC aman (terkunci ketat ke `Profile=Private`, biner `nginx.exe`, dan port HTTP/HTTPS aktif) serta pengecekan status read-only on-demand.
+  * **App Logcat On-Demand (`adb logcat --pid`):** Tombol **Logcat** di kartu proyek mobile dan **App Logcat** di kartu perangkat aktif membuka modal `<dialog>` berbatas memori (ring-buffer **200 baris / 32 KB**, tanpa file log di disk, maksimal 1 sesi aktif di bawah **Windows Job Object**), filter `All`/`Warn`/`Error`, auto-scroll cerdas, tombol **Clear**/**Copy**, serta berhenti otomatis saat modal ditutup atau aplikasi keluar (**0 MB idle**).
+  * Evaluasi `applicationIdSuffix` khusus buildType `debug` pada Gradle (`.kts`/Groovy) dan perapian elipsis label tombol **Run on Device**.
 * **Manajemen Layanan Terpadu & Profil Ringan (`v1.8.1`):** Kontrol cepat Nginx, PHP-CGI, dan MySQL dengan deteksi *orphan port*, pilihan **Memory Profile** (*Balanced* vs *Low Memory*), serta opsi *Start minimized to system tray*, *Auto-start services on launch*, dan *Skip MySQL on Start All (On-demand database)*.
 * **Multi-PHP Per-Domain & Kontrol Runtime (`v1.8.1`):** Pengaturan versi PHP global maupun per-domain `.test`, validasi `nginx -t` otomatis sebelum reload (*rollback* aman), serta manajemen ekstensi `php.ini` per versi langsung dari UI.
 * **Reverse Proxy VHost & Dev Server On-Demand (`v1.11.0`):**
@@ -104,13 +110,13 @@ wails doctor
 
 ```powershell
 # Build biner lokal
-.\build.ps1 -Version "1.11.0"
+.\build.ps1 -Version "1.12.0"
 
 # Kemas paket Core ZIP + checksums.sha256
-.\build.ps1 -Version "1.11.0" -PackageRelease
+.\build.ps1 -Version "1.12.0" -PackageRelease
 
 # Kemas paket Full ZIP (memerlukan biner runtime di build\bin\runtime\bin)
-.\build.ps1 -Version "1.11.0" -PackageRelease -IncludeBinaries
+.\build.ps1 -Version "1.12.0" -PackageRelease -IncludeBinaries
 
 # Verifikasi unit test & benchmark
 go vet ./...
