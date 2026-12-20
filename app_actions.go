@@ -597,11 +597,20 @@ func (a *App) UpdateProjectProxyPort(projectID string, proxyPort int) ActionResu
         }
     }
 
+    stoppedDev, stopDevErr := a.stopProjectDevServer(proj.ID)
     target := fmt.Sprintf("127.0.0.1:%d", updated.ProxyPort)
+    msg := fmt.Sprintf("Upstream reverse proxy %s diperbarui ke %s", updated.Domain, target)
+    var warnings []string
+    if stopDevErr != nil {
+        warnings = append(warnings, fmt.Sprintf("Gagal menghentikan Dev Server lama: %v", stopDevErr))
+    } else if stoppedDev {
+        msg += " (Dev Server dihentikan agar menyesuaikan port baru)"
+    }
     return ActionResult{
-        Success: true,
-        Message: fmt.Sprintf("Upstream reverse proxy %s diperbarui ke %s", updated.Domain, target),
-        Data:    target,
+        Success:  true,
+        Message:  msg,
+        Data:     target,
+        Warnings: warnings,
     }
 }
 
@@ -621,8 +630,17 @@ func (a *App) RelocateProject(id string, newRootPath string) (ProjectSyncResult,
     }
 
     _, _ = a.stopProjectQueueWorker(id)
+    _, stopDevErr := a.stopProjectDevServer(id)
 
     result := a.syncVHostsAndHosts(s.registry, s.vhostGen, s.nginx, s.paths, s.runHosts, s.mailpit)
+    if stopDevErr != nil {
+        note := fmt.Sprintf("Gagal menghentikan Dev Server lama: %v", stopDevErr)
+        if result.Warning != "" {
+            result.Warning += " | " + note
+        } else {
+            result.Warning = note
+        }
+    }
     result.Project = &project
     return result, nil
 }
@@ -642,6 +660,7 @@ func (a *App) RemoveProject(id string) (ProjectSyncResult, error) {
         _ = s.shareMgr.Stop(id)
     }
     _, _ = a.stopProjectQueueWorker(id)
+    _, stopDevErr := a.stopProjectDevServer(id)
 
     removed, err := s.registry.Remove(id)
     if err != nil {
@@ -649,6 +668,14 @@ func (a *App) RemoveProject(id string) (ProjectSyncResult, error) {
     }
 
     result := a.syncVHostsAndHosts(s.registry, s.vhostGen, s.nginx, s.paths, s.runHosts, s.mailpit)
+    if stopDevErr != nil {
+        note := fmt.Sprintf("Gagal menghentikan Dev Server lama: %v", stopDevErr)
+        if result.Warning != "" {
+            result.Warning += " | " + note
+        } else {
+            result.Warning = note
+        }
+    }
     result.Project = &removed
     return result, nil
 }

@@ -130,6 +130,9 @@ type App struct {
     createProjectDBFn   func(ctx context.Context, s appSnapshot, dbName string) error
     queueMgr            *queueWorkerManager
     startQueueWorkerFn  func(spec queueWorkerSpec) (queueWorkerProcess, error)
+    devServerMgr        *devServerManager
+    startDevServerFn    func(spec devServerSpec) (devServerProcess, error)
+    lookPathDevServerFn func(string) (string, error)
     createMu            sync.Mutex
     createCancel        context.CancelFunc
     mobileBuildMu       sync.Mutex
@@ -175,6 +178,8 @@ type appSnapshot struct {
     mysqlRunningFn      func(s appSnapshot) bool
     createProjectDBFn   func(ctx context.Context, s appSnapshot, dbName string) error
     startQueueWorkerFn  func(spec queueWorkerSpec) (queueWorkerProcess, error)
+    startDevServerFn    func(spec devServerSpec) (devServerProcess, error)
+    lookPathDevServerFn func(string) (string, error)
 }
 
 func (a *App) snapshot() (appSnapshot, error) {
@@ -216,6 +221,8 @@ func (a *App) snapshot() (appSnapshot, error) {
         mysqlRunningFn:      a.mysqlRunningFn,
         createProjectDBFn:   a.createProjectDBFn,
         startQueueWorkerFn:  a.startQueueWorkerFn,
+        startDevServerFn:    a.startDevServerFn,
+        lookPathDevServerFn: a.lookPathDevServerFn,
     }, nil
 }
 
@@ -407,6 +414,7 @@ func (a *App) shutdown(ctx context.Context) {
     }
 
     a.stopAllProjectQueueWorkers()
+    a.stopAllProjectDevServers()
     _, _ = a.StopAllServices()
 }
 
@@ -593,6 +601,9 @@ func (a *App) initializeLocked() error {
     }
     if a.queueMgr == nil {
         a.queueMgr = newQueueWorkerManager()
+    }
+    if a.devServerMgr == nil {
+        a.devServerMgr = newDevServerManager()
     }
 
     if err := a.refreshPHPStateLocked(); err != nil {
