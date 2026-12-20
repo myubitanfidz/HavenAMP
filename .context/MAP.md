@@ -7,7 +7,7 @@ Stack: Go 1.27.5 + Wails v2.17.1 + React 19.1 + TypeScript 5.6 + Vite 7 (Windows
 .
 ├── main.go                          # Wails entrypoint
 ├── app.go                           # App struct, lifecycle, service orchestration
-├── app_actions.go                   # VHost, DB, SSL, share, OpenProjectTerminal, SyncProjectFullEnv, SyncProjectMailEnv
+├── app_actions.go                   # VHost, reverse proxy, DB, SSL, share, OpenProjectTerminal, SyncProjectFullEnv, SyncProjectMailEnv
 ├── app_appearance.go                # Custom background & panel opacity IPC
 ├── app_dbbackup.go                  # Atomic .sql.gz snapshots & safe pre-restore backup
 ├── app_devices.go                   # On-demand Android devices, AVD, Wi-Fi ADB, scrcpy, Run/Build APK, Port Bridge, Root CA IPC
@@ -25,7 +25,7 @@ Stack: Go 1.27.5 + Wails v2.17.1 + React 19.1 + TypeScript 5.6 + Vite 7 (Windows
 ├── internal/
 │   ├── appearance/                  # Custom media storage & contrast presets
 │   ├── composer/                    # Portable composer.phar management & execution
-│   ├── config/                      # AppConfig JSON load/save & port/Mailpit validation
+│   ├── config/                      # AppConfig JSON load/save, project type & port/proxy/Mailpit validation
 │   ├── core/                        # Process supervisor, Win32 Job Object & port scanner, PID/orphan store, logs
 │   ├── db/                          # MySQL CLI wrapper (list/create/drop/import/export/streaming clone)
 │   ├── dbbackup/                    # Gzipped database snapshot & safe restore engine
@@ -39,13 +39,13 @@ Stack: Go 1.27.5 + Wails v2.17.1 + React 19.1 + TypeScript 5.6 + Vite 7 (Windows
 │   ├── ssl/                         # Local Root CA & per-domain cert generator
 │   ├── sys/                         # System tray, php.ini, devtools, junction, PATH, ACL
 │   ├── updater/                     # Release check, streaming SHA-256 verify, atomic apply
-│   └── vhost/                       # Registry, Nginx vhosts (incl. mail.test), hosts, Adminer
+│   └── vhost/                       # Registry, Nginx PHP & reverse proxy vhosts (incl. mail.test), hosts, Adminer
 └── frontend/
     ├── package.json                 # React 19, Vite 7, TS 5.6
     ├── tests/*.test.mjs             # Node native unit tests for pure TS helpers
     └── src/
         ├── main.tsx, App.tsx        # Root shell & lazy-loaded views
-        ├── lib/                     # wailsBridge.ts + pure helpers (mailpitHelpers.ts, deviceHelpers.ts, etc.)
+        ├── lib/                     # wailsBridge.ts + pure helpers (projectProxyHelpers.ts, mailpitHelpers.ts, deviceHelpers.ts, etc.)
         ├── types/                   # TypeScript IPC contracts (havenamp.ts, etc.)
         ├── components/              # Sidebar, DiagnosticsView, MobileApkModal, DevicePortBridgeForm, PortConflictBanner, ToastHost, etc.
         └── views/                   # HomeView, ProjectsView, DatabaseView, MailpitView, DevicesView, LogsPortsView, ModulesView, SettingsView
