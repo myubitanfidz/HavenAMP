@@ -143,6 +143,11 @@ type App struct {
     mobileBuildMu       sync.Mutex
     mobileBuildCancels  map[string]context.CancelFunc
     mobileBuildStatus   map[string]drivers.MobileBuildStatus
+    logcatMu            sync.Mutex
+    logcatSession       *appLogcatSession
+    logcatStartGen      uint64
+    logcatStartCancel   context.CancelFunc
+    startLogcatStreamFn func(ctx context.Context, adbPath, serial string, pid int) (drivers.LogcatStream, error)
 }
 
 // NewApp membuat instance App dengan deteksi otomatis direktori runtime portabel.
@@ -189,6 +194,7 @@ type appSnapshot struct {
     inspectLANFirewallFn func(ctx context.Context, nginxExePath string, httpPort, httpsPort int) (core.LANFirewallStatus, error)
     enableLANFirewallFn  func(ctx context.Context, nginxExePath string, httpPort, httpsPort int) error
     disableLANFirewallFn func(ctx context.Context) error
+    startLogcatStreamFn  func(ctx context.Context, adbPath, serial string, pid int) (drivers.LogcatStream, error)
 }
 
 func (a *App) snapshot() (appSnapshot, error) {
@@ -236,6 +242,7 @@ func (a *App) snapshot() (appSnapshot, error) {
         inspectLANFirewallFn: a.inspectLANFirewallFn,
         enableLANFirewallFn:  a.enableLANFirewallFn,
         disableLANFirewallFn: a.disableLANFirewallFn,
+        startLogcatStreamFn:  a.startLogcatStreamFn,
     }, nil
 }
 
@@ -428,6 +435,7 @@ func (a *App) shutdown(ctx context.Context) {
 
     a.stopAllProjectQueueWorkers()
     a.stopAllProjectDevServers()
+    a.stopAppLogcatSession()
     _, _ = a.StopAllServices()
 }
 
