@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { AppLogcatModal, type AppLogcatTarget } from "../components/AppLogcatModal";
 import { LANStatusBar } from "../components/LANStatusBar";
 import { type ApkModalState, MobileApkModal } from "../components/MobileApkModal";
 import { NewProjectModal } from "../components/NewProjectModal";
@@ -180,6 +181,7 @@ export const ProjectsView = memo(function ProjectsView({
   const [mobileDevicesState, setMobileDevicesState] = useState<MobileDevicesState | null>(null);
   const [lanState, setLanState] = useState<LANNetworkState | null>(null);
   const [apkModal, setApkModal] = useState<ApkModalState | null>(null);
+  const [logcatTarget, setLogcatTarget] = useState<AppLogcatTarget | null>(null);
   const [nginxPorts, setNginxPorts] = useState<{ http: number; https: number }>({
     http: 80,
     https: 443,
@@ -887,6 +889,26 @@ export const ProjectsView = memo(function ProjectsView({
         setBusyKey(null);
       }
     }
+  };
+
+  const handleOpenLogcat = (mobileInfo: ProjectMobileInfo) => {
+    if (!mobileInfo.applicationId) {
+      return;
+    }
+    const target = resolveActiveOnlineTarget(mobileDevicesState);
+    if (!target) {
+      onNotify(
+        "warn",
+        "Tidak ada perangkat Android online. Hubungkan perangkat di menu Devices terlebih dahulu."
+      );
+      return;
+    }
+    setLogcatTarget({
+      serial: target.serial,
+      deviceName: target.name || target.serial,
+      initialAppId: mobileInfo.applicationId,
+      autoStart: true,
+    });
   };
 
   const handleCancelMobileBuild = async (project: Project) => {
@@ -1703,6 +1725,21 @@ export const ProjectsView = memo(function ProjectsView({
                             {formatRunOnDeviceLabel(mobileDevicesState, runningMobile)}
                           </span>
                         </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost project-btn-logcat"
+                          disabled={!mobileInfo.applicationId}
+                          title={
+                            !mobileInfo.applicationId
+                              ? "Application ID not detected for this project"
+                              : activeTargetSerial
+                                ? `Stream logcat for ${mobileInfo.applicationId} on ${activeTargetSerial}`
+                                : `Stream logcat for ${mobileInfo.applicationId}`
+                          }
+                          onClick={() => handleOpenLogcat(mobileInfo)}
+                        >
+                          Logcat
+                        </button>
                         {mobileBuildRunning && (
                           <button
                             type="button"
@@ -2125,6 +2162,15 @@ export const ProjectsView = memo(function ProjectsView({
           onUpdate={setApkModal}
           onClose={() => setApkModal(null)}
           onRefreshMobileInfos={loadMobileInfos}
+          onNotify={onNotify}
+        />
+      )}
+
+      {logcatTarget && (
+        <AppLogcatModal
+          key={`${logcatTarget.serial}:${logcatTarget.initialAppId ?? ""}`}
+          target={logcatTarget}
+          onClose={() => setLogcatTarget(null)}
           onNotify={onNotify}
         />
       )}

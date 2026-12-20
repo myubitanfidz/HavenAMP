@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { AppLogcatModal, type AppLogcatTarget } from "../components/AppLogcatModal";
 import { DevicePortBridgeForm } from "../components/DevicePortBridgeForm";
 import type { ToastTone } from "../components/ToastHost";
 import {
@@ -36,6 +37,10 @@ interface InlineFeedback {
 }
 
 const SCRCPY_INSTALL_CMD = "winget install Genymobile.scrcpy";
+
+function feedbackToneClass(tone: InlineFeedback["tone"]): string {
+  return tone === "err" ? "is-error" : tone === "ok" ? "is-ok" : "muted";
+}
 
 function notifyActionResult(
   onNotify: (tone: ToastTone, message: string) => void,
@@ -85,6 +90,7 @@ export const DevicesView = memo(function DevicesView({
   const [busyCards, setBusyCards] = useState<Record<string, string>>({});
   const [screenOffBySerial, setScreenOffBySerial] = useState<Record<string, boolean>>({});
   const [openBridgeIds, setOpenBridgeIds] = useState<string[]>([]);
+  const [logcatTarget, setLogcatTarget] = useState<AppLogcatTarget | null>(null);
 
   const mountedRef = useRef(true);
   const inFlightRef = useRef<Promise<void> | null>(null);
@@ -443,14 +449,7 @@ export const DevicesView = memo(function DevicesView({
       metaParts.push(device.model);
     }
 
-    const statusDotClass =
-      statusBadge.tone === "ok"
-        ? "dot dot-ok"
-        : statusBadge.tone === "warn"
-          ? "dot dot-warn"
-          : statusBadge.tone === "err"
-            ? "dot dot-err"
-            : "dot dot-muted";
+    const statusDotClass = `dot dot-${statusBadge.tone}`;
 
     return (
       <article
@@ -565,6 +564,19 @@ export const DevicesView = memo(function DevicesView({
                   onClick={() => void handlePushRootCa(device)}
                 >
                   {busyAction === "rootca" ? "Sending..." : "Send Root CA"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost device-btn device-btn-logcat"
+                  onClick={() =>
+                    setLogcatTarget({
+                      serial: device.serial,
+                      deviceName: device.name || device.serial,
+                      autoStart: false,
+                    })
+                  }
+                >
+                  App Logcat
                 </button>
               </>
             ) : null}
@@ -736,13 +748,7 @@ export const DevicesView = memo(function DevicesView({
                 </div>
               </div>
               <div
-                className={`devices-feedback ${
-                  connectFeedback.tone === "err"
-                    ? "is-error"
-                    : connectFeedback.tone === "ok"
-                      ? "is-ok"
-                      : "muted"
-                }`}
+                className={`devices-feedback ${feedbackToneClass(connectFeedback.tone)}`}
                 aria-live="polite"
               >
                 {connectFeedback.text}
@@ -790,13 +796,7 @@ export const DevicesView = memo(function DevicesView({
                 </button>
               </div>
               <div
-                className={`devices-feedback ${
-                  pairFeedback.tone === "err"
-                    ? "is-error"
-                    : pairFeedback.tone === "ok"
-                      ? "is-ok"
-                      : "muted"
-                }`}
+                className={`devices-feedback ${feedbackToneClass(pairFeedback.tone)}`}
                 aria-live="polite"
               >
                 {pairFeedback.text}
@@ -868,13 +868,7 @@ export const DevicesView = memo(function DevicesView({
                 </button>
               </div>
               <div
-                className={`devices-feedback ${
-                  pathsFeedback.tone === "err"
-                    ? "is-error"
-                    : pathsFeedback.tone === "ok"
-                      ? "is-ok"
-                      : "muted"
-                }`}
+                className={`devices-feedback ${feedbackToneClass(pathsFeedback.tone)}`}
                 aria-live="polite"
               >
                 {pathsFeedback.text}
@@ -977,6 +971,14 @@ export const DevicesView = memo(function DevicesView({
             </div>
           </section>
         </>
+      )}
+      {logcatTarget && (
+        <AppLogcatModal
+          key={`${logcatTarget.serial}:${logcatTarget.initialAppId ?? ""}`}
+          target={logcatTarget}
+          onClose={() => setLogcatTarget(null)}
+          onNotify={onNotify}
+        />
       )}
     </div>
   );

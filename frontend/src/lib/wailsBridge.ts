@@ -23,6 +23,7 @@ import type {
 import type {
   ActionResult,
   AppConfig,
+  AppLogcatSnapshot,
   CreateProjectRequest,
   CreateProjectResult,
   DashboardState,
@@ -33,6 +34,9 @@ import type {
   LANNetworkState,
   LogContent,
   LogSource,
+  LogcatEntry,
+  LogcatFilter,
+  LogcatLevel,
   MailpitStatus,
   MobileBuildStage,
   MobileDevicesState,
@@ -60,6 +64,7 @@ import type {
   ZipPackageInfo,
 } from "../types/havenamp";
 import { normalizeLANPort } from "./lanAccessHelpers";
+import { LOGCAT_FILTERS } from "./logcatHelpers";
 import {
   DEFAULT_MAILPIT_HTTP_PORT,
   DEFAULT_MAILPIT_MAX_MESSAGES,
@@ -205,6 +210,10 @@ interface WailsAppBindings {
   ToggleProjectLANAccess(projectId: string, enabled: boolean): Promise<ActionResult>;
   SyncAllLANProjectIPs(): Promise<ActionResult>;
   SetLANFirewallAccess(enabled: boolean): Promise<ActionResult>;
+  StartAppLogcat(serial: string, appId: string): Promise<AppLogcatSnapshot>;
+  StopAppLogcat(): Promise<ActionResult>;
+  GetAppLogcatSnapshot(levelFilter: LogcatFilter): Promise<AppLogcatSnapshot>;
+  ClearAppLogcat(): Promise<ActionResult>;
 }
 
 interface WailsRuntime {
@@ -1421,5 +1430,121 @@ export async function setLANFirewallAccess(enabled: boolean): Promise<ActionResu
     "SetLANFirewallAccess",
     "Runtime Wails belum siap untuk mengatur aturan Windows Firewall (Private). Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
     enabled
+  );
+}
+
+const VALID_LOGCAT_FILTERS = new Set<string>(LOGCAT_FILTERS.map((opt) => opt.value));
+const VALID_LOGCAT_LEVELS = new Set<string>(["V", "D", "I", "W", "E", "F", "?"]);
+
+function isLogcatFilter(raw: unknown): raw is LogcatFilter {
+  return typeof raw === "string" && VALID_LOGCAT_FILTERS.has(raw);
+}
+
+function isLogcatLevel(raw: unknown): raw is LogcatLevel {
+  return typeof raw === "string" && VALID_LOGCAT_LEVELS.has(raw);
+}
+
+function normalizeLogcatFilter(raw: unknown, fallback: LogcatFilter = "all"): LogcatFilter {
+  return isLogcatFilter(raw) ? raw : fallback;
+}
+
+function normalizeLogcatLevel(raw: unknown): LogcatLevel {
+  return isLogcatLevel(raw) ? raw : "?";
+}
+
+function normalizeLogcatEntry(raw: unknown): LogcatEntry | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const item = raw as Partial<Record<keyof LogcatEntry, unknown>>;
+  if (
+    typeof item.seq !== "number" ||
+    !Number.isInteger(item.seq) ||
+    item.seq < 0 ||
+    typeof item.message !== "string"
+  ) {
+    return null;
+  }
+  return {
+    seq: item.seq,
+    level: normalizeLogcatLevel(item.level),
+    message: item.message,
+    ...(typeof item.timestamp === "string" && item.timestamp ? { timestamp: item.timestamp } : {}),
+    ...(typeof item.tag === "string" && item.tag ? { tag: item.tag } : {}),
+  };
+}
+
+function normalizeAppLogcatSnapshot(
+  raw: unknown,
+  fallbackFilter: LogcatFilter = "all"
+): AppLogcatSnapshot {
+  const item =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Partial<Record<keyof AppLogcatSnapshot, unknown>>)
+      : {};
+  const entries: LogcatEntry[] = [];
+  if (Array.isArray(item.entries)) {
+    for (const candidate of item.entries) {
+      const normalized = normalizeLogcatEntry(candidate);
+      if (normalized) {
+        entries.push(normalized);
+      }
+    }
+  }
+  return {
+    running: Boolean(item.running),
+    levelFilter: normalizeLogcatFilter(item.levelFilter, fallbackFilter),
+    entries,
+    totalBuffered: normalizeNonNegativeInt(item.totalBuffered),
+    droppedCount: normalizeNonNegativeInt(item.droppedCount),
+    ...(typeof item.serial === "string" && item.serial ? { serial: item.serial } : {}),
+    ...(typeof item.applicationId === "string" && item.applicationId
+      ? { applicationId: item.applicationId }
+      : {}),
+    ...(typeof item.pid === "number" && Number.isInteger(item.pid) && item.pid > 0
+      ? { pid: item.pid }
+      : {}),
+    ...(item.appNotRunning ? { appNotRunning: true } : {}),
+    ...(typeof item.error === "string" && item.error ? { error: item.error } : {}),
+    ...(typeof item.startedAt === "string" && item.startedAt ? { startedAt: item.startedAt } : {}),
+  };
+}
+
+/** Starts an on-demand adb logcat stream filtered to the target app PID. */
+export async function startAppLogcat(serial: string, appId: string): Promise<AppLogcatSnapshot> {
+  const res = await invokeAppBinding(
+    "StartAppLogcat",
+    "Runtime Wails belum siap untuk memulai App Logcat. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
+    serial,
+    appId
+  );
+  return normalizeAppLogcatSnapshot(res);
+}
+
+/** Stops the active on-demand adb logcat stream if running. */
+export async function stopAppLogcat(): Promise<ActionResult> {
+  return invokeAppBinding(
+    "StopAppLogcat",
+    "Runtime Wails belum siap untuk menghentikan App Logcat. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+  );
+}
+
+/** Fetches the latest buffered App Logcat snapshot for the requested severity filter. */
+export async function getAppLogcatSnapshot(
+  levelFilter: LogcatFilter
+): Promise<AppLogcatSnapshot> {
+  const res = await invokeAppBinding(
+    "GetAppLogcatSnapshot",
+    "Runtime Wails belum siap untuk membaca buffer App Logcat. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
+    levelFilter
+  );
+  return normalizeAppLogcatSnapshot(res, normalizeLogcatFilter(levelFilter));
+}
+
+/** Clears buffered App Logcat lines in the backend ring buffer. */
+export async function clearAppLogcat(): Promise<ActionResult> {
+  return invokeAppBinding(
+    "ClearAppLogcat",
+    "Runtime Wails belum siap untuk membersihkan buffer App Logcat. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
   );
 }

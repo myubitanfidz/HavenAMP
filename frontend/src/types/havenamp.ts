@@ -523,3 +523,28 @@ export interface MobileRunResult {
   projectType?: MobileProjectType;
   detectedApkPath?: string;
 }
+
+export type LogcatFilter = "all" | "warn" | "error";
+export type LogcatLevel = "V" | "D" | "I" | "W" | "E" | "F" | "?";
+
+export interface LogcatEntry {
+  seq: number;
+  timestamp?: string;
+  level: LogcatLevel;
+  tag?: string;
+  message: string;
+}
+
+export interface AppLogcatSnapshot {
+  running: boolean;
+  serial?: string;
+  applicationId?: string;
+  pid?: number;
+  levelFilter: LogcatFilter;
+  entries: LogcatEntry[];
+  totalBuffered: number;
+  droppedCount: number;
+  appNotRunning?: boolean;
+  error?: string;
+  startedAt?: string;
+}
