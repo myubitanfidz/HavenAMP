@@ -17,6 +17,7 @@ import (
     wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
     "havenamp/internal/config"
+    "havenamp/internal/core"
     "havenamp/internal/db"
     "havenamp/internal/drivers"
     "havenamp/internal/project"
@@ -341,34 +342,127 @@ func (a *App) ToggleProjectSSL(id string, enabled bool) (ProjectSyncResult, erro
     if err != nil {
         return ProjectSyncResult{}, err
     }
+    if s.registry == nil || s.vhostGen == nil || s.sslMgr == nil {
+        return ProjectSyncResult{}, errors.New("registry proyek, generator vhost, atau pengelola SSL belum siap")
+    }
     registry, sslMgr, vhostGen, nginx := s.registry, s.sslMgr, s.vhostGen, s.nginx
 
     project, ok := registry.Get(id)
     if !ok {
         return ProjectSyncResult{}, fmt.Errorf("proyek dengan ID %q tidak ditemukan", id)
     }
+    if enabled && project.LANAccess && strings.TrimSpace(project.LANIP) == "" {
+        return ProjectSyncResult{}, fmt.Errorf("proyek LAN %s belum memiliki IP LAN yang valid", project.Domain)
+    }
+
+    prevAutoConfigs, err := vhostGen.SnapshotAutoConfigs()
+    if err != nil {
+        return ProjectSyncResult{}, fmt.Errorf("gagal mengambil snapshot vhost: %w", err)
+    }
+    nginxConfPath := s.paths.NginxConfFile()
+    prevNginxConf, prevNginxConfExists, err := readOptionalFile(nginxConfPath)
+    if err != nil {
+        return ProjectSyncResult{}, fmt.Errorf("gagal mengambil snapshot nginx.conf: %w", err)
+    }
+
+    var (
+        certBackup       sslCertBackup
+        certTouched      bool
+        registryTouched  bool
+        nginxConfTouched bool
+    )
+    if enabled {
+        certBackup, err = captureSSLCertBackup(sslMgr, project.Domain)
+        if err != nil {
+            return ProjectSyncResult{}, fmt.Errorf("gagal mengambil snapshot sertifikat SSL %s: %w", project.Domain, err)
+        }
+    }
+    prevSSL := project.SSLEnabled
+
+    rollback := func(cause error) (ProjectSyncResult, error) {
+        var warnings []string
+        if registryTouched {
+            if _, rbErr := registry.SetSSL(id, prevSSL); rbErr != nil {
+                warnings = append(warnings, fmt.Sprintf("rollback status SSL registry gagal: %v", rbErr))
+            }
+        }
+        if rbVHostErr := vhostGen.RestoreAutoConfigs(prevAutoConfigs); rbVHostErr != nil {
+            warnings = append(warnings, fmt.Sprintf("rollback vhost gagal: %v", rbVHostErr))
+        }
+        if nginxConfTouched {
+            if rbConfErr := restoreOptionalFile(nginxConfPath, prevNginxConf, prevNginxConfExists); rbConfErr != nil {
+                warnings = append(warnings, fmt.Sprintf("rollback nginx.conf gagal: %v", rbConfErr))
+            }
+        }
+        if certTouched {
+            if rbCertErr := restoreSSLCertBackup(certBackup); rbCertErr != nil {
+                warnings = append(warnings, fmt.Sprintf("rollback sertifikat SSL gagal: %v", rbCertErr))
+            }
+        }
+        if len(warnings) > 0 {
+            return ProjectSyncResult{}, fmt.Errorf("%w | %s", cause, strings.Join(warnings, " | "))
+        }
+        return ProjectSyncResult{}, cause
+    }
 
     if enabled {
-        if _, err := sslMgr.EnsureDomainCert(project.Domain); err != nil {
-            return ProjectSyncResult{}, err
+        certTouched = true
+        if project.LANAccess {
+            lanDomain, domErr := core.BuildSSLIPDomain(project.Domain, project.LANIP)
+            if domErr != nil {
+                return ProjectSyncResult{}, fmt.Errorf("gagal membentuk domain sslip.io untuk %s: %w", project.Domain, domErr)
+            }
+            if _, certErr := sslMgr.EnsureDomainCertWithSANs(project.Domain, []string{lanDomain}); certErr != nil {
+                return rollback(certErr)
+            }
+        } else if _, certErr := sslMgr.EnsureDomainCert(project.Domain); certErr != nil {
+            return rollback(certErr)
         }
     }
 
+    registryTouched = true
     updated, err := registry.SetSSL(id, enabled)
     if err != nil {
-        return ProjectSyncResult{}, err
+        return rollback(err)
     }
 
-    result := syncVHostsOnly(registry, vhostGen, nginx)
-    result.Project = &updated
+    projects := registry.List()
+    if _, syncErr := vhostGen.SyncAll(projects); syncErr != nil {
+        return rollback(fmt.Errorf("gagal menyinkronkan vhost Nginx: %w", syncErr))
+    }
+
+    if nginx != nil && (nginx.IsInstalled() || pathExists(nginxConfPath)) {
+        nginxConfTouched = true
+        if mapErr := nginx.EnsureWebSocketMap(); mapErr != nil {
+            return rollback(fmt.Errorf("gagal memperbarui map WebSocket nginx.conf (perubahan SSL dibatalkan otomatis): %w", mapErr))
+        }
+    }
+
+    ctx := s.ctx
+    if ctx == nil {
+        ctx = context.Background()
+    }
+    if _, valErr := a.validateNginxBeforeReload(ctx, s); valErr != nil {
+        return rollback(fmt.Errorf("pra-validasi nginx -t gagal (perubahan SSL dibatalkan otomatis): %w", valErr))
+    }
+
+    nginxReloaded := false
+    if nginx != nil && nginx.Status().Running {
+        if reloadErr := nginx.Reload(); reloadErr != nil {
+            return rollback(fmt.Errorf("reload Nginx gagal (perubahan SSL dibatalkan otomatis): %w", reloadErr))
+        }
+        nginxReloaded = true
+    }
+
+    result := ProjectSyncResult{
+        Project:     &updated,
+        Projects:    projects,
+        HostsSynced: true,
+        NginxReload: nginxReloaded,
+    }
 
     if enabled && !sslMgr.Status().RootTrusted {
-        note := "HTTPS aktif pada Nginx, tetapi Root CA belum dipasang ke Windows (klik Pasang Root CA agar browser tidak menampilkan peringatan)"
-        if result.Warning != "" {
-            result.Warning += " | " + note
-        } else {
-            result.Warning = note
-        }
+        result.Warning = "HTTPS aktif pada Nginx, tetapi Root CA belum dipasang ke Windows (klik Pasang Root CA agar browser tidak menampilkan peringatan)"
     }
 
     return result, nil
@@ -543,7 +637,10 @@ func (a *App) UpdateProjectProxyPort(projectID string, proxyPort int) ActionResu
         return ActionResult{Success: false, Message: fmt.Sprintf("Gagal mengambil snapshot vhost: %v", err)}
     }
     nginxConfPath := s.paths.NginxConfFile()
-    prevNginxConf, prevNginxConfExists := readOptionalFile(nginxConfPath)
+    prevNginxConf, prevNginxConfExists, err := readOptionalFile(nginxConfPath)
+    if err != nil {
+        return ActionResult{Success: false, Message: fmt.Sprintf("Gagal mengambil snapshot nginx.conf: %v", err)}
+    }
     nginxConfTouched := false
 
     prevPort := proj.ProxyPort
@@ -561,7 +658,9 @@ func (a *App) UpdateProjectProxyPort(projectID string, proxyPort int) ActionResu
             warnings = append(warnings, fmt.Sprintf("rollback vhost gagal: %v", rbVHostErr))
         }
         if nginxConfTouched {
-            restoreOptionalFile(nginxConfPath, prevNginxConf, prevNginxConfExists)
+            if rbConfErr := restoreOptionalFile(nginxConfPath, prevNginxConf, prevNginxConfExists); rbConfErr != nil {
+                warnings = append(warnings, fmt.Sprintf("rollback nginx.conf gagal: %v", rbConfErr))
+            }
         }
         msg := cause.Error()
         if len(warnings) > 0 {

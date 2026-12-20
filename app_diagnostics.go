@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"havenamp/internal/config"
+	"havenamp/internal/core"
 	"havenamp/internal/diagnostics"
 	"havenamp/internal/vhost"
 )
@@ -164,9 +165,20 @@ func (a *App) diagnosticsEngine(s appSnapshot) *diagnostics.Engine {
 			if err != nil {
 				return "", err
 			}
-			for _, p := range activeProjectsFn() {
-				if p.SSLEnabled {
-					if _, certErr := s.sslMgr.EnsureDomainCert(p.Domain); certErr != nil {
+			if s.registry != nil {
+				for _, p := range s.registry.List() {
+					if !p.SSLEnabled {
+						continue
+					}
+					if p.LANAccess && strings.TrimSpace(p.LANIP) != "" {
+						lanDomain, domErr := core.BuildSSLIPDomain(p.Domain, p.LANIP)
+						if domErr != nil {
+							return "", fmt.Errorf("gagal membentuk domain sslip.io untuk %s: %w", p.Domain, domErr)
+						}
+						if _, certErr := s.sslMgr.EnsureDomainCertWithSANs(p.Domain, []string{lanDomain}); certErr != nil {
+							return "", certErr
+						}
+					} else if _, certErr := s.sslMgr.EnsureDomainCert(p.Domain); certErr != nil {
 						return "", certErr
 					}
 				}

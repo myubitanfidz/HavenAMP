@@ -89,7 +89,10 @@ func (a *App) SetGlobalPHPVersion(versionID string) (PHPVersionSwitchResult, err
 	if err != nil {
 		return PHPVersionSwitchResult{}, err
 	}
-	prevNginxConf, prevNginxConfExists := readOptionalFile(s.paths.NginxConfFile())
+	prevNginxConf, prevNginxConfExists, err := readOptionalFile(s.paths.NginxConfFile())
+	if err != nil {
+		return PHPVersionSwitchResult{}, fmt.Errorf("gagal mengambil snapshot nginx.conf: %w", err)
+	}
 	prevRunning := isAnyPHPActive(s)
 
 	nextCfg := prevCfg
@@ -126,7 +129,10 @@ func (a *App) SetGlobalPHPVersion(versionID string) (PHPVersionSwitchResult, err
 			_ = nextSnap.phpPools.StopVersion(target.ID)
 		}
 		_ = nextSnap.vhostGen.RestoreAutoConfigs(prevAutoConfigs)
-		restoreOptionalFile(s.paths.NginxConfFile(), prevNginxConf, prevNginxConfExists)
+		var warnings []string
+		if rbErr := restoreOptionalFile(s.paths.NginxConfFile(), prevNginxConf, prevNginxConfExists); rbErr != nil {
+			warnings = append(warnings, fmt.Sprintf("rollback nginx.conf gagal: %v", rbErr))
+		}
 		_ = config.Save(cfgPath, prevCfg)
 
 		a.stateMu.Lock()
@@ -134,6 +140,9 @@ func (a *App) SetGlobalPHPVersion(versionID string) (PHPVersionSwitchResult, err
 		_ = a.refreshPHPStateLocked()
 		a.stateMu.Unlock()
 		a.refreshTrayTooltip()
+		if len(warnings) > 0 {
+			return PHPVersionSwitchResult{}, fmt.Errorf("%w (%s)", cause, strings.Join(warnings, " | "))
+		}
 		return PHPVersionSwitchResult{}, cause
 	}
 
@@ -632,25 +641,47 @@ func runHiddenPHPProbe(ctx context.Context, workDir, binary string, args ...stri
 	return strings.TrimSpace(string(out)), err
 }
 
-func readOptionalFile(path string) ([]byte, bool) {
+func readOptionalFile(path string) ([]byte, bool, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, false
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("gagal membaca file %s: %w", path, err)
 	}
-	return raw, true
+	return raw, true, nil
 }
 
-func restoreOptionalFile(path string, data []byte, existed bool) {
+func restoreOptionalFile(path string, data []byte, existed bool) error {
 	if !existed {
-		_ = os.Remove(path)
-		return
-	}
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o644); err == nil {
-		if err := os.Rename(tmpPath, path); err != nil {
-			_ = os.Remove(tmpPath)
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("gagal menghapus file rollback %s: %w", path, err)
 		}
+		return nil
 	}
+	tmpFile, err := os.CreateTemp(filepath.Dir(path), ".restore-*.tmp")
+	if err != nil {
+		return fmt.Errorf("gagal membuat file sementara rollback %s: %w", path, err)
+	}
+	tmpPath := tmpFile.Name()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("gagal menulis file sementara rollback %s: %w", path, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("gagal menutup file sementara rollback %s: %w", path, err)
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("gagal mengatur izin file sementara rollback %s: %w", path, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("gagal memulihkan file %s: %w", path, err)
+	}
+	return nil
 }
 
 func intMapsEqual(a, b map[string]int) bool {

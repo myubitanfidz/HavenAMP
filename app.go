@@ -72,6 +72,7 @@ type App struct {
     bgDialogOpen        atomic.Bool
     dbRestoreDialogOpen atomic.Bool
     apkDialogOpen       atomic.Bool
+    lanFirewallBusy     atomic.Bool
     runtimeRoot     string
     trayIconData    []byte
     paths           drivers.RuntimePaths
@@ -131,9 +132,13 @@ type App struct {
     queueMgr            *queueWorkerManager
     startQueueWorkerFn  func(spec queueWorkerSpec) (queueWorkerProcess, error)
     devServerMgr        *devServerManager
-    startDevServerFn    func(spec devServerSpec) (devServerProcess, error)
-    lookPathDevServerFn func(string) (string, error)
-    createMu            sync.Mutex
+    startDevServerFn     func(spec devServerSpec) (devServerProcess, error)
+    lookPathDevServerFn  func(string) (string, error)
+    detectLANIPFn        func() (string, []core.LANIPCandidate, error)
+    inspectLANFirewallFn func(ctx context.Context, nginxExePath string, httpPort, httpsPort int) (core.LANFirewallStatus, error)
+    enableLANFirewallFn  func(ctx context.Context, nginxExePath string, httpPort, httpsPort int) error
+    disableLANFirewallFn func(ctx context.Context) error
+    createMu             sync.Mutex
     createCancel        context.CancelFunc
     mobileBuildMu       sync.Mutex
     mobileBuildCancels  map[string]context.CancelFunc
@@ -178,8 +183,12 @@ type appSnapshot struct {
     mysqlRunningFn      func(s appSnapshot) bool
     createProjectDBFn   func(ctx context.Context, s appSnapshot, dbName string) error
     startQueueWorkerFn  func(spec queueWorkerSpec) (queueWorkerProcess, error)
-    startDevServerFn    func(spec devServerSpec) (devServerProcess, error)
-    lookPathDevServerFn func(string) (string, error)
+    startDevServerFn     func(spec devServerSpec) (devServerProcess, error)
+    lookPathDevServerFn  func(string) (string, error)
+    detectLANIPFn        func() (string, []core.LANIPCandidate, error)
+    inspectLANFirewallFn func(ctx context.Context, nginxExePath string, httpPort, httpsPort int) (core.LANFirewallStatus, error)
+    enableLANFirewallFn  func(ctx context.Context, nginxExePath string, httpPort, httpsPort int) error
+    disableLANFirewallFn func(ctx context.Context) error
 }
 
 func (a *App) snapshot() (appSnapshot, error) {
@@ -221,8 +230,12 @@ func (a *App) snapshot() (appSnapshot, error) {
         mysqlRunningFn:      a.mysqlRunningFn,
         createProjectDBFn:   a.createProjectDBFn,
         startQueueWorkerFn:  a.startQueueWorkerFn,
-        startDevServerFn:    a.startDevServerFn,
-        lookPathDevServerFn: a.lookPathDevServerFn,
+        startDevServerFn:     a.startDevServerFn,
+        lookPathDevServerFn:  a.lookPathDevServerFn,
+        detectLANIPFn:        a.detectLANIPFn,
+        inspectLANFirewallFn: a.inspectLANFirewallFn,
+        enableLANFirewallFn:  a.enableLANFirewallFn,
+        disableLANFirewallFn: a.disableLANFirewallFn,
     }, nil
 }
 
