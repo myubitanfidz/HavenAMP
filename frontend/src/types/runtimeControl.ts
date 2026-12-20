@@ -1,3 +1,5 @@
+import type { Project } from "./havenamp";
+
 export interface NginxValidationResult {
   valid: boolean;
   output: string;
@@ -60,32 +62,8 @@ export interface PHPVersionSwitchResult {
 }
 
 export interface DomainPHPVersionResult {
-  project: {
-    id: string;
-    name: string;
-    domain: string;
-    rootPath: string;
-    documentRoot: string;
-    framework: string;
-    phpVersion?: string;
-    sslEnabled: boolean;
-    autoManaged: boolean;
-    createdAt: string;
-    updatedAt: string;
-  };
-  projects: Array<{
-    id: string;
-    name: string;
-    domain: string;
-    rootPath: string;
-    documentRoot: string;
-    framework: string;
-    phpVersion?: string;
-    sslEnabled: boolean;
-    autoManaged: boolean;
-    createdAt: string;
-    updatedAt: string;
-  }>;
+  project: Project;
+  projects: Project[];
   overview: PHPVersionsOverview;
   nginxValidated: boolean;
   nginxReloaded: boolean;

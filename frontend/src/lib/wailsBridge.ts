@@ -118,6 +118,8 @@ interface WailsAppBindings {
   InspectBinaryZip(zipPath: string): Promise<ZipPackageInfo>;
   InstallBinaryZip(zipPath: string, activateAfterInstall: boolean): Promise<ZipInstallResult>;
   AddProject(rootPath: string, customDomain: string): Promise<ProjectSyncResult>;
+  AddProxyProject(rootPath: string, customDomain: string, proxyPort: number): Promise<ProjectSyncResult>;
+  UpdateProjectProxyPort(projectId: string, proxyPort: number): Promise<ActionResult>;
   RelocateProject(id: string, newRootPath: string): Promise<ProjectSyncResult>;
   RemoveProject(id: string): Promise<ProjectSyncResult>;
   SyncAllVHostsAndHosts(): Promise<ProjectSyncResult>;
@@ -1243,5 +1245,33 @@ export async function pushRootCaToDevice(serial: string): Promise<ActionResult> 
     "PushRootCAToDevice",
     "Runtime Wails belum siap untuk mengirim Root CA ke perangkat. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
     serial
+  );
+}
+
+/** Registers a local reverse-proxy project forwarding *.test traffic to 127.0.0.1:<proxyPort>. */
+export async function addProxyProject(
+  rootPath: string,
+  customDomain: string,
+  proxyPort: number
+): Promise<ProjectSyncResult> {
+  return invokeAppBinding(
+    "AddProxyProject",
+    "Runtime Wails belum siap untuk menambahkan proyek reverse proxy. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
+    rootPath,
+    customDomain,
+    proxyPort
+  );
+}
+
+/** Updates a reverse-proxy project's local target port (127.0.0.1:<proxyPort>) via Wails IPC. */
+export async function updateProjectProxyPort(
+  projectId: string,
+  proxyPort: number
+): Promise<ActionResult> {
+  return invokeAppBinding(
+    "UpdateProjectProxyPort",
+    "Runtime Wails belum siap untuk memperbarui port target reverse proxy. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
+    projectId,
+    proxyPort
   );
 }

@@ -187,6 +187,8 @@ export interface ShareDownloadProgress {
   percent: number;
 }
 
+export type ProjectType = "php" | "proxy";
+
 export interface Project {
   id: string;
   name: string;
@@ -194,6 +196,8 @@ export interface Project {
   rootPath: string;
   documentRoot: string;
   framework: string;
+  type?: ProjectType;
+  proxyPort?: number;
   phpVersion?: string;
   sslEnabled: boolean;
   autoManaged: boolean;

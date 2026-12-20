@@ -24,6 +24,12 @@ import {
   resolveDomainPHPStatus,
 } from "../lib/phpVersionHelpers";
 import {
+  formatProxyBadge,
+  formatProxyUpstream,
+  isProxyProject,
+  validateProxyPort,
+} from "../lib/projectProxyHelpers";
+import {
   cancelProjectMobileBuild,
   formatError,
   getMobileDevicesState,
@@ -37,6 +43,7 @@ import {
   subscribeWailsEvent,
   syncProjectFullEnv,
   toggleProjectQueueWorker,
+  updateProjectProxyPort,
 } from "../lib/wailsBridge";
 import type {
   CreateProjectResult,
@@ -44,6 +51,7 @@ import type {
   Project,
   ProjectMobileInfo,
   ProjectQueueStatus,
+  ProjectSyncResult,
   SSLStatus,
   ShareDownloadProgress,
   ShareProvider,
@@ -145,10 +153,26 @@ export const ProjectsView = memo(function ProjectsView({
   const [mobileInfos, setMobileInfos] = useState<Record<string, ProjectMobileInfo>>({});
   const [mobileDevicesState, setMobileDevicesState] = useState<MobileDevicesState | null>(null);
   const [apkModal, setApkModal] = useState<ApkModalState | null>(null);
+  const [nginxPorts, setNginxPorts] = useState<{ http: number; https: number }>({
+    http: 80,
+    https: 443,
+  });
+  const [editingProxyId, setEditingProxyId] = useState<string | null>(null);
+  const [editingProxyPort, setEditingProxyPort] = useState("");
+  const [editingProxyError, setEditingProxyError] = useState<string | null>(null);
+  const editingProxyInputRef = useRef<HTMLInputElement | null>(null);
+  const focusProxyInputAfterBusyRef = useRef(false);
   const ngrokTokenInputRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
   const mobileLoadSeqRef = useRef(0);
   const ngrokTokenId = useId();
+
+  useEffect(() => {
+    if (busyKey === null && focusProxyInputAfterBusyRef.current) {
+      focusProxyInputAfterBusyRef.current = false;
+      editingProxyInputRef.current?.focus();
+    }
+  }, [busyKey]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -156,6 +180,53 @@ export const ProjectsView = memo(function ProjectsView({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void havenampApi
+      .GetSettings()
+      .then((cfg) => {
+        if (cancelled || !cfg?.ports) {
+          return;
+        }
+        setNginxPorts({
+          http: cfg.ports.http > 0 ? cfg.ports.http : 80,
+          https: cfg.ports.https > 0 ? cfg.ports.https : 443,
+        });
+      })
+      .catch(() => {
+        // Fallback to standard Nginx ports 80/443 when settings IPC is unavailable.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const closeProxyPortEditor = useCallback(() => {
+    setEditingProxyId(null);
+    setEditingProxyPort("");
+    setEditingProxyError(null);
+  }, []);
+
+  const handleToggleProxyPortEditor = useCallback(
+    (project: Project) => {
+      if (editingProxyId === project.id) {
+        closeProxyPortEditor();
+        return;
+      }
+      setEditingProxyId(project.id);
+      setEditingProxyPort(
+        typeof project.proxyPort === "number" && project.proxyPort > 0
+          ? String(project.proxyPort)
+          : ""
+      );
+      setEditingProxyError(null);
+      window.requestAnimationFrame(() => {
+        editingProxyInputRef.current?.focus();
+      });
+    },
+    [closeProxyPortEditor, editingProxyId]
+  );
 
   const loadPHPOverview = useCallback(async () => {
     try {
@@ -527,6 +598,9 @@ export const ProjectsView = memo(function ProjectsView({
       }
       const res = await havenampApi.RelocateProject(project.id, newFolder);
       onProjectsChange(res.projects);
+      if (editingProxyId === project.id) {
+        closeProxyPortEditor();
+      }
       await loadQueueStatuses();
       onNotify(
         res.warning ? "warn" : "ok",
@@ -544,6 +618,9 @@ export const ProjectsView = memo(function ProjectsView({
     try {
       const res = await havenampApi.RemoveProject(project.id);
       onProjectsChange(res.projects);
+      if (editingProxyId === project.id) {
+        closeProxyPortEditor();
+      }
       await loadQueueStatuses();
       await onRefreshDashboard();
       onNotify(
@@ -572,6 +649,63 @@ export const ProjectsView = memo(function ProjectsView({
       onNotify("err", formatError(err));
     } finally {
       setBusyKey(null);
+    }
+  };
+
+  const handleSaveProxyPort = async (e: FormEvent<HTMLFormElement>, project: Project) => {
+    e.preventDefault();
+    if (isBusy) {
+      return;
+    }
+    const validation = validateProxyPort(editingProxyPort, nginxPorts.http, nginxPorts.https);
+    if (validation.port === null) {
+      setEditingProxyError(validation.error);
+      editingProxyInputRef.current?.focus();
+      return;
+    }
+    setBusyKey(`proxy-port-${project.id}`);
+    setEditingProxyError(null);
+    try {
+      const res = await updateProjectProxyPort(project.id, validation.port);
+      if (!mountedRef.current) {
+        return;
+      }
+      const tone = res.success ? (res.warnings?.length ? "warn" : "ok") : "err";
+      onNotify(tone, res.message);
+      if (res.success) {
+        onProjectsChange(
+          projects.map((p) => (p.id === project.id ? { ...p, proxyPort: validation.port } : p))
+        );
+        closeProxyPortEditor();
+        try {
+          const refreshed = await havenampApi.ListProjects();
+          if (mountedRef.current) {
+            onProjectsChange(refreshed);
+          }
+        } catch (refreshErr) {
+          if (mountedRef.current) {
+            onNotify(
+              "warn",
+              `Port diperbarui, tetapi gagal memuat ulang daftar proyek: ${formatError(refreshErr)}`
+            );
+          }
+        }
+      } else {
+        setEditingProxyError(res.message);
+        focusProxyInputAfterBusyRef.current = true;
+      }
+    } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
+      const msg = formatError(err);
+      setEditingProxyError(msg);
+      onNotify("err", msg);
+      focusProxyInputAfterBusyRef.current = true;
+    } finally {
+      if (mountedRef.current) {
+        setBusyKey(null);
+      }
     }
   };
 
@@ -1143,6 +1277,10 @@ export const ProjectsView = memo(function ProjectsView({
         ) : (
           <div className="row-list">
             {projects.map((project) => {
+              const isProxy = isProxyProject(project);
+              const upstream = formatProxyUpstream(project.proxyPort);
+              const editingThisProxy = editingProxyId === project.id;
+              const savingProxyPort = busyKey === `proxy-port-${project.id}`;
               const activeTunnel = tunnelByProject.get(project.id);
               const sharingThis = busyKey === `share-${project.id}`;
               const changingPHP = busyKey === `php-${project.id}`;
@@ -1152,7 +1290,8 @@ export const ProjectsView = memo(function ProjectsView({
               const queueStatus = queueStatuses[project.id];
               const queueRunning = Boolean(queueStatus?.running);
               const showQueueControl =
-                project.framework === "laravel" || queueRunning || Boolean(queueStatus?.lastError);
+                !isProxy &&
+                (project.framework === "laravel" || queueRunning || Boolean(queueStatus?.lastError));
               const mobileInfo = mobileInfos[project.id];
               const mobileTypeLabel = formatMobileProjectTypeLabel(mobileInfo?.projectType);
               const runningMobile = busyKey === `run-mobile-${project.id}`;
@@ -1186,7 +1325,16 @@ export const ProjectsView = memo(function ProjectsView({
                     <span className={`pill ${project.sslEnabled ? "pill-ok" : "pill-muted"}`}>
                       {project.sslEnabled ? "HTTPS" : "HTTP"}
                     </span>
-                    <span className="pill pill-muted">{project.framework}</span>
+                    {isProxy ? (
+                      <span
+                        className="pill pill-accent mono tabular"
+                        title={`Reverse Proxy ke http://${upstream}`}
+                      >
+                        {formatProxyBadge(project.proxyPort)}
+                      </span>
+                    ) : (
+                      <span className="pill pill-muted">{project.framework}</span>
+                    )}
                     {mobileInfo?.isMobile && mobileTypeLabel && (
                       <span className="pill pill-accent">{mobileTypeLabel}</span>
                     )}
@@ -1204,7 +1352,7 @@ export const ProjectsView = memo(function ProjectsView({
                         <span>{mobileBuildLabel}</span>
                       </span>
                     )}
-                    {phpVersions.length > 0 && (
+                    {!isProxy && phpVersions.length > 0 && (
                       <span
                         className={`pill mono ${
                           phpStatus.missingOverride
@@ -1236,19 +1384,31 @@ export const ProjectsView = memo(function ProjectsView({
                       {project.rootPath}
                     </div>
 
-                    <div className="project-path-row muted">
-                      <span className="project-path-label">Document root:</span>
-                      <span
-                        className="mono subtle project-path-text"
-                        title={project.documentRoot}
-                      >
-                        {project.documentRoot}
-                      </span>
-                    </div>
+                    {isProxy ? (
+                      <div className="project-path-row muted">
+                        <span className="project-path-label">Upstream:</span>
+                        <span
+                          className="mono subtle project-path-text tabular"
+                          title={upstream === "-" ? "-" : `http://${upstream}`}
+                        >
+                          {upstream === "-" ? "-" : `http://${upstream}`}
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="project-path-row muted">
+                        <span className="project-path-label">Document root:</span>
+                        <span
+                          className="mono subtle project-path-text"
+                          title={project.documentRoot}
+                        >
+                          {project.documentRoot}
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   <div className="btn-row project-item-actions">
-                    {phpVersions.length > 0 && (
+                    {!isProxy && phpVersions.length > 0 && (
                       <select
                         className="input-select input-select-sm mono project-php-select"
                         aria-label={`Versi PHP untuk ${project.domain}`}
@@ -1275,7 +1435,9 @@ export const ProjectsView = memo(function ProjectsView({
                         )}
                       </select>
                     )}
-                    {changingPHP && <span className="diag-spinner" aria-hidden="true" />}
+                    {!isProxy && changingPHP && (
+                      <span className="diag-spinner" aria-hidden="true" />
+                    )}
                     <button
                       type="button"
                       className="btn btn-sm btn-primary"
@@ -1287,6 +1449,17 @@ export const ProjectsView = memo(function ProjectsView({
                     >
                       Open
                     </button>
+                    {isProxy && (
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${editingThisProxy ? "btn-primary" : "btn-ghost"}`}
+                        disabled={isBusy}
+                        aria-expanded={editingThisProxy}
+                        onClick={() => handleToggleProxyPortEditor(project)}
+                      >
+                        Edit Port
+                      </button>
+                    )}
                     {mobileInfo?.isMobile && (
                       <>
                         <button
@@ -1343,7 +1516,7 @@ export const ProjectsView = memo(function ProjectsView({
                     >
                       {project.sslEnabled ? "Disable HTTPS" : "Enable HTTPS"}
                     </button>
-                    {isPhpOrLaravelProject(project.framework) && (
+                    {!isProxy && isPhpOrLaravelProject(project.framework) && (
                       <button
                         type="button"
                         className="btn btn-sm btn-ghost btn-project-sync-env"
@@ -1406,7 +1579,11 @@ export const ProjectsView = memo(function ProjectsView({
                       className="btn btn-sm btn-ghost btn-project-terminal"
                       disabled={isBusy}
                       aria-busy={openingTerminal}
-                      title="Buka PowerShell terisolasi di folder proyek dengan versi PHP proyek"
+                      title={
+                        isProxy
+                          ? "Buka PowerShell di folder proyek"
+                          : "Buka PowerShell terisolasi di folder proyek dengan versi PHP proyek"
+                      }
                       aria-label={`Buka Terminal untuk ${project.domain}`}
                       onClick={() => void handleOpenProjectTerminal(project)}
                     >
@@ -1472,7 +1649,82 @@ export const ProjectsView = memo(function ProjectsView({
                     </button>
                   </div>
 
-                  {!queueRunning && queueStatus?.lastError && (
+                  {isProxy && editingThisProxy && (
+                    <form
+                      className="proxy-port-inline-form"
+                      onSubmit={(e) => void handleSaveProxyPort(e, project)}
+                      noValidate
+                    >
+                      <div className="proxy-port-inline-row">
+                        <span className="project-path-label muted">Target baru:</span>
+                        <div
+                          className={`proxy-port-input-group proxy-port-inline-group${
+                            editingProxyError ? " is-invalid" : ""
+                          }`}
+                        >
+                          <span className="proxy-port-prefix mono" aria-hidden="true">
+                            127.0.0.1:
+                          </span>
+                          <input
+                            ref={editingProxyInputRef}
+                            type="text"
+                            inputMode="numeric"
+                            className="proxy-port-input proxy-port-inline-input mono tabular"
+                            placeholder="5173"
+                            aria-label={`Port target reverse proxy untuk ${project.domain}`}
+                            aria-invalid={editingProxyError ? "true" : undefined}
+                            aria-describedby={`proxy-port-err-${project.id}`}
+                            value={editingProxyPort}
+                            disabled={isBusy}
+                            autoCorrect="off"
+                            autoCapitalize="none"
+                            spellCheck={false}
+                            onChange={(e) => {
+                              setEditingProxyPort(e.target.value);
+                              if (editingProxyError) {
+                                setEditingProxyError(null);
+                              }
+                            }}
+                            onBlur={() => {
+                              setEditingProxyError(
+                                validateProxyPort(
+                                  editingProxyPort,
+                                  nginxPorts.http,
+                                  nginxPorts.https
+                                ).error
+                              );
+                            }}
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          className="btn btn-sm btn-primary"
+                          disabled={isBusy}
+                          aria-busy={savingProxyPort}
+                        >
+                          {savingProxyPort ? "Menyimpan..." : "Simpan"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          disabled={isBusy}
+                          onClick={closeProxyPortEditor}
+                        >
+                          Batal
+                        </button>
+                      </div>
+                      <div
+                        id={`proxy-port-err-${project.id}`}
+                        className="proxy-port-inline-error"
+                        role={editingProxyError ? "alert" : "status"}
+                        aria-live="polite"
+                      >
+                        {editingProxyError ?? ""}
+                      </div>
+                    </form>
+                  )}
+
+                  {!isProxy && !queueRunning && queueStatus?.lastError && (
                     <div className="project-queue-error mono" role="status">
                       <strong>Queue Worker berhenti:</strong> {queueStatus.lastError}
                     </div>
@@ -1538,12 +1790,18 @@ export const ProjectsView = memo(function ProjectsView({
         <NewProjectModal
           open={newModalOpen}
           onClose={() => setNewModalOpen(false)}
+          nginxHttpPort={nginxPorts.http}
+          nginxHttpsPort={nginxPorts.https}
           onCreated={async (res: CreateProjectResult) => {
             if (res.projects?.length) {
               onProjectsChange(res.projects);
             } else {
               await onRefreshShared();
             }
+            await onRefreshDashboard();
+          }}
+          onProxyAdded={async (res: ProjectSyncResult) => {
+            onProjectsChange(res.projects);
             await onRefreshDashboard();
           }}
           onNotify={onNotify}
