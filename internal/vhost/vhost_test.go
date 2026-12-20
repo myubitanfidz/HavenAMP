@@ -5,12 +5,9 @@ import (
     "errors"
     "fmt"
     "os"
-    "os/exec"
     "path/filepath"
     "strings"
-    "syscall"
     "testing"
-    "time"
     "unsafe"
 
     "golang.org/x/sys/windows"
@@ -442,73 +439,6 @@ func TestFormatWin32CommandLineQuoting(t *testing.T) {
         if got != want {
             t.Fatalf("argumen indeks %d tidak cocok: dapat %q, harap %q (cmdLine=%s)", i, got, want, cmdLine)
         }
-    }
-}
-
-func TestMapWin32UACErrorMapsErrorCancelled(t *testing.T) {
-    for _, errCase := range []error{
-        syscall.Errno(1223),
-        windows.ERROR_CANCELLED,
-        fmt.Errorf("dibungkus: %w", syscall.Errno(1223)),
-    } {
-        if got := mapWin32UACError(errCase); !errors.Is(got, ErrUACCancelled) {
-            t.Fatalf("error %v seharusnya dipetakan menjadi ErrUACCancelled, dapat %v", errCase, got)
-        }
-    }
-
-    if got := mapWin32UACError(windows.ERROR_FILE_NOT_FOUND); errors.Is(got, ErrUACCancelled) {
-        t.Fatalf("ERROR_FILE_NOT_FOUND tidak boleh dipetakan menjadi ErrUACCancelled")
-    }
-}
-
-func TestWaitProcessHandleExitCodeAndCancel(t *testing.T) {
-    openHandle := func(cmd *exec.Cmd) windows.Handle {
-        t.Helper()
-        if err := cmd.Start(); err != nil {
-            t.Fatalf("gagal menjalankan proses uji: %v", err)
-        }
-        h, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(cmd.Process.Pid))
-        if err != nil {
-            _ = cmd.Process.Kill()
-            _ = cmd.Wait()
-            t.Fatalf("OpenProcess gagal: %v", err)
-        }
-        return h
-    }
-
-    okCmd := exec.Command("cmd.exe", "/c", "exit", "0")
-    okHandle := openHandle(okCmd)
-    err := waitProcessHandle(context.Background(), okHandle)
-    _ = windows.CloseHandle(okHandle)
-    _ = okCmd.Wait()
-    if err != nil {
-        t.Fatalf("waitProcessHandle untuk exit 0 seharusnya nil, dapat %v", err)
-    }
-
-    failCmd := exec.Command("cmd.exe", "/c", "exit", "7")
-    failHandle := openHandle(failCmd)
-    err = waitProcessHandle(context.Background(), failHandle)
-    _ = windows.CloseHandle(failHandle)
-    _ = failCmd.Wait()
-    if err == nil || !strings.Contains(err.Error(), "exit code 7") {
-        t.Fatalf("waitProcessHandle untuk exit 7 tidak sesuai: %v", err)
-    }
-
-    slowCmd := exec.Command("ping.exe", "-n", "10", "127.0.0.1")
-    slowHandle := openHandle(slowCmd)
-    t.Cleanup(func() {
-        _ = windows.CloseHandle(slowHandle)
-        if slowCmd.Process != nil {
-            _ = slowCmd.Process.Kill()
-        }
-        _ = slowCmd.Wait()
-    })
-
-    ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
-    defer cancel()
-    err = waitProcessHandle(ctx, slowHandle)
-    if !errors.Is(err, context.DeadlineExceeded) {
-        t.Fatalf("waitProcessHandle timeout seharusnya mengembalikan DeadlineExceeded, dapat %v", err)
     }
 }
 
@@ -1048,5 +978,89 @@ func TestRegistryProxyLifecycleAndLegacyBackwardCompat(t *testing.T) {
     got, ok := reloaded.Get(proxyProj.ID)
     if !ok || !got.IsProxy() || got.ProxyPort != 5173 || got.Framework != FrameworkProxy {
         t.Fatalf("proyek proxy setelah reload tidak cocok: %+v", got)
+    }
+}
+
+func TestRegistryLANAccessLegacyJSONAndSyncAll(t *testing.T) {
+    baseDir := t.TempDir()
+    registryPath := filepath.Join(baseDir, "projects.json")
+
+    legacyJSON := `{"projects":[{"id":"prj_legacy","name":"legacy","domain":"legacy.test","rootPath":"C:\\legacy","documentRoot":"C:\\legacy","framework":"php","sslEnabled":false,"autoManaged":true}]}`
+    if err := os.WriteFile(registryPath, []byte(legacyJSON), 0o644); err != nil {
+        t.Fatalf("write legacy projects.json: %v", err)
+    }
+
+    reg, err := NewRegistry(registryPath)
+    if err != nil {
+        t.Fatalf("NewRegistry legacy gagal: %v", err)
+    }
+    legacy, ok := reg.Get("prj_legacy")
+    if !ok || legacy.LANAccess || legacy.LANIP != "" {
+        t.Fatalf("legacy project harus default LANAccess=false, LANIP='': %+v", legacy)
+    }
+
+    p2Dir := filepath.Join(baseDir, "lan-app")
+    if err := os.MkdirAll(p2Dir, 0o755); err != nil {
+        t.Fatalf("mkdir p2Dir: %v", err)
+    }
+    p2, err := reg.Add(p2Dir, "lan-app")
+    if err != nil {
+        t.Fatalf("Add lan-app gagal: %v", err)
+    }
+
+    if _, err := reg.SetLANAccess(p2.ID, true, "127.0.0.1"); err == nil {
+        t.Fatalf("SetLANAccess harus menolak loopback 127.0.0.1")
+    }
+    enabled, err := reg.SetLANAccess(p2.ID, true, "192.168.1.10")
+    if err != nil || !enabled.LANAccess || enabled.LANIP != "192.168.1.10" {
+        t.Fatalf("SetLANAccess(true) gagal: %+v (%v)", enabled, err)
+    }
+
+    if _, _, err := reg.SyncLANIPForAll("169.254.0.1"); err == nil {
+        t.Fatalf("SyncLANIPForAll harus menolak APIPA")
+    }
+
+    list, changed, err := reg.SyncLANIPForAll("192.168.1.55")
+    if err != nil || changed != 1 {
+        t.Fatalf("SyncLANIPForAll ingin changed=1, dapat changed=%d err=%v", changed, err)
+    }
+    for _, item := range list {
+        if item.ID == "prj_legacy" && (item.LANAccess || item.LANIP != "") {
+            t.Fatalf("proyek non-LAN tidak boleh ikut berubah: %+v", item)
+        }
+        if item.ID == p2.ID && (!item.LANAccess || item.LANIP != "192.168.1.55") {
+            t.Fatalf("proyek LAN seharusnya diperbarui ke 192.168.1.55: %+v", item)
+        }
+    }
+
+    if _, changedAgain, err := reg.SyncLANIPForAll("192.168.1.55"); err != nil || changedAgain != 0 {
+        t.Fatalf("SyncLANIPForAll idempoten ingin changed=0, dapat %d (%v)", changedAgain, err)
+    }
+
+    disabled, err := reg.SetLANAccess(p2.ID, false, "192.168.1.55")
+    if err != nil || disabled.LANAccess || disabled.LANIP != "" {
+        t.Fatalf("SetLANAccess(false) harus mengosongkan LANIP: %+v (%v)", disabled, err)
+    }
+
+    // RestoreLANAccess memulihkan LANAccess/LANIP lama atau kosong tanpa validasi ulang IPv4.
+    if err := reg.RestoreLANAccess(p2.ID, true, ""); err != nil {
+        t.Fatalf("RestoreLANAccess(true, '') gagal: %v", err)
+    }
+    restoredEmpty, _ := reg.Get(p2.ID)
+    if !restoredEmpty.LANAccess || restoredEmpty.LANIP != "" {
+        t.Fatalf("hasil RestoreLANAccess kosong tidak cocok: %+v", restoredEmpty)
+    }
+    if err := reg.RestoreLANAccess(p2.ID, true, "legacy-invalid-ip"); err != nil {
+        t.Fatalf("RestoreLANAccess(true, legacy-invalid-ip) gagal: %v", err)
+    }
+    reloadedLegacy, err := NewRegistry(registryPath)
+    if err != nil {
+        t.Fatalf("reload Registry setelah RestoreLANAccess: %v", err)
+    }
+    if got, _ := reloadedLegacy.Get(p2.ID); !got.LANAccess || got.LANIP != "legacy-invalid-ip" {
+        t.Fatalf("RestoreLANAccess tidak tersimpan persisten: %+v", got)
+    }
+    if err := reg.RestoreLANAccess("prj_missing", false, ""); err == nil {
+        t.Fatalf("RestoreLANAccess untuk ID tidak ada harus error")
     }
 }

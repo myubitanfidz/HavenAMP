@@ -12,6 +12,7 @@ import (
     "time"
 
     "havenamp/internal/config"
+    "havenamp/internal/core"
 )
 
 const (
@@ -40,6 +41,8 @@ type Project struct {
     ProxyPort    int       `json:"proxyPort,omitempty"`
     PHPVersion   string    `json:"phpVersion,omitempty"`
     SSLEnabled   bool      `json:"sslEnabled"`
+    LANAccess    bool      `json:"lanAccess,omitempty"`
+    LANIP        string    `json:"lanIp,omitempty"`
     AutoManaged  bool      `json:"autoManaged"`
     CreatedAt    time.Time `json:"createdAt"`
     UpdatedAt    time.Time `json:"updatedAt"`
@@ -400,6 +403,127 @@ func (r *Registry) SetSSL(id string, enabled bool) (Project, error) {
     }
 
     return updated, nil
+}
+
+// SetLANAccess mengaktifkan atau menonaktifkan akses LAN untuk satu proyek beserta IP IPv4 tervalidasi.
+func (r *Registry) SetLANAccess(id string, enabled bool, lanIP string) (Project, error) {
+    nextIP := ""
+    if enabled {
+        validIP, err := core.ValidateLANIPv4(lanIP)
+        if err != nil {
+            return Project{}, fmt.Errorf("IP LAN proyek tidak valid: %w", err)
+        }
+        nextIP = validIP
+    }
+
+    r.mu.Lock()
+    defer r.mu.Unlock()
+
+    targetIdx := -1
+    for i, existing := range r.projects {
+        if existing.ID == id {
+            targetIdx = i
+            break
+        }
+    }
+    if targetIdx == -1 {
+        return Project{}, fmt.Errorf("proyek dengan ID %q tidak ditemukan", id)
+    }
+
+    previous := r.projects[targetIdx]
+    if previous.LANAccess == enabled && previous.LANIP == nextIP {
+        return previous, nil
+    }
+
+    updated := previous
+    updated.LANAccess = enabled
+    updated.LANIP = nextIP
+    updated.UpdatedAt = time.Now().UTC()
+
+    r.projects[targetIdx] = updated
+    if err := r.saveLocked(); err != nil {
+        r.projects[targetIdx] = previous
+        return Project{}, err
+    }
+
+    return updated, nil
+}
+
+// RestoreLANAccess memulihkan status LANAccess dan LANIP saat rollback tanpa memvalidasi ulang IP lama/kosong.
+func (r *Registry) RestoreLANAccess(id string, enabled bool, lanIP string) error {
+    r.mu.Lock()
+    defer r.mu.Unlock()
+
+    targetIdx := -1
+    for i, existing := range r.projects {
+        if existing.ID == id {
+            targetIdx = i
+            break
+        }
+    }
+    if targetIdx == -1 {
+        return fmt.Errorf("proyek dengan ID %q tidak ditemukan", id)
+    }
+
+    previous := r.projects[targetIdx]
+    if previous.LANAccess == enabled && previous.LANIP == lanIP {
+        return nil
+    }
+
+    updated := previous
+    updated.LANAccess = enabled
+    updated.LANIP = lanIP
+    updated.UpdatedAt = time.Now().UTC()
+
+    r.projects[targetIdx] = updated
+    if err := r.saveLocked(); err != nil {
+        r.projects[targetIdx] = previous
+        return err
+    }
+
+    return nil
+}
+
+// SyncLANIPForAll menyinkronkan IPv4 LAN terbaru pada seluruh proyek dengan LANAccess aktif.
+func (r *Registry) SyncLANIPForAll(lanIP string) ([]Project, int, error) {
+    validIP, err := core.ValidateLANIPv4(lanIP)
+    if err != nil {
+        return nil, 0, fmt.Errorf("IP LAN sinkronisasi tidak valid: %w", err)
+    }
+
+    r.mu.Lock()
+    defer r.mu.Unlock()
+
+    changed := 0
+    for _, existing := range r.projects {
+        if existing.LANAccess && existing.LANIP != validIP {
+            changed++
+        }
+    }
+    if changed == 0 {
+        result := make([]Project, len(r.projects))
+        copy(result, r.projects)
+        return result, 0, nil
+    }
+
+    prev := make([]Project, len(r.projects))
+    copy(prev, r.projects)
+    now := time.Now().UTC()
+    for i := range r.projects {
+        if r.projects[i].LANAccess && r.projects[i].LANIP != validIP {
+            r.projects[i].LANIP = validIP
+            r.projects[i].UpdatedAt = now
+        }
+    }
+
+    if err := r.saveLocked(); err != nil {
+        r.projects = prev
+        return nil, 0, err
+    }
+
+    result := make([]Project, len(r.projects))
+    copy(result, r.projects)
+    return result, changed, nil
 }
 
 // Remove menghapus proyek dari Registry berdasarkan ID dan mengembalikan data yang terhapus.

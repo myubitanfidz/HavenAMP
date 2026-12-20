@@ -9,9 +9,13 @@ import (
     "strings"
 
     "havenamp/internal/config"
+    "havenamp/internal/core"
 )
 
 const (
+    // AutoLANDefaultConfigFilename adalah nama file catch-all default_server untuk mengisolasi proyek non-LAN.
+    AutoLANDefaultConfigFilename = "auto._00_lan_default.conf"
+
     autoConfigPrefix      = "auto."
     autoConfigSuffix      = ".conf"
     defaultHTTPVHost      = 80
@@ -98,10 +102,18 @@ func (g *NginxGenerator) SyncAll(projects []Project) (bool, error) {
     }
 
     changed := false
-    expectedFiles := make(map[string]struct{}, len(projects)+2)
+    anyLAN := false
+    anyLANSSL := false
+    expectedFiles := make(map[string]struct{}, len(projects)+3)
     for _, project := range projects {
         if !project.AutoManaged {
             continue
+        }
+        if project.LANAccess {
+            anyLAN = true
+            if project.SSLEnabled {
+                anyLANSSL = true
+            }
         }
 
         content, err := g.RenderProjectConfig(project)
@@ -113,14 +125,26 @@ func (g *NginxGenerator) SyncAll(projects []Project) (bool, error) {
         expectedFiles[strings.ToLower(filename)] = struct{}{}
 
         targetPath := filepath.Join(g.cfg.SitesEnabledDir, filename)
-        desired := []byte(content)
-        if existing, readErr := os.ReadFile(targetPath); readErr == nil && bytes.Equal(existing, desired) {
-            continue
-        }
-        if err := writeFileAtomic(targetPath, desired); err != nil {
+        wrote, err := writeIfChanged(targetPath, []byte(content))
+        if err != nil {
             return changed, fmt.Errorf("gagal menulis vhost %s: %w", filename, err)
         }
-        changed = true
+        if wrote {
+            changed = true
+        }
+    }
+
+    if anyLAN {
+        expectedFiles[strings.ToLower(AutoLANDefaultConfigFilename)] = struct{}{}
+        defaultConf := []byte(g.RenderLANDefaultRejectConfig(anyLANSSL))
+        targetPath := filepath.Join(g.cfg.SitesEnabledDir, AutoLANDefaultConfigFilename)
+        wrote, err := writeIfChanged(targetPath, defaultConf)
+        if err != nil {
+            return changed, fmt.Errorf("gagal menulis isolasi LAN %s: %w", AutoLANDefaultConfigFilename, err)
+        }
+        if wrote {
+            changed = true
+        }
     }
 
     // Sertakan vhost Adminer otomatis (db.test) jika adminer.php tersedia.
@@ -137,11 +161,11 @@ func (g *NginxGenerator) SyncAll(projects []Project) (bool, error) {
         expectedFiles[strings.ToLower(adminerFilename)] = struct{}{}
 
         targetPath := filepath.Join(g.cfg.SitesEnabledDir, adminerFilename)
-        desired := []byte(adminerConf)
-        if existing, readErr := os.ReadFile(targetPath); readErr != nil || !bytes.Equal(existing, desired) {
-            if err := writeFileAtomic(targetPath, desired); err != nil {
-                return changed, fmt.Errorf("gagal menulis vhost Adminer %s: %w", adminerFilename, err)
-            }
+        wrote, err := writeIfChanged(targetPath, []byte(adminerConf))
+        if err != nil {
+            return changed, fmt.Errorf("gagal menulis vhost Adminer %s: %w", adminerFilename, err)
+        }
+        if wrote {
             changed = true
         }
     }
@@ -157,11 +181,11 @@ func (g *NginxGenerator) SyncAll(projects []Project) (bool, error) {
         expectedFiles[strings.ToLower(mailpitFilename)] = struct{}{}
 
         targetPath := filepath.Join(g.cfg.SitesEnabledDir, mailpitFilename)
-        desired := []byte(mailpitConf)
-        if existing, readErr := os.ReadFile(targetPath); readErr != nil || !bytes.Equal(existing, desired) {
-            if err := writeFileAtomic(targetPath, desired); err != nil {
-                return changed, fmt.Errorf("gagal menulis vhost Mailpit %s: %w", mailpitFilename, err)
-            }
+        wrote, err := writeIfChanged(targetPath, []byte(mailpitConf))
+        if err != nil {
+            return changed, fmt.Errorf("gagal menulis vhost Mailpit %s: %w", mailpitFilename, err)
+        }
+        if wrote {
             changed = true
         }
     }
@@ -282,6 +306,54 @@ server {
     return out.String(), nil
 }
 
+// RenderLANDefaultRejectConfig menyusun blok default_server untuk menolak request LAN ke domain non-LAN.
+func (g *NginxGenerator) RenderLANDefaultRejectConfig(includeHTTPS bool) string {
+    var out strings.Builder
+    fmt.Fprintf(&out, `# Dihasilkan otomatis oleh HavenAMP untuk mengisolasi proyek non-LAN dari antarmuka Wi-Fi/LAN.
+server {
+    listen %d default_server;
+    server_name _;
+    return 444;
+}
+`, g.cfg.HTTPPort)
+    if includeHTTPS {
+        fmt.Fprintf(&out, `
+server {
+    listen %d ssl default_server;
+    server_name _;
+    ssl_reject_handshake on;
+    return 444;
+}
+`, g.cfg.HTTPSPort)
+    }
+    return out.String()
+}
+
+func (g *NginxGenerator) renderListenDirectives(port int, sslEnabled bool, lanEnabled bool) string {
+    if sslEnabled {
+        if lanEnabled {
+            return fmt.Sprintf("    listen 127.0.0.1:%d ssl;\n    listen %d ssl;", port, port)
+        }
+        return fmt.Sprintf("    listen 127.0.0.1:%d ssl;", port)
+    }
+    if lanEnabled {
+        return fmt.Sprintf("    listen 127.0.0.1:%d;\n    listen %d;", port, port)
+    }
+    return fmt.Sprintf("    listen 127.0.0.1:%d;", port)
+}
+
+func resolveProjectServerNames(project Project) (string, error) {
+    base := fmt.Sprintf("%s *.%s", project.Domain, project.Domain)
+    if !project.LANAccess {
+        return base, nil
+    }
+    lanDomain, err := core.BuildSSLIPDomain(project.Domain, project.LANIP)
+    if err != nil {
+        return "", fmt.Errorf("domain sslip.io proyek %q tidak valid: %w", project.Domain, err)
+    }
+    return base + " " + lanDomain, nil
+}
+
 // RenderProjectConfig menyusun isi file virtual host Nginx (HTTP atau HTTPS) untuk satu proyek.
 func (g *NginxGenerator) RenderProjectConfig(project Project) (string, error) {
     if err := ValidateDomain(project.Domain); err != nil {
@@ -289,6 +361,11 @@ func (g *NginxGenerator) RenderProjectConfig(project Project) (string, error) {
     }
     if project.IsProxy() {
         return g.renderProxyProjectConfig(project)
+    }
+
+    serverNames, err := resolveProjectServerNames(project)
+    if err != nil {
+        return "", err
     }
 
     docRoot := filepath.ToSlash(filepath.Clean(project.DocumentRoot))
@@ -308,13 +385,14 @@ func (g *NginxGenerator) RenderProjectConfig(project Project) (string, error) {
     }
 
     if project.SSLEnabled {
-        return g.renderHTTPSConfig(project, docRoot, tryFilesRule, fastCGIParams, fastCGIPass)
+        return g.renderHTTPSConfig(project, serverNames, docRoot, tryFilesRule, fastCGIParams, fastCGIPass)
     }
 
+    httpListen := g.renderListenDirectives(g.cfg.HTTPPort, false, project.LANAccess)
     return fmt.Sprintf(`# Dihasilkan otomatis oleh HavenAMP. Hapus awalan "auto." pada nama file ini jika ingin mengedit manual.
 server {
-    listen 127.0.0.1:%d;
-    server_name %s *.%s;
+%s
+    server_name %s;
     root "%s";
     index index.php index.html index.htm;
     charset utf-8;
@@ -336,9 +414,8 @@ server {
     }
 }
 `,
-        g.cfg.HTTPPort,
-        project.Domain,
-        project.Domain,
+        httpListen,
+        serverNames,
         docRoot,
         tryFilesRule,
         fastCGIPass,
@@ -346,7 +423,7 @@ server {
     ), nil
 }
 
-func (g *NginxGenerator) renderHTTPSConfig(project Project, docRoot, tryFilesRule, fastCGIParams, fastCGIPass string) (string, error) {
+func (g *NginxGenerator) renderHTTPSConfig(project Project, serverNames, docRoot, tryFilesRule, fastCGIParams, fastCGIPass string) (string, error) {
     if strings.TrimSpace(g.cfg.SSLDir) == "" {
         return "", errors.New("SSLDir belum dikonfigurasi pada NginxGenerator")
     }
@@ -359,17 +436,20 @@ func (g *NginxGenerator) renderHTTPSConfig(project Project, docRoot, tryFilesRul
         redirectTarget = fmt.Sprintf("https://$host:%d$request_uri", g.cfg.HTTPSPort)
     }
 
+    httpListen := g.renderListenDirectives(g.cfg.HTTPPort, false, project.LANAccess)
+    httpsListen := g.renderListenDirectives(g.cfg.HTTPSPort, true, project.LANAccess)
+
     return fmt.Sprintf(`# Dihasilkan otomatis oleh HavenAMP (HTTPS aktif). Hapus awalan "auto." jika ingin mengedit manual.
 server {
-    listen 127.0.0.1:%d;
-    server_name %s *.%s;
+%s
+    server_name %s;
     return 301 %s;
 }
 
 server {
-    listen 127.0.0.1:%d ssl;
+%s
     http2 on;
-    server_name %s *.%s;
+    server_name %s;
     root "%s";
     index index.php index.html index.htm;
     charset utf-8;
@@ -398,13 +478,11 @@ server {
     }
 }
 `,
-        g.cfg.HTTPPort,
-        project.Domain,
-        project.Domain,
+        httpListen,
+        serverNames,
         redirectTarget,
-        g.cfg.HTTPSPort,
-        project.Domain,
-        project.Domain,
+        httpsListen,
+        serverNames,
         docRoot,
         certPath,
         keyPath,
@@ -417,6 +495,11 @@ server {
 func (g *NginxGenerator) renderProxyProjectConfig(project Project) (string, error) {
     if err := config.ValidateProxyPort(project.ProxyPort, g.cfg.HTTPPort, g.cfg.HTTPSPort); err != nil {
         return "", fmt.Errorf("konfigurasi reverse proxy %s tidak valid: %w", project.Domain, err)
+    }
+
+    serverNames, err := resolveProjectServerNames(project)
+    if err != nil {
+        return "", err
     }
 
     proxyBlock := fmt.Sprintf(`    location / {
@@ -432,18 +515,18 @@ func (g *NginxGenerator) renderProxyProjectConfig(project Project) (string, erro
         proxy_buffering off;
     }`, project.ProxyPort)
 
+    httpListen := g.renderListenDirectives(g.cfg.HTTPPort, false, project.LANAccess)
     if !project.SSLEnabled {
         return fmt.Sprintf(`# Dihasilkan otomatis oleh HavenAMP (Reverse Proxy). Hapus awalan "auto." pada nama file ini jika ingin mengedit manual.
 server {
-    listen 127.0.0.1:%d;
-    server_name %s *.%s;
+%s
+    server_name %s;
 
 %s
 }
 `,
-            g.cfg.HTTPPort,
-            project.Domain,
-            project.Domain,
+            httpListen,
+            serverNames,
             proxyBlock,
         ), nil
     }
@@ -460,17 +543,19 @@ server {
         redirectTarget = fmt.Sprintf("https://$host:%d$request_uri", g.cfg.HTTPSPort)
     }
 
+    httpsListen := g.renderListenDirectives(g.cfg.HTTPSPort, true, project.LANAccess)
+
     return fmt.Sprintf(`# Dihasilkan otomatis oleh HavenAMP (Reverse Proxy HTTPS aktif). Hapus awalan "auto." jika ingin mengedit manual.
 server {
-    listen 127.0.0.1:%d;
-    server_name %s *.%s;
+%s
+    server_name %s;
     return 301 %s;
 }
 
 server {
-    listen 127.0.0.1:%d ssl;
+%s
     http2 on;
-    server_name %s *.%s;
+    server_name %s;
 
     ssl_certificate     "%s";
     ssl_certificate_key "%s";
@@ -481,13 +566,11 @@ server {
 %s
 }
 `,
-        g.cfg.HTTPPort,
-        project.Domain,
-        project.Domain,
+        httpListen,
+        serverNames,
         redirectTarget,
-        g.cfg.HTTPSPort,
-        project.Domain,
-        project.Domain,
+        httpsListen,
+        serverNames,
         certPath,
         keyPath,
         proxyBlock,
@@ -607,6 +690,16 @@ func (g *NginxGenerator) removeStaleAutoConfigs(expectedFiles map[string]struct{
     }
 
     return removed, nil
+}
+
+func writeIfChanged(targetPath string, content []byte) (bool, error) {
+    if existing, readErr := os.ReadFile(targetPath); readErr == nil && bytes.Equal(existing, content) {
+        return false, nil
+    }
+    if err := writeFileAtomic(targetPath, content); err != nil {
+        return false, err
+    }
+    return true, nil
 }
 
 func writeFileAtomic(targetPath string, content []byte) error {

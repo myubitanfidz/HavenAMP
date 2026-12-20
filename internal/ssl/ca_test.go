@@ -4,6 +4,7 @@ import (
     "encoding/pem"
     "os"
     "path/filepath"
+    "slices"
     "testing"
     "unsafe"
 
@@ -144,5 +145,75 @@ func TestEnsureRootCAHardensPrivateKeyACL(t *testing.T) {
         if sid.Equals(usersSID) || sid.Equals(worldSID) {
             t.Fatalf("kunci privat Root CA tidak boleh mengizinkan %s", sid.String())
         }
+    }
+}
+
+func TestEnsureDomainCertWithSANsCachesAndRegenerates(t *testing.T) {
+    mgr, err := NewManager(filepath.Join(t.TempDir(), "ssl"))
+    if err != nil {
+        t.Fatalf("NewManager gagal: %v", err)
+    }
+
+    lanSAN1 := "toko.192.168.1.10.sslip.io"
+    pair1, err := mgr.EnsureDomainCertWithSANs("toko.test", []string{lanSAN1, "  ", "TOKO.192.168.1.10.sslip.io"})
+    if err != nil {
+        t.Fatalf("EnsureDomainCertWithSANs pertama gagal: %v", err)
+    }
+    cert1, _, err := loadCertAndKey(pair1.CertPath, pair1.KeyPath)
+    if err != nil {
+        t.Fatalf("loadCertAndKey cert1 gagal: %v", err)
+    }
+    want1 := []string{"toko.test", "*.toko.test", lanSAN1}
+    if !slices.Equal(cert1.DNSNames, want1) {
+        t.Fatalf("DNSNames cert1 = %v, ingin %v", cert1.DNSNames, want1)
+    }
+
+    // Pemanggilan ulang dengan SAN identik wajib memakai ulang sertifikat cache (serial sama).
+    pairReused, err := mgr.EnsureDomainCertWithSANs("toko.test", []string{lanSAN1})
+    if err != nil {
+        t.Fatalf("EnsureDomainCertWithSANs reuse gagal: %v", err)
+    }
+    certReused, _, err := loadCertAndKey(pairReused.CertPath, pairReused.KeyPath)
+    if err != nil {
+        t.Fatalf("loadCertAndKey certReused gagal: %v", err)
+    }
+    if cert1.SerialNumber.Cmp(certReused.SerialNumber) != 0 {
+        t.Fatalf("sertifikat seharusnya di-reuse saat SAN sama")
+    }
+
+    // Perubahan IP sslip.io wajib mencetak ulang sertifikat baru.
+    lanSAN2 := "toko.192.168.1.99.sslip.io"
+    pair2, err := mgr.EnsureDomainCertWithSANs("toko.test", []string{lanSAN2})
+    if err != nil {
+        t.Fatalf("EnsureDomainCertWithSANs update gagal: %v", err)
+    }
+    cert2, _, err := loadCertAndKey(pair2.CertPath, pair2.KeyPath)
+    if err != nil {
+        t.Fatalf("loadCertAndKey cert2 gagal: %v", err)
+    }
+    want2 := []string{"toko.test", "*.toko.test", lanSAN2}
+    if !slices.Equal(cert2.DNSNames, want2) {
+        t.Fatalf("DNSNames cert2 = %v, ingin %v", cert2.DNSNames, want2)
+    }
+    if cert1.SerialNumber.Cmp(cert2.SerialNumber) == 0 {
+        t.Fatalf("sertifikat seharusnya dicetak ulang saat SAN sslip.io berubah")
+    }
+
+    // Menghapus SAN via EnsureDomainCert wajib mencetak ulang menjadi domain + wildcard saja.
+    pairBase, err := mgr.EnsureDomainCert("toko.test")
+    if err != nil {
+        t.Fatalf("EnsureDomainCert base gagal: %v", err)
+    }
+    certBase, _, err := loadCertAndKey(pairBase.CertPath, pairBase.KeyPath)
+    if err != nil {
+        t.Fatalf("loadCertAndKey certBase gagal: %v", err)
+    }
+    wantBase := []string{"toko.test", "*.toko.test"}
+    if !slices.Equal(certBase.DNSNames, wantBase) {
+        t.Fatalf("DNSNames certBase = %v, ingin %v", certBase.DNSNames, wantBase)
+    }
+
+    if _, err := mgr.EnsureDomainCertWithSANs("toko.test", []string{"bad;san.sslip.io"}); err == nil {
+        t.Fatalf("SAN dengan karakter tidak aman seharusnya ditolak")
     }
 }

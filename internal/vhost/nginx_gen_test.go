@@ -477,3 +477,188 @@ func TestNginxGeneratorReverseProxyHTTPHTTPSAndValidation(t *testing.T) {
 		t.Fatalf("mixed proxy vhost invalid: err=%v content=%s", err, string(mixedProxy))
 	}
 }
+
+func TestNginxGeneratorLANAccessIsolationAndRollback(t *testing.T) {
+	base := t.TempDir()
+	sitesDir := filepath.Join(base, "sites-enabled")
+	confDir := filepath.Join(base, "nginx", "conf")
+	sslDir := filepath.Join(base, "ssl")
+
+	gen, err := NewNginxGenerator(NginxGeneratorConfig{
+		SitesEnabledDir:   sitesDir,
+		NginxConfDir:      confDir,
+		SSLDir:            sslDir,
+		HTTPPort:          8080,
+		HTTPSPort:         8443,
+		GlobalFastCGIPort: 9082,
+	})
+	if err != nil {
+		t.Fatalf("NewNginxGenerator: %v", err)
+	}
+
+	phpLocal := Project{
+		Name:         "local-php",
+		Domain:       "local-php.test",
+		DocumentRoot: filepath.Join(base, "local-php"),
+		Framework:    FrameworkPHP,
+		AutoManaged:  true,
+	}
+	phpLAN := Project{
+		Name:         "lan-php",
+		Domain:       "lan-php.test",
+		DocumentRoot: filepath.Join(base, "lan-php"),
+		Framework:    FrameworkPHP,
+		LANAccess:    true,
+		LANIP:        "192.168.1.42",
+		AutoManaged:  true,
+	}
+	proxyLAN := Project{
+		Name:        "lan-proxy",
+		Domain:      "lan-proxy.test",
+		Type:        ProjectTypeProxy,
+		Framework:   FrameworkProxy,
+		ProxyPort:   5173,
+		LANAccess:   true,
+		LANIP:       "192.168.1.42",
+		AutoManaged: true,
+	}
+
+	// Non-LAN tetap loopback-only.
+	localConf, err := gen.RenderProjectConfig(phpLocal)
+	if err != nil {
+		t.Fatalf("RenderProjectConfig(local): %v", err)
+	}
+	if strings.Contains(localConf, "listen 8080;") || strings.Contains(localConf, "sslip.io") {
+		t.Fatalf("non-LAN vhost must stay loopback-only:\n%s", localConf)
+	}
+
+	// PHP HTTP & HTTPS LAN.
+	phpLANConf, err := gen.RenderProjectConfig(phpLAN)
+	if err != nil {
+		t.Fatalf("RenderProjectConfig(phpLAN): %v", err)
+	}
+	for _, want := range []string{
+		"listen 127.0.0.1:8080;",
+		"listen 8080;",
+		"server_name lan-php.test *.lan-php.test lan-php.192.168.1.42.sslip.io;",
+	} {
+		if !strings.Contains(phpLANConf, want) {
+			t.Fatalf("PHP HTTP LAN missing %q:\n%s", want, phpLANConf)
+		}
+	}
+
+	phpLANSSL := phpLAN
+	phpLANSSL.SSLEnabled = true
+	phpLANSSLConf, err := gen.RenderProjectConfig(phpLANSSL)
+	if err != nil {
+		t.Fatalf("RenderProjectConfig(phpLANSSL): %v", err)
+	}
+	for _, want := range []string{
+		"listen 127.0.0.1:8080;",
+		"listen 8080;",
+		"listen 127.0.0.1:8443 ssl;",
+		"listen 8443 ssl;",
+		"server_name lan-php.test *.lan-php.test lan-php.192.168.1.42.sslip.io;",
+	} {
+		if !strings.Contains(phpLANSSLConf, want) {
+			t.Fatalf("PHP HTTPS LAN missing %q:\n%s", want, phpLANSSLConf)
+		}
+	}
+	if strings.Count(phpLANSSLConf, "lan-php.192.168.1.42.sslip.io") != 2 {
+		t.Fatalf("expected sslip.io in both redirect and HTTPS blocks:\n%s", phpLANSSLConf)
+	}
+
+	// Proxy HTTP & HTTPS LAN.
+	proxyLANConf, err := gen.RenderProjectConfig(proxyLAN)
+	if err != nil {
+		t.Fatalf("RenderProjectConfig(proxyLAN): %v", err)
+	}
+	for _, want := range []string{
+		"listen 127.0.0.1:8080;",
+		"listen 8080;",
+		"server_name lan-proxy.test *.lan-proxy.test lan-proxy.192.168.1.42.sslip.io;",
+	} {
+		if !strings.Contains(proxyLANConf, want) {
+			t.Fatalf("Proxy HTTP LAN missing %q:\n%s", want, proxyLANConf)
+		}
+	}
+
+	proxyLANSSL := proxyLAN
+	proxyLANSSL.SSLEnabled = true
+	proxyLANSSLConf, err := gen.RenderProjectConfig(proxyLANSSL)
+	if err != nil {
+		t.Fatalf("RenderProjectConfig(proxyLANSSL): %v", err)
+	}
+	for _, want := range []string{
+		"listen 127.0.0.1:8443 ssl;",
+		"listen 8443 ssl;",
+		"server_name lan-proxy.test *.lan-proxy.test lan-proxy.192.168.1.42.sslip.io;",
+	} {
+		if !strings.Contains(proxyLANSSLConf, want) {
+			t.Fatalf("Proxy HTTPS LAN missing %q:\n%s", want, proxyLANSSLConf)
+		}
+	}
+
+	// Invalid LAN IP ditolak.
+	badLAN := phpLAN
+	badLAN.LANIP = "127.0.0.1"
+	if _, err := gen.RenderProjectConfig(badLAN); err == nil {
+		t.Fatalf("RenderProjectConfig should reject invalid LANIP")
+	}
+
+	defaultPath := filepath.Join(sitesDir, AutoLANDefaultConfigFilename)
+
+	// 1. Hanya LAN HTTP -> default reject memuat return 444 tanpa ssl_reject_handshake.
+	if _, err := gen.SyncAll([]Project{phpLocal, phpLAN}); err != nil {
+		t.Fatalf("SyncAll LAN HTTP: %v", err)
+	}
+	rawDefaultHTTP, err := os.ReadFile(defaultPath)
+	if err != nil {
+		t.Fatalf("expected %s to exist: %v", AutoLANDefaultConfigFilename, err)
+	}
+	if !strings.Contains(string(rawDefaultHTTP), "listen 8080 default_server;") || !strings.Contains(string(rawDefaultHTTP), "return 444;") {
+		t.Fatalf("unexpected HTTP default reject config:\n%s", string(rawDefaultHTTP))
+	}
+	if strings.Contains(string(rawDefaultHTTP), "ssl_reject_handshake on;") {
+		t.Fatalf("HTTP-only LAN default reject must not include ssl_reject_handshake:\n%s", string(rawDefaultHTTP))
+	}
+
+	snapWithHTTPOnly, err := gen.SnapshotAutoConfigs()
+	if err != nil {
+		t.Fatalf("SnapshotAutoConfigs: %v", err)
+	}
+	if _, ok := snapWithHTTPOnly[AutoLANDefaultConfigFilename]; !ok {
+		t.Fatalf("SnapshotAutoConfigs should include %s", AutoLANDefaultConfigFilename)
+	}
+
+	// 2. LAN HTTPS -> ssl_reject_handshake on; ditambahkan.
+	if _, err := gen.SyncAll([]Project{phpLocal, phpLANSSL}); err != nil {
+		t.Fatalf("SyncAll LAN HTTPS: %v", err)
+	}
+	rawDefaultHTTPS, err := os.ReadFile(defaultPath)
+	if err != nil {
+		t.Fatalf("expected %s for HTTPS: %v", AutoLANDefaultConfigFilename, err)
+	}
+	for _, want := range []string{"listen 8443 ssl default_server;", "ssl_reject_handshake on;\n    return 444;"} {
+		if !strings.Contains(string(rawDefaultHTTPS), want) {
+			t.Fatalf("HTTPS default reject missing %q:\n%s", want, string(rawDefaultHTTPS))
+		}
+	}
+
+	// 3. RestoreAutoConfigs memulihkan versi HTTP-only dari auto._00_lan_default.conf.
+	if err := gen.RestoreAutoConfigs(snapWithHTTPOnly); err != nil {
+		t.Fatalf("RestoreAutoConfigs: %v", err)
+	}
+	restoredDefault, err := os.ReadFile(defaultPath)
+	if err != nil || strings.Contains(string(restoredDefault), "ssl_reject_handshake on;") {
+		t.Fatalf("RestoreAutoConfigs did not revert %s: err=%v content=%s", AutoLANDefaultConfigFilename, err, string(restoredDefault))
+	}
+
+	// 4. 0 proyek LAN -> auto._00_lan_default.conf otomatis dihapus.
+	if _, err := gen.SyncAll([]Project{phpLocal}); err != nil {
+		t.Fatalf("SyncAll no LAN: %v", err)
+	}
+	if _, err := os.Stat(defaultPath); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be removed when no LAN projects remain", AutoLANDefaultConfigFilename)
+	}
+}

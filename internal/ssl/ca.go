@@ -12,9 +12,11 @@ import (
     "math/big"
     "os"
     "path/filepath"
+    "sort"
     "strings"
     "sync"
     "time"
+    "unicode"
 
     "havenamp/internal/sys"
 )
@@ -203,9 +205,20 @@ func (m *Manager) ensureRootCALocked() (CertPair, error) {
 // EnsureDomainCert mencetak atau memakai ulang sertifikat leaf untuk domain dan wildcard-nya
 // yang ditandatangani langsung oleh Root CA lokal HavenAMP.
 func (m *Manager) EnsureDomainCert(domain string) (CertPair, error) {
-    cleaned := strings.ToLower(strings.TrimSpace(domain))
-    if cleaned == "" || strings.ContainsAny(cleaned, " \t\r\n/\\:;\"'") {
-        return CertPair{}, fmt.Errorf("domain %q tidak valid untuk pembuatan sertifikat SSL", domain)
+    return m.EnsureDomainCertWithSANs(domain, nil)
+}
+
+// EnsureDomainCertWithSANs mencetak atau memakai ulang sertifikat leaf untuk domain, wildcard-nya,
+// dan daftar DNS SAN tambahan (misalnya domain sslip.io untuk akses LAN).
+func (m *Manager) EnsureDomainCertWithSANs(domain string, extraDNSNames []string) (CertPair, error) {
+    cleaned, err := validateCertDNSName(domain)
+    if err != nil {
+        return CertPair{}, fmt.Errorf("domain %q tidak valid untuk pembuatan sertifikat SSL: %w", domain, err)
+    }
+
+    dnsNames, err := buildLeafDNSNames(cleaned, extraDNSNames)
+    if err != nil {
+        return CertPair{}, err
     }
 
     m.certMu.Lock()
@@ -222,7 +235,7 @@ func (m *Manager) EnsureDomainCert(domain string) (CertPair, error) {
 
     pair := m.DomainCertPaths(cleaned)
     if existingCert, _, err := loadCertAndKey(pair.CertPath, pair.KeyPath); err == nil {
-        if isLeafValidForCA(existingCert, caCert, cleaned) {
+        if isLeafValidForCA(existingCert, caCert, cleaned) && hasExactDNSSANs(existingCert, dnsNames) {
             return pair, nil
         }
     }
@@ -244,7 +257,7 @@ func (m *Manager) EnsureDomainCert(domain string) (CertPair, error) {
             CommonName:   cleaned,
             Organization: []string{"HavenAMP Local Dev"},
         },
-        DNSNames:              []string{cleaned, "*." + cleaned},
+        DNSNames:              dnsNames,
         NotBefore:             now.Add(-clockSkewBuffer),
         NotAfter:              now.Add(leafCertValidity),
         KeyUsage:              x509.KeyUsageDigitalSignature,
@@ -263,6 +276,86 @@ func (m *Manager) EnsureDomainCert(domain string) (CertPair, error) {
     }
 
     return pair, nil
+}
+
+func validateCertDNSName(raw string) (string, error) {
+    cleaned := strings.ToLower(strings.TrimSpace(raw))
+    if cleaned == "" {
+        return "", errors.New("nama DNS kosong")
+    }
+    if len(cleaned) > 253 {
+        return "", errors.New("nama DNS melebihi 253 karakter")
+    }
+    for _, r := range cleaned {
+        if unicode.IsControl(r) || unicode.IsSpace(r) {
+            return "", errors.New("mengandung whitespace atau karakter kontrol")
+        }
+    }
+    if strings.ContainsAny(cleaned, "/\\:;\"'{}$#,") {
+        return "", errors.New("mengandung karakter tidak valid")
+    }
+    return cleaned, nil
+}
+
+func buildLeafDNSNames(primary string, extraDNSNames []string) ([]string, error) {
+    wildcard := "*." + primary
+    seen := map[string]struct{}{
+        primary:  {},
+        wildcard: {},
+    }
+    extras := make([]string, 0, len(extraDNSNames))
+    for _, raw := range extraDNSNames {
+        if strings.TrimSpace(raw) == "" {
+            continue
+        }
+        cleaned, err := validateCertDNSName(raw)
+        if err != nil {
+            return nil, fmt.Errorf("SAN tambahan %q tidak valid untuk sertifikat SSL: %w", raw, err)
+        }
+        if _, dup := seen[cleaned]; dup {
+            continue
+        }
+        seen[cleaned] = struct{}{}
+        extras = append(extras, cleaned)
+    }
+    sort.Strings(extras)
+
+    result := make([]string, 0, 2+len(extras))
+    result = append(result, primary, wildcard)
+    result = append(result, extras...)
+    return result, nil
+}
+
+func hasExactDNSSANs(cert *x509.Certificate, want []string) bool {
+    gotSet := normalizeUniqueSortedDNS(cert.DNSNames)
+    wantSet := normalizeUniqueSortedDNS(want)
+    if len(gotSet) != len(wantSet) {
+        return false
+    }
+    for i := range wantSet {
+        if gotSet[i] != wantSet[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func normalizeUniqueSortedDNS(names []string) []string {
+    seen := make(map[string]struct{}, len(names))
+    out := make([]string, 0, len(names))
+    for _, name := range names {
+        norm := strings.ToLower(strings.TrimSpace(name))
+        if norm == "" {
+            continue
+        }
+        if _, dup := seen[norm]; dup {
+            continue
+        }
+        seen[norm] = struct{}{}
+        out = append(out, norm)
+    }
+    sort.Strings(out)
+    return out
 }
 
 func isLeafValidForCA(leaf *x509.Certificate, ca *x509.Certificate, domain string) bool {
