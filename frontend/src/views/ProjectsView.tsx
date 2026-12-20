@@ -32,6 +32,7 @@ import {
   hasProjectLANIPMismatch,
 } from "../lib/lanAccessHelpers";
 import { isPhpOrLaravelProject } from "../lib/mailpitHelpers";
+import { summarizeOutputDrawer } from "../lib/outputPhpExtHelpers";
 import {
   PHP_VERSION_GLOBAL,
   formatFastCGIEndpoint,
@@ -132,6 +133,70 @@ function validateNgrokToken(raw: string): string | null {
   return null;
 }
 
+interface ProjectOutputDrawerProps {
+  title: string;
+  rawOutput?: string;
+  fallbackError?: string;
+  refreshing: boolean;
+  onRefresh: () => void;
+  onCopy: (text: string) => void;
+  onClose: () => void;
+}
+
+function ProjectOutputDrawer({
+  title,
+  rawOutput,
+  fallbackError,
+  refreshing,
+  onRefresh,
+  onCopy,
+  onClose,
+}: ProjectOutputDrawerProps) {
+  const summary = summarizeOutputDrawer(rawOutput, fallbackError);
+  const lineLabel = `${summary.lineCount} ${summary.lineCount === 1 ? "line" : "lines"}`;
+
+  return (
+    <section className="project-output-drawer" aria-label={title}>
+      <div className="project-output-head">
+        <div className="project-output-title-group">
+          <span className="project-output-title">{title}</span>
+          <span className="pill pill-muted mono tabular project-output-count">{lineLabel}</span>
+        </div>
+        <div className="project-output-actions">
+          <button
+            type="button"
+            className="btn btn-xs btn-ghost"
+            aria-busy={refreshing}
+            onClick={onRefresh}
+          >
+            Refresh
+          </button>
+          <button
+            type="button"
+            className="btn btn-xs btn-ghost"
+            disabled={summary.isEmpty}
+            onClick={() => onCopy(summary.text)}
+          >
+            Copy
+          </button>
+          <button type="button" className="btn btn-xs btn-ghost" onClick={onClose}>
+            Close
+          </button>
+        </div>
+      </div>
+      <div className="project-output-body" tabIndex={0}>
+        {summary.isEmpty ? (
+          <div className="project-output-empty">
+            Belum ada output. Jalankan proses atau klik Refresh untuk memeriksa buffer 4 KB.
+          </div>
+        ) : (
+          <pre className="project-output-pre">{summary.text}</pre>
+        )}
+      </div>
+    </section>
+  );
+}
+
 interface ProjectsViewProps {
   projects: Project[];
   sslStatus: SSLStatus | null;
@@ -177,6 +242,11 @@ export const ProjectsView = memo(function ProjectsView({
   const [devServerStatuses, setDevServerStatuses] = useState<
     Record<string, ProjectDevServerStatus>
   >({});
+  const [openOutputDrawers, setOpenOutputDrawers] = useState<Record<string, boolean>>({});
+  const [refreshingOutputKind, setRefreshingOutputKind] = useState<{
+    devserver: boolean;
+    queue: boolean;
+  }>({ devserver: false, queue: false });
   const [mobileInfos, setMobileInfos] = useState<Record<string, ProjectMobileInfo>>({});
   const [mobileDevicesState, setMobileDevicesState] = useState<MobileDevicesState | null>(null);
   const [lanState, setLanState] = useState<LANNetworkState | null>(null);
@@ -194,7 +264,12 @@ export const ProjectsView = memo(function ProjectsView({
   const ngrokTokenInputRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
   const mobileLoadSeqRef = useRef(0);
+  const queueLoadSeqRef = useRef(0);
+  const queueInFlightCountRef = useRef(0);
+  const manualQueueInFlightRef = useRef(0);
   const devServerLoadSeqRef = useRef(0);
+  const devServerInFlightCountRef = useRef(0);
+  const manualDevServerInFlightRef = useRef(0);
   const lanLoadSeqRef = useRef(0);
   const projectsLoadSeqRef = useRef(0);
   const ngrokTokenId = useId();
@@ -269,16 +344,42 @@ export const ProjectsView = memo(function ProjectsView({
     }
   }, []);
 
-  const loadQueueStatuses = useCallback(async () => {
+  const loadQueueStatuses = useCallback(async (fromManual = false) => {
+    const seq = ++queueLoadSeqRef.current;
+    queueInFlightCountRef.current += 1;
+    if (fromManual) {
+      manualQueueInFlightRef.current += 1;
+      if (mountedRef.current) {
+        setRefreshingOutputKind((prev) => (prev.queue ? prev : { ...prev, queue: true }));
+      }
+    }
     try {
-      setQueueStatuses(await getProjectQueueStatuses());
+      const next = await getProjectQueueStatuses();
+      if (mountedRef.current && seq === queueLoadSeqRef.current) {
+        setQueueStatuses(next);
+      }
     } catch {
       // Non-fatal when queue status bridge is unavailable.
+    } finally {
+      queueInFlightCountRef.current = Math.max(0, queueInFlightCountRef.current - 1);
+      if (fromManual) {
+        manualQueueInFlightRef.current = Math.max(0, manualQueueInFlightRef.current - 1);
+        if (manualQueueInFlightRef.current === 0 && mountedRef.current) {
+          setRefreshingOutputKind((prev) => (prev.queue ? { ...prev, queue: false } : prev));
+        }
+      }
     }
   }, []);
 
-  const loadDevServerStatuses = useCallback(async () => {
+  const loadDevServerStatuses = useCallback(async (fromManual = false) => {
     const seq = ++devServerLoadSeqRef.current;
+    devServerInFlightCountRef.current += 1;
+    if (fromManual) {
+      manualDevServerInFlightRef.current += 1;
+      if (mountedRef.current) {
+        setRefreshingOutputKind((prev) => (prev.devserver ? prev : { ...prev, devserver: true }));
+      }
+    }
     try {
       const next = await getProjectDevServerStatuses();
       if (mountedRef.current && seq === devServerLoadSeqRef.current) {
@@ -286,8 +387,69 @@ export const ProjectsView = memo(function ProjectsView({
       }
     } catch {
       // Non-fatal when dev server status bridge is unavailable.
+    } finally {
+      devServerInFlightCountRef.current = Math.max(0, devServerInFlightCountRef.current - 1);
+      if (fromManual) {
+        manualDevServerInFlightRef.current = Math.max(0, manualDevServerInFlightRef.current - 1);
+        if (manualDevServerInFlightRef.current === 0 && mountedRef.current) {
+          setRefreshingOutputKind((prev) => (prev.devserver ? { ...prev, devserver: false } : prev));
+        }
+      }
     }
   }, []);
+
+  const handleToggleOutputDrawer = useCallback(
+    (projectId: string, kind: "devserver" | "queue") => {
+      const key = `${projectId}:${kind}`;
+      const opening = !openOutputDrawers[key];
+      setOpenOutputDrawers((prev) => {
+        if (Boolean(prev[key]) === opening) {
+          return prev;
+        }
+        if (!opening) {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        }
+        return { ...prev, [key]: true };
+      });
+      if (opening) {
+        if (kind === "devserver") {
+          void loadDevServerStatuses(true);
+        } else {
+          void loadQueueStatuses(true);
+        }
+      }
+    },
+    [loadDevServerStatuses, loadQueueStatuses, openOutputDrawers]
+  );
+
+  const handleCloseOutputDrawer = useCallback((projectId: string, kind: "devserver" | "queue") => {
+    const key = `${projectId}:${kind}`;
+    setOpenOutputDrawers((prev) => {
+      if (!prev[key]) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }, []);
+
+  const handleCopyOutput = useCallback(
+    async (text: string) => {
+      if (!text) {
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(text);
+        onNotify("ok", "Output disalin ke clipboard.");
+      } catch {
+        onNotify("warn", "Gagal menyalin otomatis. Salin output secara manual.");
+      }
+    },
+    [onNotify]
+  );
 
   const loadLANState = useCallback(async () => {
     const seq = ++lanLoadSeqRef.current;
@@ -371,6 +533,58 @@ export const ProjectsView = memo(function ProjectsView({
   useEffect(() => {
     void loadDevServerStatuses();
   }, [loadDevServerStatuses, projectsProxyKey]);
+
+  const hasRunningOpenDevDrawer = useMemo(
+    () =>
+      Object.entries(openOutputDrawers).some(([key, isOpen]) => {
+        if (!isOpen || !key.endsWith(":devserver")) {
+          return false;
+        }
+        const projectId = key.slice(0, -":devserver".length);
+        return Boolean(devServerStatuses[projectId]?.running);
+      }),
+    [devServerStatuses, openOutputDrawers]
+  );
+
+  const hasRunningOpenQueueDrawer = useMemo(
+    () =>
+      Object.entries(openOutputDrawers).some(([key, isOpen]) => {
+        if (!isOpen || !key.endsWith(":queue")) {
+          return false;
+        }
+        const projectId = key.slice(0, -":queue".length);
+        return Boolean(queueStatuses[projectId]?.running);
+      }),
+    [openOutputDrawers, queueStatuses]
+  );
+
+  useEffect(() => {
+    if (!hasRunningOpenDevDrawer) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      if (!document.hidden && devServerInFlightCountRef.current === 0) {
+        void loadDevServerStatuses();
+      }
+    }, 1500);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [hasRunningOpenDevDrawer, loadDevServerStatuses]);
+
+  useEffect(() => {
+    if (!hasRunningOpenQueueDrawer) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      if (!document.hidden && queueInFlightCountRef.current === 0) {
+        void loadQueueStatuses();
+      }
+    }, 1500);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [hasRunningOpenQueueDrawer, loadQueueStatuses]);
 
   useEffect(() => {
     if (!sharedLoaded) {
@@ -738,6 +952,17 @@ export const ProjectsView = memo(function ProjectsView({
       if (editingProxyId === project.id) {
         closeProxyPortEditor();
       }
+      setOpenOutputDrawers((prev) => {
+        const devKey = `${project.id}:devserver`;
+        const queueKey = `${project.id}:queue`;
+        if (!prev[devKey] && !prev[queueKey]) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[devKey];
+        delete next[queueKey];
+        return next;
+      });
       await loadQueueStatuses();
       if (project.lanAccess || activeLANCount > 0) {
         await loadLANState();
@@ -1483,9 +1708,18 @@ export const ProjectsView = memo(function ProjectsView({
               const queueRunning = Boolean(queueStatus?.running);
               const showQueueControl =
                 !isProxy &&
-                (project.framework === "laravel" || queueRunning || Boolean(queueStatus?.lastError));
+                (project.framework === "laravel" ||
+                  queueRunning ||
+                  Boolean(queueStatus?.lastError || queueStatus?.lastOutput));
               const devStatus = isProxy ? devServerStatuses[project.id] : undefined;
               const devRunning = Boolean(devStatus?.running);
+              const showDevOutputControl =
+                isProxy &&
+                (Boolean(devStatus?.supported) ||
+                  devRunning ||
+                  Boolean(devStatus?.lastOutput || devStatus?.lastError));
+              const devDrawerOpen = Boolean(openOutputDrawers[`${project.id}:devserver`]);
+              const queueDrawerOpen = Boolean(openOutputDrawers[`${project.id}:queue`]);
               const togglingDevServer = busyKey === `devserver-${project.id}`;
               const devBadge = isProxy ? formatDevServerStatusBadge(devStatus) : null;
               const devRuntimeLabel = isProxy ? formatDevServerRuntimeLabel(devStatus?.runtime) : "";
@@ -1894,6 +2128,32 @@ export const ProjectsView = memo(function ProjectsView({
                         </span>
                       </button>
                     )}
+                    {showDevOutputControl && (
+                      <button
+                        type="button"
+                        className={`btn btn-sm btn-ghost btn-project-output ${
+                          devDrawerOpen ? "is-open" : ""
+                        }`}
+                        aria-expanded={devDrawerOpen}
+                        aria-label={`Tampilkan output Dev Server untuk ${project.domain}`}
+                        onClick={() => handleToggleOutputDrawer(project.id, "devserver")}
+                      >
+                        Output
+                      </button>
+                    )}
+                    {showQueueControl && (
+                      <button
+                        type="button"
+                        className={`btn btn-sm btn-ghost btn-project-output ${
+                          queueDrawerOpen ? "is-open" : ""
+                        }`}
+                        aria-expanded={queueDrawerOpen}
+                        aria-label={`Tampilkan output Queue Worker untuk ${project.domain}`}
+                        onClick={() => handleToggleOutputDrawer(project.id, "queue")}
+                      >
+                        Output
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn btn-sm btn-ghost"
@@ -2065,6 +2325,30 @@ export const ProjectsView = memo(function ProjectsView({
                     <div className="project-devserver-error mono" role="status">
                       <strong>Dev Server berhenti:</strong> {devErrorSnippet}
                     </div>
+                  )}
+
+                  {isProxy && devDrawerOpen && (
+                    <ProjectOutputDrawer
+                      title="Dev Server Output"
+                      rawOutput={devStatus?.lastOutput}
+                      fallbackError={devStatus?.lastError}
+                      refreshing={refreshingOutputKind.devserver}
+                      onRefresh={() => void loadDevServerStatuses(true)}
+                      onCopy={(text) => void handleCopyOutput(text)}
+                      onClose={() => handleCloseOutputDrawer(project.id, "devserver")}
+                    />
+                  )}
+
+                  {!isProxy && queueDrawerOpen && (
+                    <ProjectOutputDrawer
+                      title="Queue Worker Output"
+                      rawOutput={queueStatus?.lastOutput}
+                      fallbackError={queueStatus?.lastError}
+                      refreshing={refreshingOutputKind.queue}
+                      onRefresh={() => void loadQueueStatuses(true)}
+                      onCopy={(text) => void handleCopyOutput(text)}
+                      onClose={() => handleCloseOutputDrawer(project.id, "queue")}
+                    />
                   )}
 
                   {isLANActive && (

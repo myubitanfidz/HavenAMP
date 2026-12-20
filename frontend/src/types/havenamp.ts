@@ -431,12 +431,32 @@ export interface CreateProjectResult {
   warnings?: string[];
 }
 
+export interface PHPExtensionItem {
+  name: string;
+  description: string;
+  dllName: string;
+  dllFound: boolean;
+  enabled: boolean;
+  zend: boolean;
+  curated: boolean;
+}
+
+export interface PHPExtensionsReport {
+  phpVersion: string;
+  phpDir: string;
+  iniPath: string;
+  availableVersions: string[];
+  extensions: PHPExtensionItem[];
+  error?: string;
+}
+
 export interface ProjectQueueStatus {
   running: boolean;
   pid?: number;
   phpVersion?: string;
   startedAt?: string;
   lastError?: string;
+  lastOutput?: string;
 }
 
 export interface ProjectDevServerStatus {

@@ -48,6 +48,8 @@ import type {
   MobileRunResult,
   MobileRunStatus,
   ModulesState,
+  PHPExtensionItem,
+  PHPExtensionsReport,
   PHPQuickConfig,
   PortConflictInfo,
   PortStatus,
@@ -100,6 +102,12 @@ interface WailsAppBindings {
   ): Promise<PHPExtensionToggleResult>;
   ResetPHPExtensionsToDefault(): Promise<PHPExtensionsResetResult>;
   ResetPHPExtensionsToDefaultForVersion(versionId: string): Promise<PHPExtensionsResetResult>;
+  GetPHPExtensions(phpVersion: string): Promise<PHPExtensionsReport>;
+  TogglePHPVersionExtension(
+    phpVersion: string,
+    name: string,
+    enabled: boolean
+  ): Promise<ActionResult>;
   StartAllServices(): Promise<ActionResult>;
   StopAllServices(): Promise<ActionResult>;
   StartService(serviceId: string): Promise<void>;
@@ -841,17 +849,45 @@ export async function openProjectTerminal(projectId: string): Promise<ActionResu
 
 /** Fetches on-demand Laravel queue worker runtime statuses keyed by project ID. */
 export async function getProjectQueueStatuses(): Promise<Record<string, ProjectQueueStatus>> {
-  const fn =
-    typeof window !== "undefined" ? window.go?.main?.App?.GetProjectQueueStatuses : undefined;
-  if (typeof fn !== "function") {
+  if (
+    typeof window === "undefined" ||
+    typeof window.go?.main?.App?.GetProjectQueueStatuses !== "function"
+  ) {
     return {};
   }
-  try {
-    const res = await fn();
-    return res && typeof res === "object" ? res : {};
-  } catch (err) {
-    throw new Error(formatError(err));
+  const raw = await invokeAppBinding(
+    "GetProjectQueueStatuses",
+    "Runtime Wails belum siap untuk membaca status Queue Worker proyek. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+  );
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
   }
+  const normalized: Record<string, ProjectQueueStatus> = {};
+  for (const [id, entry] of Object.entries(raw)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      continue;
+    }
+    const item = entry as Partial<Record<keyof ProjectQueueStatus, unknown>>;
+    normalized[id] = {
+      running: Boolean(item.running),
+      ...(typeof item.pid === "number" && Number.isInteger(item.pid) && item.pid > 0
+        ? { pid: item.pid }
+        : {}),
+      ...(typeof item.phpVersion === "string" && item.phpVersion
+        ? { phpVersion: item.phpVersion }
+        : {}),
+      ...(typeof item.startedAt === "string" && item.startedAt
+        ? { startedAt: item.startedAt }
+        : {}),
+      ...(typeof item.lastError === "string" && item.lastError
+        ? { lastError: item.lastError }
+        : {}),
+      ...(typeof item.lastOutput === "string" && item.lastOutput
+        ? { lastOutput: item.lastOutput }
+        : {}),
+    };
+  }
+  return normalized;
 }
 
 /** Starts or stops an isolated Laravel queue:work worker under a Windows Job Object. */
@@ -1738,4 +1774,74 @@ export async function clearHavenAMPLogs(categories: LogCategoryId[]): Promise<Lo
     categories
   );
   return normalizeLogCleanResult(res);
+}
+
+function normalizePHPExtensionItem(raw: unknown): PHPExtensionItem | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const item = raw as Partial<Record<keyof PHPExtensionItem, unknown>>;
+  const name = typeof item.name === "string" ? item.name.trim() : "";
+  if (!name) {
+    return null;
+  }
+  return {
+    name,
+    description: typeof item.description === "string" ? item.description : "",
+    dllName: typeof item.dllName === "string" ? item.dllName : "",
+    dllFound: Boolean(item.dllFound),
+    enabled: Boolean(item.enabled),
+    zend: Boolean(item.zend),
+    curated: Boolean(item.curated),
+  };
+}
+
+function normalizePHPExtensionsReport(raw: unknown): PHPExtensionsReport {
+  const item =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Partial<Record<keyof PHPExtensionsReport, unknown>>)
+      : {};
+  const extensions: PHPExtensionItem[] = [];
+  if (Array.isArray(item.extensions)) {
+    for (const candidate of item.extensions) {
+      const normalized = normalizePHPExtensionItem(candidate);
+      if (normalized) {
+        extensions.push(normalized);
+      }
+    }
+  }
+  return {
+    phpVersion: typeof item.phpVersion === "string" ? item.phpVersion : "",
+    phpDir: typeof item.phpDir === "string" ? item.phpDir : "",
+    iniPath: typeof item.iniPath === "string" ? item.iniPath : "",
+    availableVersions: normalizeStringArray(item.availableVersions) ?? [],
+    extensions,
+    ...(typeof item.error === "string" && item.error ? { error: item.error } : {}),
+  };
+}
+
+/** Reads PHP extension entries and php.ini metadata for the requested PHP version on demand. */
+export async function getPHPExtensions(phpVersion: string): Promise<PHPExtensionsReport> {
+  const res = await invokeAppBinding(
+    "GetPHPExtensions",
+    "Runtime Wails belum siap untuk membaca daftar ekstensi PHP. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
+    phpVersion
+  );
+  return normalizePHPExtensionsReport(res);
+}
+
+/** Atomically toggles one PHP extension in the target PHP version's php.ini via Wails IPC. */
+export async function togglePHPExtension(
+  phpVersion: string,
+  name: string,
+  enabled: boolean
+): Promise<ActionResult> {
+  const res = await invokeAppBinding(
+    "TogglePHPVersionExtension",
+    "Runtime Wails belum siap untuk mengubah ekstensi PHP. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
+    phpVersion,
+    name,
+    enabled
+  );
+  return normalizeActionResult(res);
 }

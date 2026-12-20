@@ -1,25 +1,38 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
-  formatPHPVersionLabel,
-  resolveExtensionTargetVersion,
-  shouldShowExtensionVersionSelector,
-} from "../lib/phpVersionHelpers";
+  type PHPExtensionFilter,
+  countPHPExtensions,
+  filterAndSortPHPExtensions,
+} from "../lib/outputPhpExtHelpers";
+import { formatPHPVersionLabel } from "../lib/phpVersionHelpers";
 import {
   formatError,
+  getPHPExtensions,
   getPHPVersions,
-  havenampApi,
-  listPHPExtensionsForVersion,
   resetPHPExtensionsToDefaultForVersion,
-  setPHPExtensionEnabledForVersion,
+  togglePHPExtension,
 } from "../lib/wailsBridge";
-import type { PHPExtensionInfo, PHPVersionsOverview } from "../types/runtimeControl";
-
-type ExtensionFilter = "all" | "enabled" | "disabled";
+import type { PHPExtensionsReport } from "../types/havenamp";
+import type { PHPVersionsOverview } from "../types/runtimeControl";
 
 interface PHPExtensionsPanelProps {
   phpOverview?: PHPVersionsOverview | null;
   onRefreshDashboard: () => Promise<void>;
   onNotify: (tone: "ok" | "warn" | "err", message: string) => void;
+}
+
+interface VersionOption {
+  id: string;
+  label: string;
+}
+
+function formatActionFeedback(message: string, warnings?: string[]): string {
+  const trimmed = message.trim();
+  if (!warnings?.length) {
+    return trimmed;
+  }
+  const suffix = warnings.join(" ");
+  return trimmed ? `${trimmed} ${suffix}` : suffix;
 }
 
 export const PHPExtensionsPanel = memo(function PHPExtensionsPanel({
@@ -28,152 +41,174 @@ export const PHPExtensionsPanel = memo(function PHPExtensionsPanel({
   onNotify,
 }: PHPExtensionsPanelProps) {
   const [localOverview, setLocalOverview] = useState<PHPVersionsOverview | null>(null);
-  const [targetVersionId, setTargetVersionId] = useState("");
-  const [extensions, setExtensions] = useState<PHPExtensionInfo[]>([]);
+  const [requestedVersion, setRequestedVersion] = useState("");
+  const [report, setReport] = useState<PHPExtensionsReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState<ExtensionFilter>("all");
+  const [filter, setFilter] = useState<PHPExtensionFilter>("all");
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [restartRequired, setRestartRequired] = useState(false);
   const [feedback, setFeedback] = useState<{
     tone: "ok" | "warn" | "err";
     message: string;
   } | null>(null);
-  const [pendingDisableExt, setPendingDisableExt] = useState<PHPExtensionInfo | null>(null);
 
   const searchInputId = useId();
   const versionSelectId = useId();
   const resetDialogTitleId = useId();
-  const disableDialogTitleId = useId();
   const resetDialogRef = useRef<HTMLDialogElement | null>(null);
-  const disableDialogRef = useRef<HTMLDialogElement | null>(null);
+  const mountedRef = useRef(true);
+  const fetchSeqRef = useRef(0);
+  // Synchronous write lock prevents double-clicks before React commits busyKey.
+  const writeLockRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const activeOverview = phpOverview !== undefined ? phpOverview : localOverview;
-  const availableVersions = activeOverview?.versions ?? [];
-  const showVersionSelector = shouldShowExtensionVersionSelector(availableVersions);
-  const effectiveTargetVersion = resolveExtensionTargetVersion(targetVersionId, activeOverview);
 
   useEffect(() => {
     if (phpOverview !== undefined) {
       return;
     }
+    let cancelled = false;
     void getPHPVersions()
-      .then((ov) => setLocalOverview(ov))
+      .then((ov) => {
+        if (!cancelled) {
+          setLocalOverview(ov);
+        }
+      })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [phpOverview]);
 
-  useEffect(() => {
-    const globalId = activeOverview?.globalVersionId ?? "";
-    if (globalId) {
-      setTargetVersionId(globalId);
-    }
-  }, [activeOverview?.globalVersionId]);
-
-  const fetchExtensions = useCallback(async () => {
+  const fetchExtensions = useCallback(async (versionOverride?: string) => {
+    const versionToLoad = versionOverride !== undefined ? versionOverride : requestedVersion;
+    const seq = ++fetchSeqRef.current;
     setLoading(true);
     setLoadError(null);
     try {
-      const list = await listPHPExtensionsForVersion(effectiveTargetVersion);
-      setExtensions(list);
+      const next = await getPHPExtensions(versionToLoad);
+      if (!mountedRef.current || seq !== fetchSeqRef.current) {
+        return;
+      }
+      setReport(next);
     } catch (err) {
+      if (!mountedRef.current || seq !== fetchSeqRef.current) {
+        return;
+      }
       setLoadError(formatError(err));
     } finally {
-      setLoading(false);
+      if (mountedRef.current && seq === fetchSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [effectiveTargetVersion]);
+  }, [requestedVersion]);
 
   useEffect(() => {
     void fetchExtensions();
   }, [fetchExtensions]);
 
-  const counts = useMemo(() => {
-    let enabled = 0;
-    let disabled = 0;
-    for (const ext of extensions) {
-      if (ext.enabled) {
-        enabled += 1;
-      } else {
-        disabled += 1;
-      }
+  const versionOptions = useMemo<VersionOption[]>(() => {
+    const overviewVersions = activeOverview?.versions ?? [];
+    const byId = new Map<string, string>();
+    for (const v of overviewVersions) {
+      byId.set(v.id.toLowerCase(), `${formatPHPVersionLabel(v)}${v.isGlobal ? " (Global)" : ""}`);
     }
-    return { total: extensions.length, enabled, disabled };
-  }, [extensions]);
 
-  const filteredExtensions = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return extensions.filter((ext) => {
-      if (filter === "enabled" && !ext.enabled) {
-        return false;
-      }
-      if (filter === "disabled" && ext.enabled) {
-        return false;
-      }
-      if (!q) {
-        return true;
-      }
-      return (
-        ext.name.toLowerCase().includes(q) ||
-        ext.dllName.toLowerCase().includes(q)
-      );
-    });
-  }, [extensions, filter, query]);
+    const reportVersions = report?.availableVersions ?? [];
+    const sourceIds =
+      reportVersions.length > 0 ? reportVersions : overviewVersions.map((v) => v.id);
 
-  const applyToggle = async (extName: string, nextEnabled: boolean) => {
-    if (busyKey !== null) {
+    const seen = new Set<string>();
+    const options: VersionOption[] = [];
+    for (const id of sourceIds) {
+      const trimmed = id.trim();
+      if (!trimmed) {
+        continue;
+      }
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      options.push({
+        id: trimmed,
+        label: byId.get(key) ?? trimmed,
+      });
+    }
+    if (options.length === 0 && report?.phpVersion) {
+      options.push({
+        id: report.phpVersion,
+        label: byId.get(report.phpVersion.toLowerCase()) ?? report.phpVersion,
+      });
+    }
+    return options;
+  }, [activeOverview?.versions, report?.availableVersions, report?.phpVersion]);
+
+  const effectiveTargetVersion =
+    requestedVersion ||
+    report?.phpVersion ||
+    activeOverview?.globalVersionId ||
+    versionOptions[0]?.id ||
+    "";
+
+  const extensions = report?.extensions ?? [];
+  const counts = useMemo(() => countPHPExtensions(extensions), [extensions]);
+  const filteredExtensions = useMemo(
+    () => filterAndSortPHPExtensions(extensions, query, filter),
+    [extensions, filter, query]
+  );
+
+  const handleToggle = async (name: string, currentEnabled: boolean, dllFound: boolean) => {
+    // Allow disabling stale entries whose DLL is missing; block enabling without DLL.
+    if ((!dllFound && !currentEnabled) || writeLockRef.current !== null) {
       return;
     }
-    setBusyKey(`ext:${extName}`);
+    const lockKey = `ext:${name}`;
+    writeLockRef.current = lockKey;
+    setBusyKey(lockKey);
     setFeedback(null);
     try {
-      const res = await setPHPExtensionEnabledForVersion(
-        effectiveTargetVersion,
-        extName,
-        nextEnabled
-      );
-      const tone = res.verified ? "ok" : "warn";
-      setFeedback({ tone, message: res.message });
-      onNotify(tone, res.message);
-      if (res.restartRequired) {
-        setRestartRequired(true);
+      const res = await togglePHPExtension(effectiveTargetVersion, name, !currentEnabled);
+      if (!mountedRef.current) {
+        return;
       }
-      await fetchExtensions();
+      const tone = !res.success ? "err" : res.warnings?.length ? "warn" : "ok";
+      const message =
+        formatActionFeedback(res.message, res.warnings) ||
+        (res.success
+          ? `Ekstensi ${name} diperbarui.`
+          : `Gagal memperbarui ekstensi ${name}.`);
+      setFeedback({ tone, message });
+      onNotify(tone, message);
+      await fetchExtensions(effectiveTargetVersion);
+      if (res.success) {
+        await onRefreshDashboard();
+      }
     } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
       const msg = formatError(err);
       setFeedback({ tone: "err", message: msg });
       onNotify("err", msg);
     } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleToggleClick = (ext: PHPExtensionInfo) => {
-    if (busyKey !== null) {
-      return;
-    }
-    const nextEnabled = !ext.enabled;
-    if (!nextEnabled && ext.recommended) {
-      setPendingDisableExt(ext);
-      const dialog = disableDialogRef.current;
-      if (dialog && !dialog.open) {
-        dialog.showModal();
+      writeLockRef.current = null;
+      if (mountedRef.current) {
+        setBusyKey(null);
       }
-      return;
-    }
-    void applyToggle(ext.name, nextEnabled);
-  };
-
-  const handleConfirmDisableRecommended = () => {
-    const target = pendingDisableExt;
-    disableDialogRef.current?.close();
-    setPendingDisableExt(null);
-    if (target) {
-      void applyToggle(target.name, false);
     }
   };
 
   const handleOpenResetDialog = () => {
-    if (busyKey !== null) {
+    if (writeLockRef.current !== null) {
       return;
     }
     const dialog = resetDialogRef.current;
@@ -184,97 +219,89 @@ export const PHPExtensionsPanel = memo(function PHPExtensionsPanel({
 
   const handleConfirmReset = async () => {
     resetDialogRef.current?.close();
-    if (busyKey !== null) {
+    if (writeLockRef.current !== null) {
       return;
     }
+    writeLockRef.current = "reset";
     setBusyKey("reset");
     setFeedback(null);
     try {
       const res = await resetPHPExtensionsToDefaultForVersion(effectiveTargetVersion);
-      const tone = res.verified ? "ok" : "warn";
-      setFeedback({ tone, message: res.message });
-      onNotify(tone, res.message);
-      if (res.restartRequired) {
-        setRestartRequired(true);
+      if (!mountedRef.current) {
+        return;
       }
-      await fetchExtensions();
+      const tone = res.verified && !res.restartRequired ? "ok" : "warn";
+      const message =
+        res.verified && res.restartRequired
+          ? `${res.message} Restart layanan PHP agar perubahan aktif.`
+          : res.message;
+      setFeedback({ tone, message });
+      onNotify(tone, message);
+      await fetchExtensions(effectiveTargetVersion);
+      if (res.verified) {
+        await onRefreshDashboard();
+      }
     } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
       const msg = formatError(err);
       setFeedback({ tone: "err", message: msg });
       onNotify("err", msg);
     } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleRestartPHP = async () => {
-    if (busyKey !== null) {
-      return;
-    }
-    setBusyKey("restart-php");
-    try {
-      await havenampApi.ReloadService("php");
-      setRestartRequired(false);
-      await Promise.all([fetchExtensions(), onRefreshDashboard()]);
-      onNotify("ok", "Layanan PHP berhasil dimuat ulang.");
-    } catch (err) {
-      onNotify("err", formatError(err));
-    } finally {
-      setBusyKey(null);
+      writeLockRef.current = null;
+      if (mountedRef.current) {
+        setBusyKey(null);
+      }
     }
   };
 
   const isBusy = busyKey !== null;
+  const activeError = loadError || report?.error || "";
+  const iniPathText = activeError ? "" : report?.iniPath || "";
 
   return (
     <section className="panel rc-panel" aria-label="Manajemen ekstensi PHP">
       <div className="panel-header">
-        <div>
+        <div className="rc-ext-heading">
           <h3 className="panel-title">Ekstensi PHP (php.ini)</h3>
-          <p className="panel-subtitle">
-            Kelola berkas <span className="mono">.dll</span> di folder <span className="mono">ext/</span> dengan verifikasi <span className="mono">php -m</span> dan rollback otomatis.
+          <p
+            className={`panel-subtitle rc-ext-subtitle ${iniPathText ? "mono" : ""}`}
+            title={iniPathText || undefined}
+          >
+            {iniPathText ||
+              "Kelola berkas .dll di folder ext/ secara atomik dengan sinkronisasi php.ini."}
           </p>
         </div>
 
-        <button
-          type="button"
-          className="btn btn-sm btn-ghost rc-action-btn"
-          disabled={isBusy || loading}
-          onClick={handleOpenResetDialog}
-        >
-          {busyKey === "reset" ? (
-            <>
-              <span className="diag-spinner" aria-hidden="true" />
-              <span>Mereset...</span>
-            </>
-          ) : (
-            <span>Reset ke Default</span>
-          )}
-        </button>
+        <div className="btn-row">
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost rc-action-btn"
+            disabled={isBusy || loading}
+            onClick={() => void fetchExtensions(requestedVersion)}
+          >
+            Refresh
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost rc-action-btn"
+            disabled={isBusy || loading || Boolean(activeError)}
+            onClick={handleOpenResetDialog}
+          >
+            {busyKey === "reset" ? (
+              <>
+                <span className="diag-spinner" aria-hidden="true" />
+                <span>Mereset...</span>
+              </>
+            ) : (
+              <span>Reset ke Default</span>
+            )}
+          </button>
+        </div>
       </div>
 
       <div className="panel-body rc-ext-body">
-        {restartRequired ? (
-          <div className="notice notice-warn rc-restart-banner" role="status">
-            <span>Restart layanan PHP diperlukan agar perubahan aktif.</span>
-            <button
-              type="button"
-              className="btn btn-sm btn-primary rc-action-btn"
-              disabled={isBusy}
-              onClick={() => void handleRestartPHP()}
-            >
-              {busyKey === "restart-php" ? (
-                <>
-                  <span className="diag-spinner" aria-hidden="true" />
-                  <span>Merestart...</span>
-                </>
-              ) : (
-                <span>Restart PHP</span>
-              )}
-            </button>
-          </div>
-        ) : null}
-
         {feedback ? (
           <div
             className={`notice ${
@@ -291,7 +318,7 @@ export const PHPExtensionsPanel = memo(function PHPExtensionsPanel({
         ) : null}
 
         <div className="rc-toolbar">
-          {showVersionSelector ? (
+          {versionOptions.length >= 1 ? (
             <div className="rc-version-select-wrap">
               <label htmlFor={versionSelectId} className="sr-only">
                 Target versi PHP untuk php.ini
@@ -302,15 +329,16 @@ export const PHPExtensionsPanel = memo(function PHPExtensionsPanel({
                 value={effectiveTargetVersion}
                 disabled={isBusy}
                 onChange={(e) => {
-                  setTargetVersionId(e.target.value);
+                  if (writeLockRef.current !== null) {
+                    return;
+                  }
+                  setRequestedVersion(e.target.value);
                   setFeedback(null);
-                  setRestartRequired(false);
                 }}
               >
-                {availableVersions.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {formatPHPVersionLabel(v)}
-                    {v.isGlobal ? " (Global)" : ""}
+                {versionOptions.map((option) => (
+                  <option key={option.id} value={option.id}>
+                    {option.label}
                   </option>
                 ))}
               </select>
@@ -334,6 +362,7 @@ export const PHPExtensionsPanel = memo(function PHPExtensionsPanel({
           <div className="tab-bar rc-filter-bar" role="group" aria-label="Filter status ekstensi">
             <button
               type="button"
+              aria-pressed={filter === "all"}
               className={`tab-btn ${filter === "all" ? "active" : ""}`}
               onClick={() => setFilter("all")}
             >
@@ -341,6 +370,7 @@ export const PHPExtensionsPanel = memo(function PHPExtensionsPanel({
             </button>
             <button
               type="button"
+              aria-pressed={filter === "enabled"}
               className={`tab-btn ${filter === "enabled" ? "active" : ""}`}
               onClick={() => setFilter("enabled")}
             >
@@ -348,6 +378,7 @@ export const PHPExtensionsPanel = memo(function PHPExtensionsPanel({
             </button>
             <button
               type="button"
+              aria-pressed={filter === "disabled"}
               className={`tab-btn ${filter === "disabled" ? "active" : ""}`}
               onClick={() => setFilter("disabled")}
             >
@@ -356,95 +387,118 @@ export const PHPExtensionsPanel = memo(function PHPExtensionsPanel({
           </div>
         </div>
 
-        {loading ? (
-          <div className="rc-ext-skeleton" aria-busy="true" aria-hidden="true">
-            {[0, 1, 2, 3].map((row) => (
-              <div key={row} className="rc-ext-skeleton-row" />
-            ))}
-          </div>
-        ) : loadError ? (
-          <div className="notice notice-err" role="alert">
-            <span>{loadError}</span>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => void fetchExtensions()}
-            >
-              Coba Lagi
-            </button>
-          </div>
-        ) : filteredExtensions.length === 0 ? (
-          <div className="empty-state">
-            Tidak ada ekstensi yang cocok di folder <span className="mono">ext/</span>.
-          </div>
-        ) : (
-          <div className="rc-ext-list">
-            {filteredExtensions.map((ext) => {
-              const rowBusy = busyKey === `ext:${ext.name}`;
-              return (
-                <div key={ext.name} className="rc-ext-row">
-                  <div className="rc-ext-meta">
-                    <div className="rc-ext-name-row">
-                      <span className="mono rc-ext-name">{ext.name}</span>
-                      <span className="mono subtle rc-ext-dll">{ext.dllName}</span>
-                      {ext.recommended ? (
-                        <span className="pill pill-round pill-accent">Direkomendasikan</span>
+        <div className="rc-ext-list-wrap" aria-busy={loading}>
+          {loading ? (
+            <div className="rc-ext-skeleton" aria-hidden="true">
+              {[0, 1, 2, 3].map((row) => (
+                <div key={row} className="rc-ext-skeleton-row" />
+              ))}
+            </div>
+          ) : activeError ? (
+            <div className="notice notice-err" role="alert">
+              <span>{activeError}</span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={isBusy}
+                onClick={() => void fetchExtensions(requestedVersion)}
+              >
+                Retry
+              </button>
+            </div>
+          ) : filteredExtensions.length === 0 ? (
+            <div className="empty-state">
+              Tidak ada ekstensi yang cocok di folder <span className="mono">ext/</span>.
+            </div>
+          ) : (
+            <div className="rc-ext-list">
+              {filteredExtensions.map((ext) => {
+                const rowBusy = busyKey === `ext:${ext.name}`;
+                const toggleDisabled = isBusy || (!ext.dllFound && !ext.enabled);
+                return (
+                  <div key={ext.name} className="rc-ext-row">
+                    <div className="rc-ext-meta">
+                      <div className="rc-ext-name-row">
+                        <span className="mono rc-ext-name">{ext.name}</span>
+                        {ext.zend ? (
+                          <span className="pill pill-round rc-ext-zend">zend_extension</span>
+                        ) : null}
+                        {ext.dllFound ? (
+                          <span className="mono subtle rc-ext-dll">{ext.dllName}</span>
+                        ) : (
+                          <span
+                            className="pill pill-round rc-ext-missing"
+                            title=".dll tidak ditemukan di folder ext/"
+                          >
+                            DLL missing
+                          </span>
+                        )}
+                      </div>
+                      {ext.description ? (
+                        <p className="rc-ext-desc">{ext.description}</p>
                       ) : null}
                     </div>
-                  </div>
 
-                  <div className="rc-ext-controls">
-                    <span className={`pill pill-round ${ext.enabled ? "pill-ok" : "pill-muted"}`}>
-                      {ext.enabled ? "Aktif" : "Nonaktif"}
-                    </span>
-                    <span
-                      className={`pill pill-round ${ext.loaded ? "pill-ok" : "pill-muted"}`}
-                      title="Status termuat pada proses php -m saat ini"
-                    >
-                      {ext.loaded ? "Dimuat" : "Belum Dimuat"}
-                    </span>
-
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={ext.enabled}
-                      aria-label={`Toggle ekstensi ${ext.name}`}
-                      className={`rc-switch ${ext.enabled ? "on" : ""}`}
-                      disabled={isBusy}
-                      onClick={() => handleToggleClick(ext)}
-                    >
-                      <span className="rc-switch-thumb" />
-                    </button>
-                    {rowBusy ? <span className="diag-spinner" aria-hidden="true" /> : null}
+                    <div className="rc-ext-controls">
+                      <span className={`pill pill-round ${ext.enabled ? "pill-ok" : "pill-muted"}`}>
+                        {ext.enabled ? "Aktif" : "Nonaktif"}
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={ext.enabled}
+                        aria-busy={rowBusy}
+                        aria-label={`Toggle ekstensi ${ext.name}`}
+                        className={`rc-switch ${ext.enabled ? "on" : ""}`}
+                        disabled={toggleDisabled}
+                        title={
+                          !ext.dllFound
+                            ? ".dll tidak ditemukan di folder ext/"
+                            : ext.enabled
+                              ? `Nonaktifkan ${ext.name}`
+                              : `Aktifkan ${ext.name}`
+                        }
+                        onClick={() => void handleToggle(ext.name, ext.enabled, ext.dllFound)}
+                      >
+                        <span className="rc-switch-thumb" />
+                      </button>
+                      {rowBusy ? <span className="diag-spinner" aria-hidden="true" /> : null}
+                    </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
+                );
+              })}
+            </div>
+          )}
+        </div>
       </div>
 
       <dialog
         ref={resetDialogRef}
-        className="modal-dialog"
+        className="update-modal"
         aria-labelledby={resetDialogTitleId}
         onCancel={(e) => {
           e.preventDefault();
           resetDialogRef.current?.close();
         }}
+        onClose={(e) => {
+          e.currentTarget.returnValue = "";
+        }}
       >
-        <div className="modal-card">
-          <div className="modal-head">
-            <h3 id={resetDialogTitleId} className="panel-title">
+        <div className="update-modal-card">
+          <div className="update-modal-head">
+            <h2 id={resetDialogTitleId} className="update-modal-title">
               Reset Ekstensi PHP ke Default?
-            </h3>
+            </h2>
           </div>
-          <div className="modal-body">
+          <div className="update-modal-body">
             <p className="rc-dialog-copy">
-              Tindakan ini hanya mengembalikan daftar ekstensi di <span className="mono">php.ini</span> ke preset standar HavenAMP. Proyek, database, dan pengaturan lain seperti <span className="mono">memory_limit</span> tidak akan disentuh.
+              Tindakan ini hanya mengembalikan daftar ekstensi di{" "}
+              <span className="mono">php.ini</span> ke preset standar HavenAMP. Proyek, database,
+              dan pengaturan lain seperti <span className="mono">memory_limit</span> tidak akan
+              disentuh.
             </p>
           </div>
-          <div className="modal-actions">
+          <div className="update-modal-footer">
             <button
               type="button"
               className="btn btn-ghost"
@@ -458,49 +512,6 @@ export const PHPExtensionsPanel = memo(function PHPExtensionsPanel({
               onClick={() => void handleConfirmReset()}
             >
               Ya, Reset ke Default
-            </button>
-          </div>
-        </div>
-      </dialog>
-
-      <dialog
-        ref={disableDialogRef}
-        className="modal-dialog"
-        aria-labelledby={disableDialogTitleId}
-        onCancel={(e) => {
-          e.preventDefault();
-          disableDialogRef.current?.close();
-          setPendingDisableExt(null);
-        }}
-      >
-        <div className="modal-card">
-          <div className="modal-head">
-            <h3 id={disableDialogTitleId} className="panel-title">
-              Matikan Ekstensi Direkomendasikan?
-            </h3>
-          </div>
-          <div className="modal-body">
-            <p className="rc-dialog-copy">
-              Ekstensi <span className="mono">{pendingDisableExt?.name}</span> direkomendasikan oleh HavenAMP karena sering dibutuhkan framework PHP modern (Laravel, WordPress, Composer). Tetap matikan?
-            </p>
-          </div>
-          <div className="modal-actions">
-            <button
-              type="button"
-              className="btn btn-ghost"
-              onClick={() => {
-                disableDialogRef.current?.close();
-                setPendingDisableExt(null);
-              }}
-            >
-              Batal
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={handleConfirmDisableRecommended}
-            >
-              Tetap Matikan
             </button>
           </div>
         </div>

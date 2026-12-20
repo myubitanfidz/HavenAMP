@@ -5174,3 +5174,137 @@ dialog.logcat-modal[open] {
     transform: scaleX(0.35);
   }
 }
+
+/* Project 4 KB Output Drawer */
+.btn-project-output {
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.btn-project-output.is-open {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.project-output-drawer {
+  margin-top: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.project-output-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-elevated);
+  min-height: 36px;
+}
+
+.project-output-title-group {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.project-output-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.project-output-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.project-output-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.project-output-body {
+  background: var(--code-bg);
+  min-height: 72px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.project-output-pre {
+  margin: 0;
+  padding: 10px 12px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+  user-select: text;
+}
+
+.project-output-empty {
+  padding: 14px 12px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+/* PHP Extensions Panel upgrades */
+.rc-ext-heading {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.rc-ext-subtitle {
+  min-height: 18px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rc-ext-list-wrap {
+  min-height: 220px;
+}
+
+.rc-ext-desc {
+  margin: 3px 0 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.rc-ext-missing {
+  background: var(--warning-soft);
+  border-color: var(--warning-border);
+  color: var(--warning-text);
+}
+
+.rc-ext-zend {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn-project-output,
+  .rc-switch,
+  .rc-switch-thumb {
+    transition: none;
+  }
+}
