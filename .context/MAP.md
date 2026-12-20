@@ -13,6 +13,7 @@ Stack: Go 1.27.5 + Wails v2.17.1 + React 19.1 + TypeScript 5.6 + Vite 7 (Windows
 ├── app_devices.go                   # On-demand Android devices, AVD, Wi-Fi ADB, scrcpy, Run/Build APK, Port Bridge, Root CA IPC
 ├── app_devserver.go                 # On-demand proxy Dev Server lifecycle under Windows Job Object (0 MB idle)
 ├── app_diagnostics.go               # System diagnostics & targeted self-heal IPC
+├── app_lan.go                       # On-demand Wi-Fi LAN (sslip.io) & Private Firewall IPC
 ├── app_mailpit.go                   # Local Mailpit lifecycle, status, multi-inbox + OTP extract, Open/Clear IPC
 ├── app_phpversions.go               # Multi-PHP version discovery & global/per-domain switching
 ├── app_queue.go                     # On-demand Laravel Queue Worker under Windows Job Object (0 MB idle)
@@ -27,7 +28,7 @@ Stack: Go 1.27.5 + Wails v2.17.1 + React 19.1 + TypeScript 5.6 + Vite 7 (Windows
 │   ├── appearance/                  # Custom media storage & contrast presets
 │   ├── composer/                    # Portable composer.phar management & execution
 │   ├── config/                      # AppConfig JSON load/save, project type & port/proxy/Mailpit validation
-│   ├── core/                        # Process supervisor, Win32 Job Object & port scanner, PID/orphan store, logs
+│   ├── core/                        # Process supervisor, Job Object, port scanner, LAN IPv4/Private Firewall/UAC runner, PID store, logs
 │   ├── db/                          # MySQL CLI wrapper (list/create/drop/import/export/streaming clone)
 │   ├── dbbackup/                    # Gzipped database snapshot & safe restore engine
 │   ├── diagnostics/                 # Diagnostic checks, system process guards & self-heal engine
@@ -37,18 +38,18 @@ Stack: Go 1.27.5 + Wails v2.17.1 + React 19.1 + TypeScript 5.6 + Vite 7 (Windows
 │   ├── runtimecontrol/              # php.ini parser, extension toggling, nginx -t validation
 │   ├── setup/                       # First-run setup & health report
 │   ├── share/                       # Cloudflare Quick Tunnel & ngrok supervisor
-│   ├── ssl/                         # Local Root CA & per-domain cert generator
+│   ├── ssl/                         # Local Root CA & per-domain cert generator (incl. sslip.io SANs)
 │   ├── sys/                         # System tray, php.ini, devtools, junction, PATH, ACL
 │   ├── updater/                     # Release check, streaming SHA-256 verify, atomic apply
-│   └── vhost/                       # Registry, Nginx PHP & reverse proxy vhosts (incl. mail.test), hosts, Adminer
+│   └── vhost/                       # Registry (incl. lanAccess), Nginx PHP/proxy/LAN vhosts + default reject, hosts, Adminer
 └── frontend/
     ├── package.json                 # React 19, Vite 7, TS 5.6
     ├── tests/*.test.mjs             # Node native unit tests for pure TS helpers
     └── src/
         ├── main.tsx, App.tsx        # Root shell & lazy-loaded views
-        ├── lib/                     # wailsBridge.ts + pure helpers (projectProxyHelpers.ts, devServerHelpers.ts, mailpitHelpers.ts, deviceHelpers.ts, etc.)
+        ├── lib/                     # wailsBridge.ts + pure helpers (lanAccessHelpers.ts, projectProxyHelpers.ts, devServerHelpers.ts, mailpitHelpers.ts, deviceHelpers.ts, etc.)
         ├── types/                   # TypeScript IPC contracts (havenamp.ts, etc.)
-        ├── components/              # Sidebar, DiagnosticsView, MobileApkModal, DevicePortBridgeForm, PortConflictBanner, ToastHost, etc.
+        ├── components/              # Sidebar, DiagnosticsView, LANStatusBar, ProjectLANBox, MobileApkModal, DevicePortBridgeForm, PortConflictBanner, ToastHost, etc.
         └── views/                   # HomeView, ProjectsView, DatabaseView, MailpitView, DevicesView, LogsPortsView, ModulesView, SettingsView
 ```
 
