@@ -116,6 +116,7 @@ type App struct {
     nginxValidateFn func(ctx context.Context, s appSnapshot) (runtimecontrol.NginxValidationResult, error)
     phpExtMgrFn         func(s appSnapshot) *runtimecontrol.PHPExtensionManager
     phpExtRunner        runtimecontrol.CommandRunner
+    restartPHPVersionFn func(versionID string) (bool, error)
     pickBgMediaFn       func(ctx context.Context) (string, error)
     pickDBRestoreFileFn func(ctx context.Context, targetDB string) (string, error)
     pickAPKFileFn       func(ctx context.Context, defaultDir string) (string, error)

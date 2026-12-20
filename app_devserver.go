@@ -164,9 +164,13 @@ func (m *devServerManager) Statuses() map[string]ProjectDevServerStatus {
 	if m == nil {
 		return map[string]ProjectDevServerStatus{}
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	type activeSnapshot struct {
+		id   string
+		proc devServerProcess
+		st   ProjectDevServerStatus
+	}
 
+	m.mu.Lock()
 	out := make(map[string]ProjectDevServerStatus, len(m.active)+len(m.lastErrors)+len(m.lastOutputs))
 	for id, errMsg := range m.lastErrors {
 		if strings.TrimSpace(errMsg) == "" {
@@ -184,8 +188,17 @@ func (m *devServerManager) Statuses() map[string]ProjectDevServerStatus {
 		st.LastOutput = tail
 		out[id] = st
 	}
+	active := make([]activeSnapshot, 0, len(m.active))
 	for id, w := range m.active {
-		out[id] = w.status()
+		active = append(active, activeSnapshot{id: id, proc: w.proc, st: w.status()})
+	}
+	m.mu.Unlock()
+
+	for _, entry := range active {
+		if entry.proc != nil {
+			entry.st.LastOutput = strings.TrimSpace(entry.proc.TailOutput())
+		}
+		out[entry.id] = entry.st
 	}
 	return out
 }

@@ -33,6 +33,7 @@ type ProjectQueueStatus struct {
 	PHPVersion string `json:"phpVersion,omitempty"`
 	StartedAt  string `json:"startedAt,omitempty"`
 	LastError  string `json:"lastError,omitempty"`
+	LastOutput string `json:"lastOutput,omitempty"`
 }
 
 type queueWorkerSpec struct {
@@ -152,7 +153,7 @@ func defaultStartQueueWorker(spec queueWorkerSpec) (queueWorkerProcess, error) {
 
 	if err := cmd.Start(); err != nil {
 		_ = job.Close()
-		return nil, err
+		return nil, fmt.Errorf("mulai queue worker %s gagal: %w", spec.ProjectID, err)
 	}
 
 	pid := cmd.Process.Pid
@@ -182,9 +183,11 @@ type managedQueueWorker struct {
 }
 
 type queueWorkerManager struct {
-	mu         sync.Mutex
-	active     map[string]*managedQueueWorker
-	lastErrors map[string]string
+	mu          sync.Mutex
+	closed      bool
+	active      map[string]*managedQueueWorker
+	lastErrors  map[string]string
+	lastOutputs map[string]string
 }
 
 func newQueueWorkerManager() *queueWorkerManager {
@@ -195,26 +198,51 @@ func (m *queueWorkerManager) Statuses() map[string]ProjectQueueStatus {
 	if m == nil {
 		return map[string]ProjectQueueStatus{}
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	type activeSnapshot struct {
+		id   string
+		proc queueWorkerProcess
+		st   ProjectQueueStatus
+	}
 
-	out := make(map[string]ProjectQueueStatus, len(m.active)+len(m.lastErrors))
+	m.mu.Lock()
+	out := make(map[string]ProjectQueueStatus, len(m.active)+len(m.lastErrors)+len(m.lastOutputs))
 	for id, errMsg := range m.lastErrors {
 		if strings.TrimSpace(errMsg) == "" {
 			continue
 		}
-		out[id] = ProjectQueueStatus{
-			Running:   false,
-			LastError: errMsg,
-		}
+		st := out[id]
+		st.LastError = errMsg
+		out[id] = st
 	}
-	for id, w := range m.active {
-		out[id] = ProjectQueueStatus{
-			Running:    true,
-			PID:        w.pid,
-			PHPVersion: w.phpVersion,
-			StartedAt:  w.startedAt,
+	for id, tail := range m.lastOutputs {
+		if strings.TrimSpace(tail) == "" {
+			continue
 		}
+		st := out[id]
+		st.LastOutput = tail
+		out[id] = st
+	}
+	active := make([]activeSnapshot, 0, len(m.active))
+	for id, w := range m.active {
+		active = append(active, activeSnapshot{
+			id:   id,
+			proc: w.proc,
+			st: ProjectQueueStatus{
+				Running:    true,
+				PID:        w.pid,
+				PHPVersion: w.phpVersion,
+				StartedAt:  w.startedAt,
+			},
+		})
+	}
+	m.mu.Unlock()
+
+	// Snapshot live 4 KB tail output outside m.mu to avoid lock-ordering inversion.
+	for _, entry := range active {
+		if entry.proc != nil {
+			entry.st.LastOutput = strings.TrimSpace(entry.proc.TailOutput())
+		}
+		out[entry.id] = entry.st
 	}
 	return out
 }
@@ -232,6 +260,10 @@ func (m *queueWorkerManager) Start(
 	}
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return ProjectQueueStatus{}, false, errors.New("aplikasi sedang ditutup")
+	}
 	if existing, ok := m.active[spec.ProjectID]; ok {
 		st := ProjectQueueStatus{
 			Running:    true,
@@ -246,7 +278,7 @@ func (m *queueWorkerManager) Start(
 
 	proc, err := startFn(spec)
 	if err != nil {
-		return ProjectQueueStatus{}, false, err
+		return ProjectQueueStatus{}, false, fmt.Errorf("start queue worker %s: %w", spec.ProjectID, err)
 	}
 
 	nowStr := time.Now().UTC().Format(time.RFC3339)
@@ -260,6 +292,12 @@ func (m *queueWorkerManager) Start(
 	}
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = proc.Stop()
+		_ = proc.Wait()
+		return ProjectQueueStatus{}, false, errors.New("aplikasi sedang ditutup")
+	}
 	if existing, ok := m.active[spec.ProjectID]; ok {
 		st := ProjectQueueStatus{
 			Running:    true,
@@ -279,6 +317,9 @@ func (m *queueWorkerManager) Start(
 	if m.lastErrors != nil {
 		delete(m.lastErrors, spec.ProjectID)
 	}
+	if m.lastOutputs != nil {
+		delete(m.lastOutputs, spec.ProjectID)
+	}
 	m.mu.Unlock()
 
 	go m.monitor(worker)
@@ -289,12 +330,20 @@ func (m *queueWorkerManager) Start(
 		case <-worker.done:
 			timer.Stop()
 			m.mu.Lock()
+			closed := m.closed
 			errMsg := m.lastErrors[spec.ProjectID]
+			tail := m.lastOutputs[spec.ProjectID]
 			m.mu.Unlock()
+			if closed {
+				return ProjectQueueStatus{}, false, errors.New("aplikasi sedang ditutup")
+			}
+			if worker.stopping.Load() {
+				return ProjectQueueStatus{}, false, errors.New("queue worker dihentikan saat mulai")
+			}
 			if errMsg == "" {
 				errMsg = "proses queue:work langsung berhenti"
 			}
-			return ProjectQueueStatus{Running: false, LastError: errMsg}, false, errors.New(errMsg)
+			return ProjectQueueStatus{Running: false, LastError: errMsg, LastOutput: tail}, false, errors.New(errMsg)
 		case <-timer.C:
 		}
 	}
@@ -316,11 +365,17 @@ func (m *queueWorkerManager) monitor(w *managedQueueWorker) {
 	if current, ok := m.active[w.projectID]; ok && current == w {
 		delete(m.active, w.projectID)
 	}
-	if !w.stopping.Load() && (waitErr != nil || tail != "") {
+	if !m.closed && !w.stopping.Load() && waitErr != nil {
+		if tail != "" {
+			if m.lastOutputs == nil {
+				m.lastOutputs = make(map[string]string, 1)
+			}
+			m.lastOutputs[w.projectID] = tail
+		}
 		errMsg := tail
-		if errMsg == "" && waitErr != nil {
+		if errMsg == "" {
 			errMsg = waitErr.Error()
-		} else if waitErr != nil && !strings.Contains(errMsg, waitErr.Error()) {
+		} else if !strings.Contains(errMsg, waitErr.Error()) {
 			errMsg = fmt.Sprintf("%v: %s", waitErr, errMsg)
 		}
 		if m.lastErrors == nil {
@@ -346,6 +401,9 @@ func (m *queueWorkerManager) Stop(projectID string, timeout time.Duration) (bool
 	if m.lastErrors != nil {
 		delete(m.lastErrors, projectID)
 	}
+	if m.lastOutputs != nil {
+		delete(m.lastOutputs, projectID)
+	}
 	if !ok {
 		m.mu.Unlock()
 		return false, nil
@@ -357,19 +415,23 @@ func (m *queueWorkerManager) Stop(projectID string, timeout time.Duration) (bool
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
+	timedOut := false
 	select {
 	case <-worker.done:
 	case <-timer.C:
+		timedOut = true
 		if stopErr == nil {
 			stopErr = fmt.Errorf("timeout %s menunggu queue worker berhenti", timeout)
 		}
 	}
 
-	m.mu.Lock()
-	if current, exists := m.active[projectID]; exists && current == worker {
-		delete(m.active, projectID)
+	if !timedOut {
+		m.mu.Lock()
+		if current, exists := m.active[projectID]; exists && current == worker {
+			delete(m.active, projectID)
+		}
+		m.mu.Unlock()
 	}
-	m.mu.Unlock()
 
 	return true, stopErr
 }
@@ -383,6 +445,7 @@ func (m *queueWorkerManager) StopAll(timeout time.Duration) error {
 	}
 
 	m.mu.Lock()
+	m.closed = true
 	workers := make([]*managedQueueWorker, 0, len(m.active))
 	for _, w := range m.active {
 		w.stopping.Store(true)
@@ -390,6 +453,7 @@ func (m *queueWorkerManager) StopAll(timeout time.Duration) error {
 	}
 	m.active = nil
 	m.lastErrors = nil
+	m.lastOutputs = nil
 	m.mu.Unlock()
 
 	if len(workers) == 0 {
@@ -456,6 +520,10 @@ func (a *App) ToggleProjectQueueWorker(projectID string, enabled bool) ActionRes
 			Success: true,
 			Message: "Queue Worker dihentikan",
 		}
+	}
+
+	if a.quitting.Load() {
+		return ActionResult{Success: false, Message: "Aplikasi sedang ditutup"}
 	}
 
 	s, err := a.snapshot()

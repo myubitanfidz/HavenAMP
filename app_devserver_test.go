@@ -185,6 +185,15 @@ func TestDevServerStatusesAndToggleLifecycle(t *testing.T) {
 		t.Fatalf("unexpected running status: %+v", st)
 	}
 
+	// Verify live LastOutput is exposed while running.
+	mu.Lock()
+	proc.tail = "VITE v6.0 ready on http://localhost:5173\n"
+	mu.Unlock()
+	liveSt := app.GetProjectDevServerStatuses()[proxyProj.ID]
+	if !liveSt.Running || liveSt.LastOutput != "VITE v6.0 ready on http://localhost:5173" {
+		t.Fatalf("expected live lastOutput while running, got %+v", liveSt)
+	}
+
 	// Idempotent ON does not spawn a second process.
 	again := app.ToggleProjectDevServer(proxyProj.ID, true)
 	if !again.Success || starts != 1 || !strings.Contains(again.Message, "4242") {
