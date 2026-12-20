@@ -4513,3 +4513,163 @@ dialog.mobile-apk-modal[open] {
   color: var(--danger-text);
   overflow-wrap: anywhere;
 }
+
+/* Wi-Fi LAN Access (sslip.io) & Private Firewall */
+.lan-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  min-height: 44px;
+  padding: 10px 14px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  min-width: 0;
+}
+
+.lan-status-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  min-width: 0;
+  font-size: 12.5px;
+}
+
+.lan-status-ip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 112px;
+  white-space: nowrap;
+}
+
+.lan-status-actions {
+  flex-shrink: 0;
+}
+
+.btn-project-lan {
+  min-width: 170px;
+  justify-content: space-between;
+  gap: 10px;
+  white-space: nowrap;
+  transition:
+    transform 140ms var(--ease-out),
+    background-color var(--dur-fast) ease-out,
+    border-color var(--dur-fast) ease-out,
+    color var(--dur-fast) ease-out,
+    opacity var(--dur-fast) ease-out;
+}
+
+.btn-project-lan-active {
+  border-color: var(--success-border);
+  background: var(--success-soft);
+  color: var(--text);
+}
+
+.btn-project-lan:active:not(:disabled),
+.lan-action-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.lan-action-btn {
+  min-width: 158px;
+  transition:
+    transform 140ms var(--ease-out),
+    background-color var(--dur-fast) ease-out,
+    border-color var(--dur-fast) ease-out,
+    color var(--dur-fast) ease-out,
+    opacity var(--dur-fast) ease-out;
+}
+
+.lan-state-label {
+  min-width: 60px;
+  text-align: right;
+  font-size: 11px;
+}
+
+.lan-access-box {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-2);
+  width: 100%;
+  min-width: 0;
+  padding: 10px 12px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+}
+
+.lan-access-box.is-stale {
+  border-color: var(--warning-border);
+}
+
+.lan-access-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  width: 100%;
+  min-width: 0;
+}
+
+.lan-access-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.lan-access-pill {
+  flex-shrink: 0;
+}
+
+.lan-access-url {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.lan-access-fallback {
+  font-size: 12px;
+  line-height: 1.4;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.lan-access-note {
+  font-size: 12px;
+  line-height: 1.4;
+  border-top: 1px solid var(--border);
+  padding-top: var(--space-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 780px) {
+  .lan-status-bar,
+  .lan-access-row {
+    flex-wrap: wrap;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn-project-lan,
+  .lan-action-btn {
+    transition:
+      background-color var(--dur-fast) ease-out,
+      border-color var(--dur-fast) ease-out,
+      color var(--dur-fast) ease-out,
+      opacity var(--dur-fast) ease-out;
+  }
+
+  .btn-project-lan:active:not(:disabled),
+  .lan-action-btn:active:not(:disabled) {
+    transform: none;
+  }
+}

@@ -29,6 +29,8 @@ import type {
   DatabaseInfo,
   DatabaseOverview,
   HealthReport,
+  LANIPCandidate,
+  LANNetworkState,
   LogContent,
   LogSource,
   MailpitStatus,
@@ -57,6 +59,7 @@ import type {
   ZipInstallResult,
   ZipPackageInfo,
 } from "../types/havenamp";
+import { normalizeLANPort } from "./lanAccessHelpers";
 import {
   DEFAULT_MAILPIT_HTTP_PORT,
   DEFAULT_MAILPIT_MAX_MESSAGES,
@@ -198,6 +201,10 @@ interface WailsAppBindings {
   SetupDevicePortBridge(serial: string, ports: number[]): Promise<ActionResult>;
   ClearDevicePortBridge(serial: string): Promise<ActionResult>;
   PushRootCAToDevice(serial: string): Promise<ActionResult>;
+  GetLANNetworkState(): Promise<LANNetworkState>;
+  ToggleProjectLANAccess(projectId: string, enabled: boolean): Promise<ActionResult>;
+  SyncAllLANProjectIPs(): Promise<ActionResult>;
+  SetLANFirewallAccess(enabled: boolean): Promise<ActionResult>;
 }
 
 interface WailsRuntime {
@@ -1336,6 +1343,83 @@ export async function toggleProjectDevServer(
     "ToggleProjectDevServer",
     "Runtime Wails belum siap untuk mengatur Dev Server proyek. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
     projectId,
+    enabled
+  );
+}
+
+function isLANIPCandidate(entry: unknown): entry is LANIPCandidate {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    return false;
+  }
+  const item = entry as Partial<Record<keyof LANIPCandidate, unknown>>;
+  return (
+    typeof item.ip === "string" &&
+    typeof item.interfaceName === "string" &&
+    typeof item.privateRfc1918 === "boolean" &&
+    typeof item.virtual === "boolean" &&
+    typeof item.score === "number" &&
+    Number.isFinite(item.score)
+  );
+}
+
+function normalizeNonNegativeInt(value: unknown): number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : 0;
+}
+
+/** Fetches active LAN IP candidates, Windows Private Firewall status, and stale LAN project counts. */
+export async function getLANNetworkState(): Promise<LANNetworkState> {
+  const res = await invokeAppBinding(
+    "GetLANNetworkState",
+    "Runtime Wails belum siap untuk membaca status jaringan LAN. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+  );
+  const candidates = Array.isArray(res?.candidates)
+    ? res.candidates.filter(isLANIPCandidate).map((c) => ({
+        ip: c.ip,
+        interfaceName: c.interfaceName,
+        privateRfc1918: c.privateRfc1918,
+        virtual: c.virtual,
+        score: c.score,
+      }))
+    : [];
+  return {
+    currentIp: typeof res?.currentIp === "string" ? res.currentIp : "",
+    candidates,
+    firewallEnabled: Boolean(res?.firewallEnabled),
+    firewallMessage: typeof res?.firewallMessage === "string" ? res.firewallMessage : "",
+    httpPort: normalizeLANPort(res?.httpPort, 80),
+    httpsPort: normalizeLANPort(res?.httpsPort, 443),
+    needsIpSync: Boolean(res?.needsIpSync),
+    staleLanProjectCount: normalizeNonNegativeInt(res?.staleLanProjectCount),
+    activeLanCount: normalizeNonNegativeInt(res?.activeLanCount),
+  };
+}
+
+/** Enables or disables Wi-Fi LAN access (sslip.io) for a project via Wails IPC. */
+export async function toggleProjectLANAccess(
+  projectId: string,
+  enabled: boolean
+): Promise<ActionResult> {
+  return invokeAppBinding(
+    "ToggleProjectLANAccess",
+    "Runtime Wails belum siap untuk mengatur akses Wi-Fi LAN proyek. Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
+    projectId,
+    enabled
+  );
+}
+
+/** Updates all LAN-enabled projects to use the laptop's current active Wi-Fi LAN IP. */
+export async function syncAllLANProjectIPs(): Promise<ActionResult> {
+  return invokeAppBinding(
+    "SyncAllLANProjectIPs",
+    "Runtime Wails belum siap untuk menyinkronkan IP LAN proyek. Jalankan aplikasi lewat wails dev atau HavenAMP.exe."
+  );
+}
+
+/** Opens or closes the Windows Firewall rule for the Private network profile. */
+export async function setLANFirewallAccess(enabled: boolean): Promise<ActionResult> {
+  return invokeAppBinding(
+    "SetLANFirewallAccess",
+    "Runtime Wails belum siap untuk mengatur aturan Windows Firewall (Private). Jalankan aplikasi lewat wails dev atau HavenAMP.exe.",
     enabled
   );
 }

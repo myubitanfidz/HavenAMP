@@ -200,9 +200,31 @@ export interface Project {
   proxyPort?: number;
   phpVersion?: string;
   sslEnabled: boolean;
+  lanAccess?: boolean;
+  lanIp?: string;
   autoManaged: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface LANIPCandidate {
+  ip: string;
+  interfaceName: string;
+  privateRfc1918: boolean;
+  virtual: boolean;
+  score: number;
+}
+
+export interface LANNetworkState {
+  currentIp: string;
+  candidates: LANIPCandidate[];
+  firewallEnabled: boolean;
+  firewallMessage: string;
+  httpPort: number;
+  httpsPort: number;
+  needsIpSync: boolean;
+  staleLanProjectCount: number;
+  activeLanCount: number;
 }
 
 export interface ProjectSyncResult {

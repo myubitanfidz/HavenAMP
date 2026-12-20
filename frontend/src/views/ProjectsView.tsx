@@ -8,8 +8,10 @@ import {
   useRef,
   useState,
 } from "react";
+import { LANStatusBar } from "../components/LANStatusBar";
 import { type ApkModalState, MobileApkModal } from "../components/MobileApkModal";
 import { NewProjectModal } from "../components/NewProjectModal";
+import { ProjectLANBox } from "../components/ProjectLANBox";
 import {
   formatDevServerButtonState,
   formatDevServerErrorSnippet,
@@ -22,6 +24,12 @@ import {
   resolveActiveOnlineTarget,
   resolveActiveTargetSerial,
 } from "../lib/deviceHelpers";
+import {
+  buildProjectLANUrl,
+  countActiveLANProjects,
+  countStaleLANProjects,
+  hasProjectLANIPMismatch,
+} from "../lib/lanAccessHelpers";
 import { isPhpOrLaravelProject } from "../lib/mailpitHelpers";
 import {
   PHP_VERSION_GLOBAL,
@@ -38,6 +46,7 @@ import {
 import {
   cancelProjectMobileBuild,
   formatError,
+  getLANNetworkState,
   getMobileDevicesState,
   getPHPVersions,
   getProjectDevServerStatuses,
@@ -47,14 +56,19 @@ import {
   openProjectTerminal,
   runProjectOnDevice,
   setDomainPHPVersion,
+  setLANFirewallAccess,
   subscribeWailsEvent,
+  syncAllLANProjectIPs,
   syncProjectFullEnv,
   toggleProjectDevServer,
+  toggleProjectLANAccess,
   toggleProjectQueueWorker,
   updateProjectProxyPort,
 } from "../lib/wailsBridge";
 import type {
+  ActionResult,
   CreateProjectResult,
+  LANNetworkState,
   MobileDevicesState,
   Project,
   ProjectDevServerStatus,
@@ -164,6 +178,7 @@ export const ProjectsView = memo(function ProjectsView({
   >({});
   const [mobileInfos, setMobileInfos] = useState<Record<string, ProjectMobileInfo>>({});
   const [mobileDevicesState, setMobileDevicesState] = useState<MobileDevicesState | null>(null);
+  const [lanState, setLanState] = useState<LANNetworkState | null>(null);
   const [apkModal, setApkModal] = useState<ApkModalState | null>(null);
   const [nginxPorts, setNginxPorts] = useState<{ http: number; https: number }>({
     http: 80,
@@ -178,7 +193,10 @@ export const ProjectsView = memo(function ProjectsView({
   const mountedRef = useRef(true);
   const mobileLoadSeqRef = useRef(0);
   const devServerLoadSeqRef = useRef(0);
+  const lanLoadSeqRef = useRef(0);
+  const projectsLoadSeqRef = useRef(0);
   const ngrokTokenId = useId();
+  const isBusy = busyKey !== null;
 
   useEffect(() => {
     if (busyKey === null && focusProxyInputAfterBusyRef.current) {
@@ -269,6 +287,36 @@ export const ProjectsView = memo(function ProjectsView({
     }
   }, []);
 
+  const loadLANState = useCallback(async () => {
+    const seq = ++lanLoadSeqRef.current;
+    try {
+      const next = await getLANNetworkState();
+      if (mountedRef.current && seq === lanLoadSeqRef.current) {
+        setLanState(next);
+      }
+    } catch {
+      // Non-fatal when LAN network bridge is unavailable.
+    }
+  }, []);
+
+  const refreshProjectsAndLANState = useCallback(async (): Promise<string | null> => {
+    const seq = ++projectsLoadSeqRef.current;
+    const [listResult] = await Promise.all([
+      havenampApi
+        .ListProjects()
+        .then((refreshed) => ({ ok: true as const, projects: refreshed }))
+        .catch((err) => ({ ok: false as const, error: formatError(err) })),
+      loadLANState(),
+    ]);
+    if (!listResult.ok) {
+      return listResult.error;
+    }
+    if (mountedRef.current && seq === projectsLoadSeqRef.current) {
+      onProjectsChange(listResult.projects);
+    }
+    return null;
+  }, [loadLANState, onProjectsChange]);
+
   const loadMobileInfos = useCallback(async () => {
     const seq = ++mobileLoadSeqRef.current;
     try {
@@ -311,7 +359,8 @@ export const ProjectsView = memo(function ProjectsView({
   useEffect(() => {
     void loadPHPOverview();
     void loadQueueStatuses();
-  }, [loadPHPOverview, loadQueueStatuses]);
+    void loadLANState();
+  }, [loadLANState, loadPHPOverview, loadQueueStatuses]);
 
   useEffect(() => {
     void loadMobileInfos();
@@ -634,6 +683,9 @@ export const ProjectsView = memo(function ProjectsView({
       onProjectsChange(res.projects);
       const updatedSSL = await havenampApi.GetSSLStatus();
       onSslStatusChange(updatedSSL);
+      if (project.lanAccess || activeLANCount > 0) {
+        await loadLANState();
+      }
 
       if (res.warning) {
         onNotify("warn", res.warning);
@@ -685,6 +737,9 @@ export const ProjectsView = memo(function ProjectsView({
         closeProxyPortEditor();
       }
       await loadQueueStatuses();
+      if (project.lanAccess || activeLANCount > 0) {
+        await loadLANState();
+      }
       await onRefreshDashboard();
       onNotify(
         res.warning ? "warn" : "ok",
@@ -861,7 +916,46 @@ export const ProjectsView = memo(function ProjectsView({
     }
   };
 
-  const isBusy = busyKey !== null;
+  const runLANAction = async (key: string, action: () => Promise<ActionResult>) => {
+    if (isBusy) {
+      return;
+    }
+    setBusyKey(key);
+    try {
+      const res = await action();
+      const listError = mountedRef.current ? await refreshProjectsAndLANState() : null;
+      if (!mountedRef.current) {
+        return;
+      }
+      const tone = res.success ? (res.warnings?.length ? "warn" : "ok") : "err";
+      onNotify(tone, res.message);
+      if (listError) {
+        onNotify("warn", `Gagal memuat ulang daftar proyek: ${listError}`);
+      }
+    } catch (err) {
+      const listError = mountedRef.current ? await refreshProjectsAndLANState() : null;
+      if (!mountedRef.current) {
+        return;
+      }
+      onNotify("err", formatError(err));
+      if (listError) {
+        onNotify("warn", `Gagal memuat ulang daftar proyek: ${listError}`);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setBusyKey(null);
+      }
+    }
+  };
+
+  const activeLANCount = useMemo(() => countActiveLANProjects(projects), [projects]);
+  const staleLANCount = useMemo(
+    () => countStaleLANProjects(projects, lanState?.currentIp),
+    [projects, lanState?.currentIp]
+  );
+  const lanHttpPort = lanState?.httpPort || nginxPorts.http;
+  const lanHttpsPort = lanState?.httpsPort || nginxPorts.https;
+
   const activeTargetSerial = resolveActiveTargetSerial(mobileDevicesState);
   const rootCATrusted = Boolean(sslStatus?.rootTrusted);
   const showSSLTrustBanner = projects.some((p) => p.sslEnabled) && sslStatus !== null && !rootCATrusted;
@@ -1326,6 +1420,19 @@ export const ProjectsView = memo(function ProjectsView({
         </div>
       )}
 
+      {activeLANCount > 0 && (
+        <LANStatusBar
+          lanState={lanState}
+          staleLANCount={staleLANCount}
+          isBusy={isBusy}
+          busyKey={busyKey}
+          onSyncIPs={() => void runLANAction("sync-lan-ip", syncAllLANProjectIPs)}
+          onToggleFirewall={(enabled) =>
+            void runLANAction("lan-firewall", () => setLANFirewallAccess(enabled))
+          }
+        />
+      )}
+
       <div className="panel">
         <div className="panel-header">
           <span>Registered Projects</span>
@@ -1378,6 +1485,12 @@ export const ProjectsView = memo(function ProjectsView({
                     ? "Launching..."
                     : "Building...";
               const tunnelProvider: ShareProvider = activeTunnel?.provider ?? "cloudflare";
+              const isLANActive = Boolean(project.lanAccess);
+              const isLANStale = hasProjectLANIPMismatch(project, lanState?.currentIp);
+              const togglingLAN = busyKey === `lan-${project.id}`;
+              const lanUrl = isLANActive
+                ? buildProjectLANUrl(project, lanHttpPort, lanHttpsPort, "")
+                : null;
               const phpVersions = phpOverview?.versions ?? [];
               const phpStatus = resolveDomainPHPStatus(project.phpVersion, phpOverview);
               const globalPHPInfo =
@@ -1398,6 +1511,24 @@ export const ProjectsView = memo(function ProjectsView({
                     <span className={`pill ${project.sslEnabled ? "pill-ok" : "pill-muted"}`}>
                       {project.sslEnabled ? "HTTPS" : "HTTP"}
                     </span>
+                    {isLANActive && (
+                      <span
+                        className={`pill ${isLANStale ? "pill-warn" : "pill-ok"}`}
+                        title={
+                          isLANStale
+                            ? `IP LAN tersimpan (${project.lanIp || "kosong"}) berbeda dari IP laptop saat ini (${lanState?.currentIp ?? ""}). Klik Sync LAN IP.`
+                            : lanUrl
+                              ? `Akses LAN aktif di ${lanUrl}`
+                              : "Akses LAN aktif"
+                        }
+                      >
+                        <span
+                          className={`dot ${isLANStale ? "dot-warn" : "dot-ok"}`}
+                          aria-hidden="true"
+                        />
+                        {isLANStale ? "LAN IP Stale" : "LAN"}
+                      </span>
+                    )}
                     {isProxy ? (
                       <span
                         className="pill pill-accent mono tabular"
@@ -1607,6 +1738,40 @@ export const ProjectsView = memo(function ProjectsView({
                       onClick={() => handleToggleSSL(project)}
                     >
                       {project.sslEnabled ? "Disable HTTPS" : "Enable HTTPS"}
+                    </button>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={isLANActive}
+                      aria-busy={togglingLAN}
+                      aria-label={`Sakelar LAN Access untuk ${project.domain}`}
+                      className={`btn btn-sm btn-ghost btn-project-lan ${
+                        isLANActive ? "btn-project-lan-active" : ""
+                      }`}
+                      disabled={isBusy}
+                      title={
+                        isLANActive
+                          ? "Nonaktifkan akses Wi-Fi LAN (sslip.io) untuk proyek ini"
+                          : "Aktifkan akses Wi-Fi LAN (sslip.io) agar bisa dibuka dari HP di Wi-Fi yang sama"
+                      }
+                      onClick={() =>
+                        void runLANAction(`lan-${project.id}`, () =>
+                          toggleProjectLANAccess(project.id, !isLANActive)
+                        )
+                      }
+                    >
+                      <span className="btn-project-queue-left">
+                        <span
+                          className={`dot ${
+                            isLANActive ? (isLANStale ? "dot-warn" : "dot-ok") : "dot-off"
+                          }`}
+                          aria-hidden="true"
+                        />
+                        <span>LAN Access</span>
+                      </span>
+                      <span className="lan-state-label mono">
+                        {togglingLAN ? "Saving..." : isLANActive ? "On" : "Off"}
+                      </span>
                     </button>
                     {!isProxy && isPhpOrLaravelProject(project.framework) && (
                       <button
@@ -1863,6 +2028,16 @@ export const ProjectsView = memo(function ProjectsView({
                     <div className="project-devserver-error mono" role="status">
                       <strong>Dev Server berhenti:</strong> {devErrorSnippet}
                     </div>
+                  )}
+
+                  {isLANActive && (
+                    <ProjectLANBox
+                      project={project}
+                      currentIp={lanState?.currentIp ?? ""}
+                      httpPort={lanHttpPort}
+                      httpsPort={lanHttpsPort}
+                      onCopyURL={(url) => void handleCopyURL(url)}
+                    />
                   )}
 
                   {activeTunnel && (
