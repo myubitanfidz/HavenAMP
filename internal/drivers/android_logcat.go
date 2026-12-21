@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"unicode/utf8"
 
 	"havenamp/internal/core"
@@ -541,10 +540,9 @@ func (b *BoundedLogcatBuffer) Snapshot(levelFilter string) (LogcatBufferSnapshot
 }
 
 type adbLogcatStream struct {
-	cmd       *exec.Cmd
+	proc      *core.JobProcess
 	stdout    io.ReadCloser
 	stderr    *mobileBuildTailBuffer
-	job       *core.KillOnCloseJob
 	closeOnce sync.Once
 	closeErr  error
 	waitOnce  sync.Once
@@ -557,31 +555,29 @@ func (s *adbLogcatStream) ReadCloser() io.ReadCloser {
 
 func (s *adbLogcatStream) Close() error {
 	s.closeOnce.Do(func() {
-		var jobErr, pipeErr error
-		if s.job != nil {
-			jobErr = s.job.Close()
+		var procErr, pipeErr error
+		if s.proc != nil {
+			procErr = s.proc.Close()
 		}
 		if s.stdout != nil {
 			pipeErr = s.stdout.Close()
 		}
-		s.closeErr = errors.Join(jobErr, pipeErr)
+		s.closeErr = errors.Join(procErr, pipeErr)
 	})
 	return s.closeErr
 }
 
 func (s *adbLogcatStream) Wait() error {
 	s.waitOnce.Do(func() {
-		if s.cmd != nil {
-			err := s.cmd.Wait()
+		if s.proc != nil {
+			err := s.proc.Wait()
 			if err != nil && s.stderr != nil {
 				if msg := s.stderr.String(); msg != "" {
 					err = fmt.Errorf("%s: %w", msg, err)
 				}
 			}
 			s.waitErr = err
-		}
-		if s.job != nil {
-			_ = s.job.Close()
+			_ = s.proc.Close()
 		}
 	})
 	return s.waitErr
@@ -607,56 +603,26 @@ func StartADBLogcatStream(ctx context.Context, adbPath, serial string, pid int) 
 		return nil, fmt.Errorf("adb logcat canceled before start: %w", err)
 	}
 
-	cmd := exec.CommandContext(
-		ctx,
-		trimmedADB,
-		"-s", validSerial,
-		"logcat",
-		"-v", "threadtime",
-		"-T", strconv.Itoa(LogcatTailLines),
-		fmt.Sprintf("--pid=%d", pid),
-	)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: createNoWindowFlag,
-	}
-
 	var stderr mobileBuildTailBuffer
-	cmd.Stderr = &stderr
-
-	stdout, err := cmd.StdoutPipe()
+	proc, err := core.StartCommandInJob(ctx, core.JobProcessSpec{
+		Binary: trimmedADB,
+		Args: []string{
+			"-s", validSerial,
+			"logcat",
+			"-v", "threadtime",
+			"-T", strconv.Itoa(LogcatTailLines),
+			fmt.Sprintf("--pid=%d", pid),
+		},
+		StdoutPipe: true,
+		Stderr:     &stderr,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("create adb logcat stdout pipe: %w", err)
-	}
-	if err := cmd.Start(); err != nil {
-		_ = stdout.Close()
 		return nil, fmt.Errorf("start adb logcat: %w", err)
 	}
 
-	job, err := core.NewKillOnCloseJob()
-	if err != nil {
-		_ = cmd.Process.Kill()
-		_ = stdout.Close()
-		_ = cmd.Wait()
-		return nil, fmt.Errorf("create adb logcat job object: %w", err)
-	}
-
-	if err := job.AssignPID(cmd.Process.Pid); err != nil {
-		if isProcessAlreadyExited(cmd.Process.Pid) {
-			_ = job.Close()
-			return &adbLogcatStream{cmd: cmd, stdout: stdout, stderr: &stderr}, nil
-		}
-		_ = cmd.Process.Kill()
-		_ = job.Close()
-		_ = stdout.Close()
-		_ = cmd.Wait()
-		return nil, fmt.Errorf("assign adb logcat to job object: %w", err)
-	}
-
 	return &adbLogcatStream{
-		cmd:    cmd,
-		stdout: stdout,
+		proc:   proc,
+		stdout: proc.StdoutPipe(),
 		stderr: &stderr,
-		job:    job,
 	}, nil
 }

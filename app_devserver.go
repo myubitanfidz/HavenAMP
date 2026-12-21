@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,22 +54,20 @@ type devServerProcess interface {
 }
 
 type winDevServerProcess struct {
-	cmd  *exec.Cmd
-	job  *core.KillOnCloseJob
-	pid  int
+	proc *core.JobProcess
 	tail *boundedTailBuffer
 }
 
 func (p *winDevServerProcess) PID() int {
-	return p.pid
+	return p.proc.PID()
 }
 
 func (p *winDevServerProcess) Wait() error {
-	return p.cmd.Wait()
+	return p.proc.Wait()
 }
 
 func (p *winDevServerProcess) Stop() error {
-	return p.job.Close()
+	return p.proc.Close()
 }
 
 func (p *winDevServerProcess) TailOutput() string {
@@ -81,11 +78,6 @@ func (p *winDevServerProcess) TailOutput() string {
 }
 
 func defaultStartDevServer(spec devServerSpec) (devServerProcess, error) {
-	job, err := core.NewKillOnCloseJob()
-	if err != nil {
-		return nil, fmt.Errorf("siapkan Windows Job Object gagal: %w", err)
-	}
-
 	cmd, err := drivers.BuildDevServerCommand(
 		context.Background(),
 		spec.ProjectDir,
@@ -95,34 +87,34 @@ func defaultStartDevServer(spec devServerSpec) (devServerProcess, error) {
 		os.Getenv,
 	)
 	if err != nil {
-		_ = job.Close()
 		return nil, fmt.Errorf("bangun perintah dev server gagal: %w", err)
 	}
 
-	tail := newBoundedTailBuffer(devServerMaxOutputBytes)
-	cmd.Stdout = tail
-	cmd.Stderr = tail
+	var args []string
+	if len(cmd.Args) > 1 {
+		args = cmd.Args[1:]
+	}
+	var rawCmdLine string
+	if cmd.SysProcAttr != nil {
+		rawCmdLine = cmd.SysProcAttr.CmdLine
+	}
 
-	if err := cmd.Start(); err != nil {
-		_ = job.Close()
+	tail := newBoundedTailBuffer(devServerMaxOutputBytes)
+	proc, err := core.StartCommandInJob(context.Background(), core.JobProcessSpec{
+		Binary:     cmd.Path,
+		Args:       args,
+		RawCmdLine: rawCmdLine,
+		WorkDir:    cmd.Dir,
+		Env:        cmd.Env,
+		Stdout:     tail,
+		Stderr:     tail,
+	})
+	if err != nil {
 		return nil, fmt.Errorf("jalankan dev server gagal: %w", err)
 	}
 
-	pid := cmd.Process.Pid
-	if err := job.AssignPID(pid); err != nil {
-		_ = cmd.Process.Kill()
-		_ = job.Close()
-		_ = cmd.Wait()
-		if summary := strings.TrimSpace(tail.TailSummary(devServerMaxOutputLines)); summary != "" {
-			return nil, fmt.Errorf("ikat dev server PID %d ke Windows Job Object gagal (%s): %w", pid, summary, err)
-		}
-		return nil, fmt.Errorf("ikat dev server PID %d ke Windows Job Object gagal: %w", pid, err)
-	}
-
 	return &winDevServerProcess{
-		cmd:  cmd,
-		job:  job,
-		pid:  pid,
+		proc: proc,
 		tail: tail,
 	}, nil
 }

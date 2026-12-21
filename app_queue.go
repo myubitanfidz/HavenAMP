@@ -3,15 +3,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"havenamp/internal/core"
@@ -19,11 +18,10 @@ import (
 )
 
 const (
-	createNoWindowFlag        uint32 = 0x08000000
-	queueWorkerMaxOutputBytes        = 4096
-	queueWorkerMaxOutputLines        = 20
-	queueWorkerStopTimeout           = 5 * time.Second
-	queueWorkerEarlyExitGrace        = 60 * time.Millisecond
+	queueWorkerMaxOutputBytes = 4096
+	queueWorkerMaxOutputLines = 20
+	queueWorkerStopTimeout    = 5 * time.Second
+	queueWorkerEarlyExitGrace = 60 * time.Millisecond
 )
 
 // ProjectQueueStatus merangkum status runtime Queue Worker on-demand milik satu proyek Laravel.
@@ -110,22 +108,20 @@ func (b *boundedTailBuffer) TailSummary(maxLines int) string {
 }
 
 type winQueueWorkerProcess struct {
-	cmd  *exec.Cmd
-	job  *core.KillOnCloseJob
-	pid  int
+	proc *core.JobProcess
 	tail *boundedTailBuffer
 }
 
 func (p *winQueueWorkerProcess) PID() int {
-	return p.pid
+	return p.proc.PID()
 }
 
 func (p *winQueueWorkerProcess) Wait() error {
-	return p.cmd.Wait()
+	return p.proc.Wait()
 }
 
 func (p *winQueueWorkerProcess) Stop() error {
-	return p.job.Close()
+	return p.proc.Close()
 }
 
 func (p *winQueueWorkerProcess) TailOutput() string {
@@ -136,38 +132,20 @@ func (p *winQueueWorkerProcess) TailOutput() string {
 }
 
 func defaultStartQueueWorker(spec queueWorkerSpec) (queueWorkerProcess, error) {
-	job, err := core.NewKillOnCloseJob()
-	if err != nil {
-		return nil, fmt.Errorf("siapkan Windows Job Object gagal: %w", err)
-	}
-
 	tail := newBoundedTailBuffer(queueWorkerMaxOutputBytes)
-	cmd := exec.Command(spec.PHPExePath, spec.Args...)
-	cmd.Dir = spec.ProjectDir
-	cmd.Stdout = tail
-	cmd.Stderr = tail
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: createNoWindowFlag,
-	}
-
-	if err := cmd.Start(); err != nil {
-		_ = job.Close()
+	proc, err := core.StartCommandInJob(context.Background(), core.JobProcessSpec{
+		Binary:  spec.PHPExePath,
+		Args:    spec.Args,
+		WorkDir: spec.ProjectDir,
+		Stdout:  tail,
+		Stderr:  tail,
+	})
+	if err != nil {
 		return nil, fmt.Errorf("mulai queue worker %s gagal: %w", spec.ProjectID, err)
 	}
 
-	pid := cmd.Process.Pid
-	if err := job.AssignPID(pid); err != nil {
-		_ = cmd.Process.Kill()
-		_ = job.Close()
-		_ = cmd.Wait()
-		return nil, fmt.Errorf("ikat worker PID %d ke Windows Job Object gagal: %w", pid, err)
-	}
-
 	return &winQueueWorkerProcess{
-		cmd:  cmd,
-		job:  job,
-		pid:  pid,
+		proc: proc,
 		tail: tail,
 	}, nil
 }

@@ -9,16 +9,12 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
-
-	"golang.org/x/sys/windows"
 
 	"havenamp/internal/core"
 	"havenamp/internal/db"
@@ -503,72 +499,35 @@ func (defaultSQLImportRunner) Run(ctx context.Context, req SQLImportCommand) err
 		return errors.New("binary klien SQL tidak boleh kosong")
 	}
 
-	cmd := exec.CommandContext(ctx, req.Binary, req.Args...)
-	cmd.WaitDelay = 2 * time.Second
-	cmd.Env = req.Env
-	cmd.Dir = filepath.Dir(req.Binary)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: createNoWindowFlag,
-	}
-	cmd.Stderr = req.Stderr
-
-	stdinPipe, err := cmd.StdinPipe()
+	proc, err := core.StartCommandInJob(ctx, core.JobProcessSpec{
+		Binary:    req.Binary,
+		Args:      req.Args,
+		WorkDir:   filepath.Dir(req.Binary),
+		Env:       req.Env,
+		StdinPipe: true,
+		Stderr:    req.Stderr,
+	})
 	if err != nil {
-		return fmt.Errorf("gagal membuka stdin proses SQL: %w", err)
+		return fmt.Errorf("gagal menjalankan %s: %w", filepath.Base(req.Binary), err)
 	}
+	defer func() {
+		_ = proc.Close()
+	}()
+
+	stdinPipe := proc.StdinPipe()
 	var closeStdinOnce sync.Once
 	closeStdin := func() {
 		closeStdinOnce.Do(func() {
-			_ = stdinPipe.Close()
+			if stdinPipe != nil {
+				_ = stdinPipe.Close()
+			}
 		})
 	}
-
-	job, err := core.NewKillOnCloseJob()
-	if err != nil {
-		closeStdin()
-		return fmt.Errorf("gagal membuat Job Object impor SQL: %w", err)
-	}
-	defer func() {
-		_ = job.Close()
-	}()
-
-	if err := cmd.Start(); err != nil {
-		closeStdin()
-		return fmt.Errorf("gagal menjalankan %s: %w", filepath.Base(req.Binary), err)
-	}
-
-	if err := job.AssignPID(cmd.Process.Pid); err != nil {
-		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
-			closeStdin()
-			waitErr := cmd.Wait()
-			if waitErr != nil {
-				return fmt.Errorf("proses %s berhenti sebelum diikat ke Job Object: %w", filepath.Base(req.Binary), waitErr)
-			}
-			return nil
-		}
-		_ = cmd.Process.Kill()
-		closeStdin()
-		_ = cmd.Wait()
-		return fmt.Errorf("gagal mengikat proses impor SQL ke Job Object: %w", err)
-	}
-
-	done := make(chan struct{})
-	watchDone := make(chan struct{})
-	go func() {
-		defer close(watchDone)
-		select {
-		case <-ctx.Done():
-			_ = job.Close()
-			closeStdin()
-		case <-done:
-		}
-	}()
 
 	copyErrCh := make(chan error, 1)
 	go func() {
 		defer closeStdin()
-		if req.Stdin == nil {
+		if req.Stdin == nil || stdinPipe == nil {
 			copyErrCh <- nil
 			return
 		}
@@ -577,9 +536,7 @@ func (defaultSQLImportRunner) Run(ctx context.Context, req SQLImportCommand) err
 		copyErrCh <- err
 	}()
 
-	waitErr := cmd.Wait()
-	close(done)
-	<-watchDone
+	waitErr := proc.Wait()
 	closeStdin()
 	copyErr := <-copyErrCh
 

@@ -14,6 +14,8 @@ import (
 	"testing"
 	"unicode/utf8"
 	"unsafe"
+
+	"havenamp/internal/core"
 )
 
 func TestHelperExitProcess(t *testing.T) {
@@ -500,26 +502,29 @@ func TestBoundedLogcatBuffer(t *testing.T) {
 
 func TestADBLogcatStreamWaitIncludesStderr(t *testing.T) {
 	var stderr mobileBuildTailBuffer
-	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperExitProcess$")
-	cmd.Env = append(os.Environ(),
-		"HAVENAMP_TEST_EXIT_CODE=1",
-		"HAVENAMP_TEST_STDERR=adb: device offline",
-	)
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
+	proc, err := core.StartCommandInJob(context.Background(), core.JobProcessSpec{
+		Binary: os.Args[0],
+		Args:   []string{"-test.run=^TestHelperExitProcess$"},
+		Env: append(os.Environ(),
+			"HAVENAMP_TEST_EXIT_CODE=1",
+			"HAVENAMP_TEST_STDERR=adb: device offline",
+		),
+		Stderr: &stderr,
+	})
+	if err != nil {
 		t.Fatalf("start helper: %v", err)
 	}
-	s := &adbLogcatStream{cmd: cmd, stderr: &stderr}
-	err := s.Wait()
+	s := &adbLogcatStream{proc: proc, stderr: &stderr}
+	err = s.Wait()
 	if err == nil {
 		t.Fatal("expected wait error")
 	}
 	if !strings.Contains(err.Error(), "adb: device offline") {
 		t.Fatalf("expected stderr in wait error, got %v", err)
 	}
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) {
-		t.Fatalf("expected wrapped *exec.ExitError, got %v", err)
+	var exitErr *core.JobExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode != 1 {
+		t.Fatalf("expected wrapped *core.JobExitError(1), got %v", err)
 	}
 }
 

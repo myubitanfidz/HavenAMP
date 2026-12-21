@@ -7,15 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
-
-	"golang.org/x/sys/windows"
 
 	"havenamp/internal/core"
 )
@@ -604,19 +600,6 @@ func validateCmdExeToken(label, val string) error {
 	return nil
 }
 
-func isProcessAlreadyExited(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
-	if err != nil {
-		return false
-	}
-	defer func() { _ = windows.CloseHandle(h) }()
-	event, err := windows.WaitForSingleObject(h, 0)
-	return err == nil && event == windows.WAIT_OBJECT_0
-}
-
 func runJobBoundedCommand(ctx context.Context, workDir, binary string, args ...string) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -625,12 +608,6 @@ func runJobBoundedCommand(ctx context.Context, workDir, binary string, args ...s
 		return "", fmt.Errorf("command canceled before start: %w", err)
 	}
 
-	job, err := core.NewKillOnCloseJob()
-	if err != nil {
-		return "", fmt.Errorf("create build job object: %w", err)
-	}
-	defer func() { _ = job.Close() }()
-
 	var tail mobileBuildTailBuffer
 	isCmdExeBatch := strings.EqualFold(filepath.Base(binary), "cmd.exe") &&
 		len(args) >= 5 &&
@@ -638,63 +615,32 @@ func runJobBoundedCommand(ctx context.Context, workDir, binary string, args ...s
 		args[1] == "/v:off" &&
 		args[2] == "/s" &&
 		args[3] == "/c"
-	var cmd *exec.Cmd
-	if isCmdExeBatch {
-		cmd = exec.Command(binary)
-	} else {
-		cmd = exec.Command(binary, args...)
-	}
-	cmd.Dir = workDir
-	cmd.Stdout = &tail
-	cmd.Stderr = &tail
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: createNoWindowFlag,
+
+	spec := core.JobProcessSpec{
+		Binary:  binary,
+		WorkDir: workDir,
+		Stdout:  &tail,
+		Stderr:  &tail,
 	}
 	if isCmdExeBatch {
 		cmdLine, err := buildCmdExeCmdLine(binary, args[4], args[5:]...)
 		if err != nil {
 			return "", fmt.Errorf("build cmd.exe command line: %w", err)
 		}
-		cmd.SysProcAttr.CmdLine = cmdLine
+		spec.RawCmdLine = cmdLine
+	} else {
+		spec.Args = args
 	}
 
-	if err := cmd.Start(); err != nil {
+	proc, err := core.StartCommandInJob(ctx, spec)
+	if err != nil {
 		return "", fmt.Errorf("start %s: %w", filepath.Base(binary), err)
 	}
-
-	if err := job.AssignPID(cmd.Process.Pid); err != nil {
-		if isProcessAlreadyExited(cmd.Process.Pid) {
-			waitErr := cmd.Wait()
-			out := tail.String()
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return out, fmt.Errorf("%s canceled: %w", filepath.Base(binary), ctxErr)
-			}
-			if waitErr != nil {
-				return out, fmt.Errorf("%s failed: %w", filepath.Base(binary), waitErr)
-			}
-			return out, nil
-		}
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return tail.String(), fmt.Errorf("assign %s to job object: %w", filepath.Base(binary), err)
-	}
-
-	waitDone := make(chan struct{})
-	cancelDone := make(chan struct{})
-	go func() {
-		defer close(cancelDone)
-		select {
-		case <-ctx.Done():
-			_ = job.Close()
-		case <-waitDone:
-		}
+	defer func() {
+		_ = proc.Close()
 	}()
 
-	waitErr := cmd.Wait()
-	close(waitDone)
-	<-cancelDone
-
+	waitErr := proc.Wait()
 	out := tail.String()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return out, fmt.Errorf("%s canceled: %w", filepath.Base(binary), ctxErr)
