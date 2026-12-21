@@ -1,5 +1,6 @@
 import {
   forwardRef,
+  memo,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -8,6 +9,7 @@ import {
 } from "react";
 import { isCustomBackgroundActive } from "../lib/appearanceHelpers";
 import type { AppearanceSettings } from "../types/appearance";
+import type { MemoryProfile } from "../types/havenamp";
 
 export interface BackgroundLayerHandle {
   releaseMedia: () => void;
@@ -16,10 +18,14 @@ export interface BackgroundLayerHandle {
 interface BackgroundLayerProps {
   settings: AppearanceSettings;
   windowActive: boolean;
+  memoryProfile?: MemoryProfile;
 }
 
-export const BackgroundLayer = forwardRef<BackgroundLayerHandle, BackgroundLayerProps>(
-  function BackgroundLayer({ settings, windowActive }, ref) {
+export const BackgroundLayer = memo(
+  forwardRef<BackgroundLayerHandle, BackgroundLayerProps>(function BackgroundLayer(
+    { settings, windowActive, memoryProfile = "balanced" },
+    ref
+  ) {
     const videoRef = useRef<HTMLVideoElement | null>(null);
 
     const releaseMedia = useCallback(() => {
@@ -84,11 +90,14 @@ export const BackgroundLayer = forwardRef<BackgroundLayerHandle, BackgroundLayer
       return null;
     }
 
+    // Pada profil low memory, nonaktifkan filter blur CSS untuk video guna menekan beban GPU compositor.
+    const effectiveBlur =
+      settings.mode === "video" && memoryProfile === "low" ? 0 : settings.backdropBlur;
+
     const mediaStyle: CSSProperties = {
       objectFit: settings.fitMode,
-      filter: settings.backdropBlur > 0 ? `blur(${settings.backdropBlur}px)` : undefined,
-      transform:
-        settings.fitMode === "cover" && settings.backdropBlur > 0 ? "scale(1.05)" : undefined,
+      filter: effectiveBlur > 0 ? `blur(${effectiveBlur}px)` : undefined,
+      transform: settings.fitMode === "cover" && effectiveBlur > 0 ? "scale(1.05)" : undefined,
     };
 
     return (
@@ -117,5 +126,5 @@ export const BackgroundLayer = forwardRef<BackgroundLayerHandle, BackgroundLayer
         <div className="bg-layer-overlay" style={{ opacity: settings.overlayDim }} />
       </div>
     );
-  }
+  })
 );

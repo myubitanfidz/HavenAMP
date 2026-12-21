@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -23,7 +24,7 @@ interface ToastItem {
 
 const AUTO_DISMISS_MS = 5000;
 
-export function ToastHost({ ref }: { ref: Ref<ToastHostHandle> }) {
+export const ToastHost = memo(function ToastHost({ ref }: { ref: Ref<ToastHostHandle> }) {
   const [toast, setToast] = useState<ToastItem | null>(null);
   const regionRef = useRef<HTMLDivElement | null>(null);
   const timerRef = useRef<number | null>(null);
@@ -193,4 +194,4 @@ export function ToastHost({ ref }: { ref: Ref<ToastHostHandle> }) {
       </div>
     </>
   );
-}
+});

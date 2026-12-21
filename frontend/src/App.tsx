@@ -1,8 +1,16 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import { BackgroundLayer, type BackgroundLayerHandle } from "./components/BackgroundLayer";
 import { Sidebar } from "./components/Sidebar";
 import { ToastHost, type ToastHostHandle, type ToastTone } from "./components/ToastHost";
-import { UpdateModal } from "./components/UpdateModal";
 import {
   DEFAULT_APPEARANCE_SETTINGS,
   buildAppearanceCssVars,
@@ -49,6 +57,9 @@ const DiagnosticsView = lazy(() =>
 const SettingsView = lazy(() =>
   import("./views/SettingsView").then((m) => ({ default: m.SettingsView }))
 );
+const UpdateModal = lazy(() =>
+  import("./components/UpdateModal").then((m) => ({ default: m.UpdateModal }))
+);
 
 interface TrayNoticeEvent {
   tone?: ToastTone;
@@ -68,7 +79,7 @@ export default function App() {
   const [sharedLoaded, setSharedLoaded] = useState(false);
   const [adminerAvailable, setAdminerAvailable] = useState<boolean | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
-  const [updateModalMounted, setUpdateModalMounted] = useState(false);
+  const [updateModalApplying, setUpdateModalApplying] = useState(false);
   const [droppedPaths, setDroppedPaths] = useState<string[]>([]);
   const [droppedSQLPath, setDroppedSQLPath] = useState<string | null>(null);
   const [droppedZipPath, setDroppedZipPath] = useState<string | null>(null);
@@ -160,16 +171,12 @@ export default function App() {
       }
       sharedLoadedRef.current = true;
       setSharedLoaded(true);
-      if (!diagnosticsBgRanRef.current) {
-        diagnosticsBgRanRef.current = true;
-        void runDiagnosticsScan(true);
-      }
     })().finally(() => {
       sharedInFlightRef.current = null;
     });
     sharedInFlightRef.current = task;
     return task;
-  }, [applyShareStatus, runDiagnosticsScan]);
+  }, [applyShareStatus]);
 
   useEffect(() => {
     void getAppearanceSettings()
@@ -212,6 +219,45 @@ export default function App() {
     }, 120);
     return () => window.clearTimeout(timer);
   }, [dashboard, page, refreshSharedState]);
+
+  // Tunda pemindaian diagnostik latar via requestIdleCallback (fallback 2000ms) agar bebas kontensi startup.
+  useEffect(() => {
+    if (!dashboard || diagnosticsBgRanRef.current) {
+      return;
+    }
+    let cancelled = false;
+    const trigger = () => {
+      if (cancelled || diagnosticsBgRanRef.current) {
+        return;
+      }
+      diagnosticsBgRanRef.current = true;
+      void runDiagnosticsScan(true);
+    };
+
+    const hasIdleCallback = typeof window.requestIdleCallback === "function";
+    let idleId: number | null = null;
+    const timer = window.setTimeout(
+      () => {
+        if (cancelled) {
+          return;
+        }
+        if (hasIdleCallback) {
+          idleId = window.requestIdleCallback(trigger, { timeout: 2000 });
+        } else {
+          trigger();
+        }
+      },
+      hasIdleCallback ? 600 : 2000
+    );
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      if (idleId !== null && typeof window.cancelIdleCallback === "function") {
+        window.cancelIdleCallback(idleId);
+      }
+    };
+  }, [dashboard, runDiagnosticsScan]);
 
   useEffect(() => {
     if (!isWindowActive) {
@@ -335,29 +381,59 @@ export default function App() {
   }, [notify]);
 
   const handleOpenUpdater = useCallback(() => {
-    setUpdateModalMounted(true);
     setUpdateModalOpen(true);
   }, []);
   const handleCloseUpdater = useCallback(() => setUpdateModalOpen(false), []);
+  const handleManualDiagnosticsScan = useCallback(() => {
+    return runDiagnosticsScan(false);
+  }, [runDiagnosticsScan]);
   const handleNavigateProjects = useCallback(() => setPage("projects"), []);
   const releaseBackgroundVideo = useCallback(() => {
     bgLayerRef.current?.releaseMedia();
   }, []);
 
   const currentAppVersion = dashboard?.appVersion || "";
+  const memoryProfile = dashboard?.config.memoryProfile === "low" ? "low" : "balanced";
+  const hasDashboard = dashboard !== null;
+  const isReady = dashboard?.ready ?? false;
+  const runningServiceCount = dashboard?.services.filter((s) => s.running).length ?? 0;
+  const totalServiceCount = dashboard?.services.length ?? 3;
+  const missingBinaryCount = dashboard?.missingBinaries.length ?? 0;
+  const projectCount = dashboard?.projectCount ?? 0;
+  const minimizeToTray = dashboard?.config.minimizeToTray ?? true;
+  const activePhpVersion = dashboard?.config.activePhpVersion ?? "";
+  const mysqlSvc = dashboard?.services.find((s) => s.id === "mysql");
+  const mysqlRamText =
+    mysqlSvc?.running && mysqlSvc.memoryMB > 0 ? `${mysqlSvc.memoryMB.toFixed(1)} MB` : "-";
   const customBgActive = isCustomBackgroundActive(appearance);
-  const appearanceCssVars = buildAppearanceCssVars(appearance) as CSSProperties;
+  const appearanceCssVars = useMemo(
+    () => buildAppearanceCssVars(appearance) as CSSProperties,
+    [appearance]
+  );
 
   return (
     <div
       className={`app-shell ${customBgActive ? "has-custom-bg" : ""}`}
       style={appearanceCssVars}
     >
-      <BackgroundLayer ref={bgLayerRef} settings={appearance} windowActive={isWindowActive} />
+      <BackgroundLayer
+        ref={bgLayerRef}
+        settings={appearance}
+        windowActive={isWindowActive}
+        memoryProfile={memoryProfile}
+      />
       <Sidebar
         activePage={page}
         onSelect={setPage}
-        dashboard={dashboard}
+        hasDashboard={hasDashboard}
+        ready={isReady}
+        runningServiceCount={runningServiceCount}
+        totalServiceCount={totalServiceCount}
+        missingBinaryCount={missingBinaryCount}
+        projectCount={projectCount}
+        minimizeToTray={minimizeToTray}
+        activePhpVersion={activePhpVersion}
+        mysqlRamText={mysqlRamText}
         diagnosticStatus={diagnosticsReport?.overallStatus ?? null}
         appVersion={currentAppVersion}
         coldStartMs={coldStartMs}
@@ -389,6 +465,7 @@ export default function App() {
             >
               {page === "projects" && (
                 <ProjectsView
+                  windowVisible={isWindowActive}
                   projects={projects}
                   sslStatus={sslStatus}
                   shareStatus={shareStatus}
@@ -405,6 +482,7 @@ export default function App() {
               )}
               {page === "database" && (
                 <DatabaseView
+                  windowVisible={isWindowActive}
                   droppedSQLPath={droppedSQLPath}
                   onConsumeSQLDrop={consumeSQLDrop}
                   onRefreshDashboard={refreshDashboard}
@@ -421,7 +499,11 @@ export default function App() {
                 />
               )}
               {page === "devices" && (
-                <DevicesView onNotify={notify} onRefreshDashboard={refreshDashboard} />
+                <DevicesView
+                  windowVisible={isWindowActive}
+                  onNotify={notify}
+                  onRefreshDashboard={refreshDashboard}
+                />
               )}
               {page === "logs" && (
                 <LogsPortsView onNotify={notify} windowVisible={isWindowActive} />
@@ -431,7 +513,7 @@ export default function App() {
                   report={diagnosticsReport}
                   scanning={diagnosticsScanning}
                   scanError={diagnosticsError}
-                  onScan={() => runDiagnosticsScan(false)}
+                  onScan={handleManualDiagnosticsScan}
                   onReportChange={setDiagnosticsReport}
                   onRefreshDashboard={refreshDashboard}
                   onNotify={notify}
@@ -461,14 +543,17 @@ export default function App() {
         </div>
       </main>
 
-      {(updateModalOpen || updateModalMounted) && (
-        <UpdateModal
-          open={updateModalOpen}
-          currentVersion={currentAppVersion}
-          onClose={handleCloseUpdater}
-          onUpdated={refreshDashboard}
-          onNotify={notify}
-        />
+      {(updateModalOpen || updateModalApplying) && (
+        <Suspense fallback={null}>
+          <UpdateModal
+            open={updateModalOpen}
+            currentVersion={currentAppVersion}
+            onClose={handleCloseUpdater}
+            onApplyingChange={setUpdateModalApplying}
+            onUpdated={refreshDashboard}
+            onNotify={notify}
+          />
+        </Suspense>
       )}
 
       <ToastHost ref={toastRef} />

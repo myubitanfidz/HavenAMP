@@ -1,12 +1,20 @@
 import { memo } from "react";
 import type { DiagnosticStatus } from "../types/diagnostics";
-import type { DashboardState, NavPage } from "../types/havenamp";
+import type { NavPage } from "../types/havenamp";
 import { HavenAMPLogo } from "./HavenAMPLogo";
 
 interface SidebarProps {
   activePage: NavPage;
   onSelect: (page: NavPage) => void;
-  dashboard: DashboardState | null;
+  hasDashboard: boolean;
+  ready: boolean;
+  runningServiceCount: number;
+  totalServiceCount: number;
+  missingBinaryCount: number;
+  projectCount: number;
+  minimizeToTray: boolean;
+  activePhpVersion: string;
+  mysqlRamText: string;
   diagnosticStatus?: DiagnosticStatus | null;
   appVersion?: string;
   coldStartMs: number | null;
@@ -29,7 +37,15 @@ const NAV_ITEMS: Array<{ id: NavPage; label: string }> = [
 export const Sidebar = memo(function Sidebar({
   activePage,
   onSelect,
-  dashboard,
+  hasDashboard,
+  ready,
+  runningServiceCount,
+  totalServiceCount,
+  missingBinaryCount,
+  projectCount,
+  minimizeToTray,
+  activePhpVersion,
+  mysqlRamText,
   diagnosticStatus,
   appVersion,
   coldStartMs,
@@ -37,23 +53,21 @@ export const Sidebar = memo(function Sidebar({
   onOpenUpdater,
   onQuitApp,
 }: SidebarProps) {
-  const rawVersion = (dashboard?.appVersion || appVersion || "").trim().replace(/^v/i, "");
+  const rawVersion = (appVersion || "").trim().replace(/^v/i, "");
   const displayVersion = rawVersion ? `v${rawVersion}` : "...";
-  const runningCount = dashboard?.services.filter((s) => s.running).length ?? 0;
-  const totalServices = dashboard?.services.length ?? 3;
-  const mysqlSvc = dashboard?.services.find((s) => s.id === "mysql");
-  const mysqlRamText =
-    mysqlSvc?.running && mysqlSvc.memoryMB > 0
-      ? `${mysqlSvc.memoryMB.toFixed(1)} MB`
-      : "-";
-  const minimizeToTray = dashboard?.config.minimizeToTray ?? true;
 
-  const readyDotClass = !dashboard
+  const readyDotClass = !hasDashboard
     ? "dot dot-muted"
-    : dashboard.ready
+    : ready
       ? "dot dot-ok"
       : "dot dot-warn";
-  const readyLabel = !dashboard ? "Loading..." : dashboard.ready ? "Ready" : "Setup needed";
+  const readyLabel = !hasDashboard
+    ? "Loading..."
+    : ready
+      ? "Ready"
+      : missingBinaryCount > 0
+        ? `Setup needed (${missingBinaryCount})`
+        : "Setup needed";
 
   return (
     <aside className="sidebar">
@@ -81,9 +95,9 @@ export const Sidebar = memo(function Sidebar({
             const isActive = activePage === item.id;
             const badge =
               item.id === "projects"
-                ? String(dashboard?.projectCount ?? 0)
+                ? String(projectCount)
                 : item.id === "home"
-                  ? `${runningCount}/${totalServices}`
+                  ? `${runningServiceCount}/${totalServiceCount}`
                   : null;
             const showDiagDot =
               item.id === "diagnostics" &&
@@ -167,7 +181,7 @@ export const Sidebar = memo(function Sidebar({
           </div>
           <div className="telemetry-row">
             <span className="telemetry-label">PHP</span>
-            <span className="telemetry-val">{dashboard?.config.activePhpVersion || "—"}</span>
+            <span className="telemetry-val">{activePhpVersion || "—"}</span>
           </div>
         </div>
 
