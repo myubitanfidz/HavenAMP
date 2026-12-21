@@ -729,7 +729,8 @@ func (a *App) PushRootCAToDevice(serial string) ActionResult {
 		return ActionResult{Success: false, Message: err.Error()}
 	}
 	tools := mgr.DetectTools(s.cfg.AndroidSDKPath, s.cfg.ScrcpyPath)
-	if err := mgr.PushRootCA(ctx, tools, device.Serial, caPath); err != nil {
+	fingerprint, err := mgr.PushRootCA(ctx, tools, device.Serial, caPath)
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return ActionResult{
 				Success: false,
@@ -740,7 +741,7 @@ func (a *App) PushRootCAToDevice(serial string) ActionResult {
 	}
 	return ActionResult{
 		Success: true,
-		Message: fmt.Sprintf("Pushed Root CA to %s (%s)", device.Name, drivers.AndroidRootCADevicePath),
-		Data:    drivers.AndroidRootCADevicePath,
+		Message: fmt.Sprintf("Pushed Root CA to %s (%s) — SHA-256: %s", device.Name, drivers.AndroidRootCADevicePath, fingerprint),
+		Data:    fingerprint,
 	}
 }

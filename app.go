@@ -74,6 +74,7 @@ type App struct {
     apkDialogOpen       atomic.Bool
     sqlDialogOpen       atomic.Bool
     lanFirewallBusy     atomic.Bool
+    phpExtBusy          atomic.Bool
     runtimeRoot     string
     trayIconData    []byte
     paths           drivers.RuntimePaths

@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"havenamp/internal/core"
 )
 
 const (
@@ -430,7 +432,7 @@ func LaunchUpdateHelper(scriptPath, manifestPath string, targetPID int) error {
 	}
 
 	cmd := exec.Command(
-		"powershell.exe",
+		core.WindowsPowerShellExe(),
 		"-NoProfile",
 		"-NonInteractive",
 		"-ExecutionPolicy", "Bypass",

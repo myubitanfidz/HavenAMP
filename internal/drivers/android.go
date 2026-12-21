@@ -4,8 +4,12 @@ package drivers
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -17,6 +21,8 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+
+	"havenamp/internal/core"
 )
 
 const (
@@ -1116,22 +1122,121 @@ func (m *AndroidManager) ClearReversePorts(ctx context.Context, tools MobileTool
 	return nil
 }
 
-// PushRootCA pushes the HavenAMP Root CA certificate to /sdcard/Download/havenamp-rootCA.crt.
-func (m *AndroidManager) PushRootCA(ctx context.Context, tools MobileToolStatus, serial string, caPath string) error {
+const maxRootCACertBytes = 64 * 1024
+
+func validateRootCACertFile(caPath string) (string, string, error) {
+	if hasControlChar(caPath) {
+		return "", "", errors.New("Root CA path contains invalid control characters")
+	}
+	s := strings.TrimSpace(caPath)
+	if s == "" {
+		return "", "", errors.New("Root CA path cannot be empty")
+	}
+	if strings.HasPrefix(s, "-") {
+		return "", "", errors.New("Root CA path cannot start with '-'")
+	}
+	if strings.HasPrefix(s, `\\`) || strings.HasPrefix(s, `//`) {
+		return "", "", fmt.Errorf("UNC path is not allowed for Root CA: %s", s)
+	}
+	cleaned := filepath.Clean(s)
+	if strings.HasPrefix(cleaned, "-") {
+		return "", "", errors.New("Root CA path cannot start with '-'")
+	}
+
+	lstatInfo, err := os.Lstat(cleaned)
+	if err != nil {
+		return "", "", fmt.Errorf("stat Root CA path %q: %w", cleaned, err)
+	}
+	if lstatInfo.Mode()&os.ModeSymlink != 0 || core.IsReparsePoint(cleaned, lstatInfo) {
+		return "", "", fmt.Errorf("Root CA path %q must not be a symlink or reparse point", cleaned)
+	}
+	if !lstatInfo.Mode().IsRegular() {
+		return "", "", fmt.Errorf("Root CA path %q is not a regular file", cleaned)
+	}
+	if lstatInfo.Size() > maxRootCACertBytes {
+		return "", "", fmt.Errorf("Root CA file %q exceeds %d bytes", cleaned, maxRootCACertBytes)
+	}
+
+	f, err := os.Open(cleaned)
+	if err != nil {
+		return "", "", fmt.Errorf("open Root CA %q: %w", cleaned, err)
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+
+	fdInfo, err := f.Stat()
+	if err != nil {
+		return "", "", fmt.Errorf("stat open Root CA %q: %w", cleaned, err)
+	}
+	if !fdInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fdInfo) {
+		return "", "", fmt.Errorf("Root CA file %q changed while opening", cleaned)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxRootCACertBytes+1))
+	if err != nil {
+		return "", "", fmt.Errorf("read Root CA %q: %w", cleaned, err)
+	}
+	if len(raw) > maxRootCACertBytes {
+		return "", "", fmt.Errorf("Root CA file %q exceeds %d bytes", cleaned, maxRootCACertBytes)
+	}
+
+	var certBlock *pem.Block
+	rest := raw
+	for len(strings.TrimSpace(string(rest))) > 0 {
+		block, rem := pem.Decode(rest)
+		if block == nil {
+			return "", "", errors.New("Root CA file contains invalid non-PEM data")
+		}
+		if strings.Contains(strings.ToUpper(block.Type), "PRIVATE KEY") {
+			return "", "", errors.New("refusing to push Root CA containing a PRIVATE KEY")
+		}
+		if block.Type != "CERTIFICATE" {
+			return "", "", fmt.Errorf("unexpected PEM block type %q in Root CA file", block.Type)
+		}
+		if certBlock != nil {
+			return "", "", errors.New("Root CA file must contain exactly one CERTIFICATE PEM block")
+		}
+		certBlock = block
+		rest = rem
+	}
+	if certBlock == nil {
+		return "", "", errors.New("Root CA file does not contain a valid CERTIFICATE PEM block")
+	}
+
+	cert, err := x509.ParseCertificate(certBlock.Bytes)
+	if err != nil {
+		return "", "", fmt.Errorf("parse Root CA X.509 certificate: %w", err)
+	}
+	if !cert.IsCA {
+		return "", "", errors.New("certificate is not a CA (IsCA=false)")
+	}
+
+	sum := sha256.Sum256(cert.Raw)
+	parts := make([]string, len(sum))
+	for i, b := range sum {
+		parts[i] = fmt.Sprintf("%02X", b)
+	}
+	return cleaned, strings.Join(parts, ":"), nil
+}
+
+// PushRootCA pushes the HavenAMP Root CA certificate to /sdcard/Download/havenamp-rootCA.crt
+// and returns the certificate's SHA-256 thumbprint.
+func (m *AndroidManager) PushRootCA(ctx context.Context, tools MobileToolStatus, serial string, caPath string) (string, error) {
 	validSerial, err := ValidateADBSerial(serial)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := requireADB(tools); err != nil {
-		return err
+		return "", err
 	}
-	cleaned, err := validateRegularFilePath(caPath, "Root CA path", "", m.stat)
+	cleaned, fingerprint, err := validateRootCACertFile(caPath)
 	if err != nil {
-		return err
+		return "", err
 	}
 	out, err := m.runner().Run(ctx, tools.ADBPath, "-s", validSerial, "push", cleaned, AndroidRootCADevicePath)
 	if err != nil {
-		return wrapADBErr("adb push Root CA", out, err)
+		return "", wrapADBErr("adb push Root CA", out, err)
 	}
-	return nil
+	return fingerprint, nil
 }

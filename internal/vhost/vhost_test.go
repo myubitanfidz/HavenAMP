@@ -5,6 +5,7 @@ import (
     "errors"
     "fmt"
     "os"
+    "os/exec"
     "path/filepath"
     "strings"
     "testing"
@@ -115,6 +116,50 @@ func TestSyncHostsContentMigratesLegacyLiplBlocks(t *testing.T) {
         if !strings.Contains(migrated, want) {
             t.Fatalf("hasil migrasi hosts tidak memuat %q:\n%s", want, migrated)
         }
+    }
+}
+
+func TestSyncHostsFileRejectsReparseAndReportsBackupOnError(t *testing.T) {
+    tmp := t.TempDir()
+    targetDir := filepath.Join(tmp, "target")
+    if err := os.MkdirAll(targetDir, 0o755); err != nil {
+        t.Fatal(err)
+    }
+
+    juncHosts := filepath.Join(tmp, "hosts-junc")
+    if out, err := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", juncHosts, targetDir).CombinedOutput(); err != nil {
+        t.Fatalf("mklink /J hosts failed: %v (%s)", err, string(out))
+    }
+    if err := SyncHostsFile(juncHosts, []string{"app.test"}); err == nil {
+        t.Fatal("expected SyncHostsFile to reject reparse point hostsPath")
+    }
+
+    hostsFile := filepath.Join(tmp, "hosts")
+    if err := os.WriteFile(hostsFile, []byte("127.0.0.1 localhost\r\n"), 0o644); err != nil {
+        t.Fatal(err)
+    }
+    bakJunc := hostsFile + ".havenamp.bak"
+    if out, err := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", bakJunc, targetDir).CombinedOutput(); err != nil {
+        t.Fatalf("mklink /J bak failed: %v (%s)", err, string(out))
+    }
+    if err := SyncHostsFile(hostsFile, []string{"app.test"}); err == nil {
+        t.Fatal("expected SyncHostsFile to reject reparse point backupPath")
+    }
+    _ = os.Remove(bakJunc)
+
+    ptr, err := windows.UTF16PtrFromString(hostsFile)
+    if err != nil {
+        t.Fatal(err)
+    }
+    h, err := windows.CreateFile(ptr, windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+    if err != nil {
+        t.Fatalf("CreateFile lock failed: %v", err)
+    }
+    defer func() { _ = windows.CloseHandle(h) }()
+
+    err = SyncHostsFile(hostsFile, []string{"app.test"})
+    if err == nil || !strings.Contains(err.Error(), ".havenamp.bak") {
+        t.Fatalf("expected write error to include .havenamp.bak path, got: %v", err)
     }
 }
 

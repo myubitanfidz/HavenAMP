@@ -9,6 +9,8 @@ import (
     "sort"
     "strings"
     "time"
+
+    "havenamp/internal/core"
 )
 
 const (
@@ -284,6 +286,23 @@ func deduplicateUnmanagedHostsLine(line string, managedSet map[string]struct{}) 
     return rebuilt, true
 }
 
+func rejectReparseOrNonRegular(path string) error {
+    info, err := os.Lstat(path)
+    if err != nil {
+        if errors.Is(err, os.ErrNotExist) {
+            return nil
+        }
+        return fmt.Errorf("gagal memeriksa %s: %w", path, err)
+    }
+    if info.Mode()&os.ModeSymlink != 0 || core.IsReparsePoint(path, info) {
+        return fmt.Errorf("menolak operasi pada symlink atau reparse point %s", path)
+    }
+    if !info.Mode().IsRegular() {
+        return fmt.Errorf("target %s bukan file reguler", path)
+    }
+    return nil
+}
+
 // SyncHostsFile membaca file hosts, membuat cadangan singkat (.havenamp.bak),
 // melepas atribut read-only bila perlu, lalu menulis ulang dengan mekanisme retry.
 func SyncHostsFile(hostsPath string, domains []string) error {
@@ -291,6 +310,9 @@ func SyncHostsFile(hostsPath string, domains []string) error {
         return errors.New("path file hosts tidak boleh kosong")
     }
     hostsPath = filepath.Clean(hostsPath)
+    if err := rejectReparseOrNonRegular(hostsPath); err != nil {
+        return err
+    }
 
     raw, err := os.ReadFile(hostsPath)
     if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -306,9 +328,16 @@ func SyncHostsFile(hostsPath string, domains []string) error {
         return nil
     }
 
+    backupPath := hostsPath + ".havenamp.bak"
+    if err := rejectReparseOrNonRegular(backupPath); err != nil {
+        return fmt.Errorf("file cadangan hosts tidak aman: %w", err)
+    }
+
+    backupWritten := false
     if len(raw) > 0 {
-        backupPath := hostsPath + ".havenamp.bak"
-        _ = os.WriteFile(backupPath, raw, 0o644)
+        if err := os.WriteFile(backupPath, raw, 0o644); err == nil {
+            backupWritten = true
+        }
     }
 
     var writeErr error
@@ -321,7 +350,10 @@ func SyncHostsFile(hostsPath string, domains []string) error {
         time.Sleep(hostsRetryDelay)
     }
 
-    return fmt.Errorf("gagal menulis file hosts %s setelah %d percobaan: %w", hostsPath, hostsWriteRetries, writeErr)
+    if backupWritten {
+        return fmt.Errorf("gagal menulis file hosts %s setelah %d percobaan (cadangan: %s): %w", hostsPath, hostsWriteRetries, backupPath, writeErr)
+    }
+    return fmt.Errorf("gagal menulis file hosts %s setelah %d percobaan (lokasi cadangan: %s): %w", hostsPath, hostsWriteRetries, backupPath, writeErr)
 }
 
 func sanitizeDomainList(domains []string) ([]string, error) {

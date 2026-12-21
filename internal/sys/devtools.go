@@ -10,6 +10,8 @@ import (
     "path/filepath"
     "strings"
     "syscall"
+
+    "havenamp/internal/core"
 )
 
 const (
@@ -116,12 +118,16 @@ func OpenProjectTerminal(projectPath, phpDir, mysqlBinDir, composerDir string) e
     if err != nil {
         return err
     }
+    if strings.HasPrefix(absPath, "-") {
+        return fmt.Errorf("path proyek tidak valid: %q", absPath)
+    }
 
+    psExe := core.WindowsPowerShellExe()
     var cmd *exec.Cmd
     if wtPath, err := exec.LookPath("wt.exe"); err == nil && strings.TrimSpace(wtPath) != "" {
-        cmd = exec.Command(wtPath, "-d", absPath, "powershell.exe", "-NoExit", "-Command", terminalBannerCmd)
+        cmd = exec.Command(wtPath, "-d", absPath, psExe, "-NoExit", "-Command", terminalBannerCmd)
     } else {
-        cmd = exec.Command("powershell.exe", "-NoExit", "-Command", terminalBannerCmd)
+        cmd = exec.Command(psExe, "-NoExit", "-Command", terminalBannerCmd)
         cmd.Dir = absPath
         cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNewConsoleFlag}
     }

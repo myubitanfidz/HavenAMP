@@ -430,15 +430,11 @@ func TestAppMobileProjectBindingsAndLifecycle(t *testing.T) {
 	if res := app.PushRootCAToDevice("USB123"); res.Success || !strings.Contains(res.Message, "HavenAMP Root CA not found") {
 		t.Fatalf("expected missing CA guidance error, got %+v", res)
 	}
-	caPath := app.sslMgr.RootCertPath()
-	if err := os.MkdirAll(filepath.Dir(caPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(caPath, []byte("PEM"), 0o644); err != nil {
-		t.Fatal(err)
+	if _, err := app.sslMgr.EnsureRootCA(); err != nil {
+		t.Fatalf("EnsureRootCA failed: %v", err)
 	}
 	app.androidMgr.Stat = os.Stat
-	if res := app.PushRootCAToDevice("USB123"); !res.Success || res.Data != drivers.AndroidRootCADevicePath {
+	if res := app.PushRootCAToDevice("USB123"); !res.Success || !strings.Contains(res.Message, drivers.AndroidRootCADevicePath) || !strings.Contains(res.Message, "SHA-256:") || len(strings.Split(res.Data, ":")) != 32 {
 		t.Fatalf("PushRootCAToDevice failed: %+v", res)
 	}
 

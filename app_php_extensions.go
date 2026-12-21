@@ -99,13 +99,11 @@ func (a *App) TogglePHPVersionExtension(phpVersion string, name string, enabled 
 		return ActionResult{Success: false, Message: "Aplikasi sedang ditutup"}
 	}
 
-	if !a.phpExtMu.TryLock() {
+	unlock, ok := a.acquirePHPExtMutationLocks()
+	if !ok {
 		return ActionResult{Success: false, Message: "Operasi ekstensi PHP sedang berjalan; tunggu hingga selesai"}
 	}
-	defer a.phpExtMu.Unlock()
-
-	a.opMu.Lock()
-	defer a.opMu.Unlock()
+	defer unlock()
 
 	if a.quitting.Load() {
 		return ActionResult{Success: false, Message: "Aplikasi sedang ditutup"}

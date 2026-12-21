@@ -5,9 +5,14 @@ package main
 import (
     "bufio"
     "context"
+    "crypto/ecdsa"
+    "crypto/rsa"
+    "crypto/x509"
+    "encoding/pem"
     "errors"
     "flag"
     "fmt"
+    "io"
     "os"
     "os/exec"
     "path/filepath"
@@ -17,19 +22,27 @@ import (
 
     "golang.org/x/sys/windows"
 
+	"havenamp/internal/core"
 	"havenamp/internal/ssl"
 	"havenamp/internal/sys"
 	"havenamp/internal/vhost"
 )
 
 const (
-    createNoWindowFlag uint32 = 0x08000000
-    dnsFlushTimeout           = 5 * time.Second
+    createNoWindowFlag  uint32 = 0x08000000
+    dnsFlushTimeout            = 5 * time.Second
+    maxDomainsFileBytes        = 512 * 1024
+    maxDomainsLines            = 2000
+    maxTrustCertBytes          = 64 * 1024
 )
 
-var isProcessElevated = func() bool {
-    return windows.GetCurrentProcessToken().IsElevated()
-}
+var (
+    isProcessElevated = func() bool {
+        return windows.GetCurrentProcessToken().IsElevated()
+    }
+    trustCAFn   = ssl.TrustCertInWindowsStore
+    untrustCAFn = ssl.UntrustCertInWindowsStore
+)
 
 func main() {
     action := flag.String("action", "sync", "aksi yang dijalankan (sync | trust-ca | untrust-ca | harden-acl)")
@@ -71,13 +84,18 @@ func run(action, domainsFile, hostsFile, certFile, caName, runtimeRoot string, s
         return nil
 
     case "trust-ca":
-        if strings.TrimSpace(certFile) == "" {
-            return errors.New("flag -cert-file wajib diisi untuk aksi trust-ca")
+        validatedCert, err := validateTrustCertPath(certFile)
+        if err != nil {
+            return err
         }
-        return ssl.TrustCertInWindowsStore(certFile)
+        return trustCAFn(validatedCert)
 
     case "untrust-ca":
-        return ssl.UntrustCertInWindowsStore(caName)
+        validatedCA, err := validateUntrustCAName(caName)
+        if err != nil {
+            return err
+        }
+        return untrustCAFn(validatedCA)
 
     case "harden-acl":
         validatedRoot, err := validateHardenACLRuntimeRoot(runtimeRoot)
@@ -133,18 +151,223 @@ func validateHardenACLRuntimeRoot(raw string) (string, error) {
 	return cleaned, nil
 }
 
-func readDomainsFile(path string) ([]string, error) {
-    file, err := os.Open(path)
+func validateTrustCertPath(raw string) (string, error) {
+    trimmed := strings.TrimSpace(raw)
+    if trimmed == "" {
+        return "", errors.New("flag -cert-file wajib diisi untuk aksi trust-ca")
+    }
+    if hasControlChars(trimmed) {
+        return "", errors.New("flag -cert-file mengandung karakter kontrol terlarang")
+    }
+    if strings.HasPrefix(trimmed, `\\`) || strings.HasPrefix(trimmed, `//`) {
+        return "", fmt.Errorf("path jaringan UNC tidak diizinkan untuk trust-ca: %s", trimmed)
+    }
+    if hasRawDotDotSegment(trimmed) {
+        return "", fmt.Errorf("segmen traversal '..' tidak diizinkan untuk trust-ca: %s", trimmed)
+    }
+
+    cleaned := filepath.Clean(trimmed)
+    if !filepath.IsAbs(cleaned) {
+        return "", fmt.Errorf("flag -cert-file harus berupa path absolut: %s", cleaned)
+    }
+    if !strings.EqualFold(filepath.Ext(cleaned), ".crt") {
+        return "", fmt.Errorf("flag -cert-file harus berakhiran .crt: %s", cleaned)
+    }
+    if !strings.EqualFold(filepath.Base(cleaned), "havenamp-root-ca.crt") && !isUnderRuntimeEtcSSL(cleaned) {
+        return "", fmt.Errorf("file sertifikat %s bukan havenamp-root-ca.crt dan tidak berada di bawah runtime\\etc\\ssl", cleaned)
+    }
+
+    lstatInfo, err := os.Lstat(cleaned)
     if err != nil {
-        return nil, fmt.Errorf("gagal membuka file daftar domain %s: %w", path, err)
+        return "", fmt.Errorf("file sertifikat %s tidak dapat diakses: %w", cleaned, err)
+    }
+    if lstatInfo.Mode()&os.ModeSymlink != 0 || core.IsReparsePoint(cleaned, lstatInfo) {
+        return "", fmt.Errorf("menolak trust-ca pada symlink atau reparse point %s", cleaned)
+    }
+    if !lstatInfo.Mode().IsRegular() {
+        return "", fmt.Errorf("target -cert-file %s bukan file reguler", cleaned)
+    }
+    if lstatInfo.Size() > maxTrustCertBytes {
+        return "", fmt.Errorf("ukuran file sertifikat %s melebihi batas %d byte", cleaned, maxTrustCertBytes)
+    }
+
+    f, err := os.Open(cleaned)
+    if err != nil {
+        return "", fmt.Errorf("gagal membuka file sertifikat %s: %w", cleaned, err)
+    }
+    defer func() {
+        _ = f.Close()
+    }()
+
+    fdInfo, err := f.Stat()
+    if err != nil {
+        return "", fmt.Errorf("gagal memeriksa metadata file sertifikat %s: %w", cleaned, err)
+    }
+    if !fdInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fdInfo) {
+        return "", fmt.Errorf("file sertifikat %s berubah saat dibuka", cleaned)
+    }
+
+    rawBytes, err := io.ReadAll(io.LimitReader(f, maxTrustCertBytes+1))
+    if err != nil {
+        return "", fmt.Errorf("gagal membaca file sertifikat %s: %w", cleaned, err)
+    }
+    if len(rawBytes) > maxTrustCertBytes {
+        return "", fmt.Errorf("ukuran file sertifikat %s melebihi batas %d byte", cleaned, maxTrustCertBytes)
+    }
+
+    var certBlock *pem.Block
+    rest := rawBytes
+    for len(strings.TrimSpace(string(rest))) > 0 {
+        block, rem := pem.Decode(rest)
+        if block == nil {
+            return "", errors.New("file sertifikat memuat data non-PEM yang tidak valid")
+        }
+        upperType := strings.ToUpper(block.Type)
+        if strings.Contains(upperType, "PRIVATE KEY") {
+            return "", errors.New("file sertifikat tidak boleh mengandung PRIVATE KEY")
+        }
+        if block.Type != "CERTIFICATE" {
+            return "", fmt.Errorf("blok PEM %q tidak diizinkan untuk trust-ca", block.Type)
+        }
+        if certBlock != nil {
+            return "", errors.New("file sertifikat harus berisi tepat satu blok PEM CERTIFICATE")
+        }
+        certBlock = block
+        rest = rem
+    }
+    if certBlock == nil {
+        return "", errors.New("file sertifikat tidak mengandung blok PEM CERTIFICATE valid")
+    }
+
+    cert, err := x509.ParseCertificate(certBlock.Bytes)
+    if err != nil {
+        return "", fmt.Errorf("sertifikat X.509 tidak valid: %w", err)
+    }
+    if !cert.IsCA {
+        return "", errors.New("sertifikat bukan CA (IsCA=false)")
+    }
+    if !strings.EqualFold(strings.TrimSpace(cert.Subject.CommonName), ssl.DefaultRootCACommonName) {
+        return "", fmt.Errorf("CommonName sertifikat %q bukan milik HavenAMP (%q)", cert.Subject.CommonName, ssl.DefaultRootCACommonName)
+    }
+    if time.Now().After(cert.NotAfter) {
+        return "", fmt.Errorf("sertifikat Root CA sudah kedaluwarsa (%s)", cert.NotAfter.Format(time.RFC3339))
+    }
+
+    switch pub := cert.PublicKey.(type) {
+    case *rsa.PublicKey:
+        if pub.N == nil || pub.N.BitLen() < 2048 {
+            return "", errors.New("kunci RSA Root CA minimal harus 2048 bit")
+        }
+    case *ecdsa.PublicKey:
+        if pub.Curve == nil || pub.Curve.Params().BitSize < 256 {
+            return "", errors.New("kunci ECDSA Root CA minimal harus P-256 (256 bit)")
+        }
+    default:
+        return "", fmt.Errorf("tipe kunci publik Root CA %T tidak didukung (wajib RSA >= 2048 atau ECDSA >= P-256)", cert.PublicKey)
+    }
+
+    return cleaned, nil
+}
+
+func validateUntrustCAName(raw string) (string, error) {
+    trimmed := strings.TrimSpace(raw)
+    if trimmed == "" {
+        return ssl.DefaultRootCACommonName, nil
+    }
+    allowlist := []string{ssl.DefaultRootCACommonName}
+    for _, allowed := range allowlist {
+        if trimmed == allowed {
+            return allowed, nil
+        }
+    }
+    return "", fmt.Errorf("CommonName CA %q tidak ada dalam allowlist resmi HavenAMP", trimmed)
+}
+
+func isUnderRuntimeEtcSSL(cleaned string) bool {
+    sslDir := filepath.Dir(cleaned)
+    if !strings.EqualFold(filepath.Base(sslDir), "ssl") {
+        return false
+    }
+    etcDir := filepath.Dir(sslDir)
+    if !strings.EqualFold(filepath.Base(etcDir), "etc") {
+        return false
+    }
+    runtimeDir := filepath.Dir(etcDir)
+    return strings.EqualFold(filepath.Base(runtimeDir), "runtime")
+}
+
+func hasControlChars(s string) bool {
+    for _, r := range s {
+        if r < 0x20 || r == 0x7f {
+            return true
+        }
+    }
+    return false
+}
+
+func hasRawDotDotSegment(raw string) bool {
+    for _, seg := range strings.FieldsFunc(raw, func(r rune) bool {
+        return r == '\\' || r == '/'
+    }) {
+        if seg == ".." {
+            return true
+        }
+    }
+    return false
+}
+
+func readDomainsFile(path string) ([]string, error) {
+    trimmed := strings.TrimSpace(path)
+    if trimmed == "" {
+        return nil, errors.New("path file daftar domain tidak boleh kosong")
+    }
+    if strings.ContainsRune(trimmed, 0) {
+        return nil, errors.New("path file daftar domain mengandung karakter NUL")
+    }
+    if strings.HasPrefix(trimmed, `\\`) || strings.HasPrefix(trimmed, `//`) {
+        return nil, fmt.Errorf("path jaringan UNC tidak diizinkan untuk file domain: %s", trimmed)
+    }
+
+    cleaned := filepath.Clean(trimmed)
+    lstatInfo, err := os.Lstat(cleaned)
+    if err != nil {
+        return nil, fmt.Errorf("gagal memeriksa file daftar domain %s: %w", cleaned, err)
+    }
+    if lstatInfo.Mode()&os.ModeSymlink != 0 || core.IsReparsePoint(cleaned, lstatInfo) {
+        return nil, fmt.Errorf("menolak membaca file daftar domain berupa symlink atau reparse point: %s", cleaned)
+    }
+    if !lstatInfo.Mode().IsRegular() {
+        return nil, fmt.Errorf("file daftar domain %s bukan file reguler", cleaned)
+    }
+    if lstatInfo.Size() > maxDomainsFileBytes {
+        return nil, fmt.Errorf("ukuran file daftar domain %s melebihi batas %d byte", cleaned, maxDomainsFileBytes)
+    }
+
+    file, err := os.Open(cleaned)
+    if err != nil {
+        return nil, fmt.Errorf("gagal membuka file daftar domain %s: %w", cleaned, err)
     }
     defer func() {
         _ = file.Close()
     }()
 
+    fdInfo, err := file.Stat()
+    if err != nil {
+        return nil, fmt.Errorf("gagal memeriksa metadata file daftar domain %s: %w", cleaned, err)
+    }
+    if !fdInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fdInfo) {
+        return nil, fmt.Errorf("file daftar domain %s berubah saat dibuka", cleaned)
+    }
+
+    lr := &io.LimitedReader{R: file, N: maxDomainsFileBytes + 1}
     domains := make([]string, 0)
-    scanner := bufio.NewScanner(file)
+    lineCount := 0
+    scanner := bufio.NewScanner(lr)
     for scanner.Scan() {
+        lineCount++
+        if lineCount > maxDomainsLines {
+            return nil, fmt.Errorf("jumlah baris file daftar domain %s melebihi batas %d baris", cleaned, maxDomainsLines)
+        }
         line := strings.TrimSpace(scanner.Text())
         if line == "" || strings.HasPrefix(line, "#") {
             continue
@@ -152,7 +375,10 @@ func readDomainsFile(path string) ([]string, error) {
         domains = append(domains, line)
     }
     if err := scanner.Err(); err != nil {
-        return nil, fmt.Errorf("gagal membaca file daftar domain %s: %w", path, err)
+        return nil, fmt.Errorf("gagal membaca file daftar domain %s: %w", cleaned, err)
+    }
+    if lr.N <= 0 {
+        return nil, fmt.Errorf("ukuran file daftar domain %s melebihi batas %d byte", cleaned, maxDomainsFileBytes)
     }
     return domains, nil
 }

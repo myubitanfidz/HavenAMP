@@ -71,10 +71,11 @@ func (a *App) SetPHPExtensionEnabledForVersion(versionID string, name string, en
 		return runtimecontrol.PHPExtensionToggleResult{}, fmt.Errorf("runtimecontrol: nama ekstensi %q tidak valid", name)
 	}
 
-	if !a.phpExtMu.TryLock() {
+	unlock, ok := a.acquirePHPExtMutationLocks()
+	if !ok {
 		return runtimecontrol.PHPExtensionToggleResult{}, errors.New("operasi ekstensi PHP sedang berjalan; tunggu hingga selesai")
 	}
-	defer a.phpExtMu.Unlock()
+	defer unlock()
 
 	s, err := a.snapshot()
 	if err != nil {
@@ -104,10 +105,11 @@ func (a *App) ResetPHPExtensionsToDefault() (runtimecontrol.PHPExtensionsResetRe
 
 // ResetPHPExtensionsToDefaultForVersion mereset ekstensi php.ini untuk versi PHP target ke preset standar dengan auto-rollback.
 func (a *App) ResetPHPExtensionsToDefaultForVersion(versionID string) (runtimecontrol.PHPExtensionsResetResult, error) {
-	if !a.phpExtMu.TryLock() {
+	unlock, ok := a.acquirePHPExtMutationLocks()
+	if !ok {
 		return runtimecontrol.PHPExtensionsResetResult{}, errors.New("operasi ekstensi PHP sedang berjalan; tunggu hingga selesai")
 	}
-	defer a.phpExtMu.Unlock()
+	defer unlock()
 
 	s, err := a.snapshot()
 	if err != nil {
@@ -144,10 +146,11 @@ func (a *App) CopyPHPExtensions(sourceVersionID, targetVersionID string) (runtim
 		return runtimecontrol.PHPExtensionsCopyResult{}, errors.New("versi PHP sumber dan target tidak boleh sama")
 	}
 
-	if !a.phpExtMu.TryLock() {
+	unlock, ok := a.acquirePHPExtMutationLocks()
+	if !ok {
 		return runtimecontrol.PHPExtensionsCopyResult{}, errors.New("operasi ekstensi PHP sedang berjalan; tunggu hingga selesai")
 	}
-	defer a.phpExtMu.Unlock()
+	defer unlock()
 
 	s, err := a.snapshot()
 	if err != nil {
@@ -186,6 +189,23 @@ func (a *App) CopyPHPExtensions(sourceVersionID, targetVersionID string) (runtim
 	res.SourceVersionID = sourceVer.ID
 	res.TargetVersionID = targetVer.ID
 	return res, nil
+}
+
+func (a *App) acquirePHPExtMutationLocks() (func(), bool) {
+	if !a.phpExtBusy.CompareAndSwap(false, true) {
+		return nil, false
+	}
+	a.opMu.Lock()
+	if !a.phpExtMu.TryLock() {
+		a.opMu.Unlock()
+		a.phpExtBusy.Store(false)
+		return nil, false
+	}
+	return func() {
+		a.phpExtMu.Unlock()
+		a.opMu.Unlock()
+		a.phpExtBusy.Store(false)
+	}, true
 }
 
 func isValidPHPVersionSelector(id string) bool {

@@ -4,9 +4,17 @@ package drivers
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"io/fs"
+	"math/big"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -577,11 +585,40 @@ func TestWirelessADBOperations(t *testing.T) {
 	}
 }
 
+func generateTestRootCAPEM(t *testing.T, isCA bool) ([]byte, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "HavenAMP Test Root CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(365 * 24 * time.Hour),
+		IsCA:                  isCA,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, key.Public(), key)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatalf("MarshalECPrivateKey: %v", err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return certPEM, keyPEM
+}
+
 func TestReversePortsAndPushRootCA(t *testing.T) {
 	tools := MobileToolStatus{ADBFound: true, ADBPath: `C:\Sdk\platform-tools\adb.exe`}
 	tmp := t.TempDir()
+	caPEM, _ := generateTestRootCAPEM(t, true)
 	caFile := filepath.Join(tmp, "rootCA.crt")
-	if err := os.WriteFile(caFile, []byte("PEM"), 0o644); err != nil {
+	if err := os.WriteFile(caFile, caPEM, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -641,19 +678,104 @@ func TestReversePortsAndPushRootCA(t *testing.T) {
 	}
 
 	runner.runCalls = nil
-	if err := mgr.PushRootCA(context.Background(), tools, "USB1", caFile); err != nil {
+	fp, err := mgr.PushRootCA(context.Background(), tools, "USB1", caFile)
+	if err != nil {
 		t.Fatalf("PushRootCA failed: %v", err)
+	}
+	if len(strings.Split(fp, ":")) != 32 {
+		t.Fatalf("expected 32-byte colon-separated SHA-256 fingerprint, got %q", fp)
 	}
 	if len(runner.runCalls) != 1 || !reflect.DeepEqual(runner.runCalls[0].args, []string{"-s", "USB1", "push", filepath.Clean(caFile), AndroidRootCADevicePath}) {
 		t.Fatalf("unexpected PushRootCA calls: %+v", runner.runCalls)
 	}
-	if err := mgr.PushRootCA(context.Background(), tools, "USB1", filepath.Join(tmp, "missing.crt")); err == nil {
+	if _, err := mgr.PushRootCA(context.Background(), tools, "USB1", filepath.Join(tmp, "missing.crt")); err == nil {
 		t.Fatal("expected missing CA error")
 	}
-	if err := mgr.PushRootCA(context.Background(), tools, "USB1", "-bad.crt"); err == nil {
+	if _, err := mgr.PushRootCA(context.Background(), tools, "USB1", "-bad.crt"); err == nil {
 		t.Fatal("expected leading dash CA rejected")
 	}
-	if err := mgr.PushRootCA(context.Background(), tools, "USB1", tmp); err == nil {
+	if _, err := mgr.PushRootCA(context.Background(), tools, "USB1", tmp); err == nil {
 		t.Fatal("expected directory CA rejected")
 	}
+}
+
+func TestPushRootCARejectsPrivateKeyAndSymlink(t *testing.T) {
+	tools := MobileToolStatus{ADBFound: true, ADBPath: `C:\Sdk\platform-tools\adb.exe`}
+	runner := &fakeAndroidRunner{}
+	mgr := &AndroidManager{Runner: runner}
+	tmp := t.TempDir()
+
+	caPEM, keyPEM := generateTestRootCAPEM(t, true)
+	leafPEM, _ := generateTestRootCAPEM(t, false)
+
+	validPath := filepath.Join(tmp, "valid-ca.crt")
+	if err := os.WriteFile(validPath, caPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	keyOnlyPath := filepath.Join(tmp, "key-only.crt")
+	if err := os.WriteFile(keyOnlyPath, keyPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bundledPath := filepath.Join(tmp, "bundled.crt")
+	if err := os.WriteFile(bundledPath, append(append([]byte(nil), caPEM...), keyPEM...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	leafPath := filepath.Join(tmp, "leaf.crt")
+	if err := os.WriteFile(leafPath, leafPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badPEMPath := filepath.Join(tmp, "bad.crt")
+	if err := os.WriteFile(badPEMPath, []byte("not-a-pem"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"private key only", keyOnlyPath},
+		{"cert plus private key", bundledPath},
+		{"non-CA leaf cert", leafPath},
+		{"invalid PEM", badPEMPath},
+		{"unc path", `\\127.0.0.1\c$\root.crt`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := mgr.PushRootCA(context.Background(), tools, "USB1", tc.path); err == nil {
+				t.Fatalf("expected PushRootCA to reject %s (%q)", tc.name, tc.path)
+			}
+			if len(runner.runCalls) != 0 {
+				t.Fatalf("adb push must not execute on invalid CA (%s)", tc.name)
+			}
+		})
+	}
+
+	t.Run("reparse junction", func(t *testing.T) {
+		targetDir := filepath.Join(tmp, "realdir")
+		if err := os.MkdirAll(targetDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		juncPath := filepath.Join(tmp, "junc-ca.crt")
+		if out, err := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", juncPath, targetDir).CombinedOutput(); err != nil {
+			t.Fatalf("mklink /J failed: %v (%s)", err, string(out))
+		}
+		if _, err := mgr.PushRootCA(context.Background(), tools, "USB1", juncPath); err == nil {
+			t.Fatal("expected PushRootCA to reject reparse junction")
+		}
+		if len(runner.runCalls) != 0 {
+			t.Fatal("adb push must not execute on reparse junction")
+		}
+	})
+
+	t.Run("symlink", func(t *testing.T) {
+		symPath := filepath.Join(tmp, "sym-ca.crt")
+		if err := os.Symlink(validPath, symPath); err != nil {
+			t.Skipf("file symlink privilege unavailable: %v", err)
+		}
+		if _, err := mgr.PushRootCA(context.Background(), tools, "USB1", symPath); err == nil {
+			t.Fatal("expected PushRootCA to reject symlink")
+		}
+		if len(runner.runCalls) != 0 {
+			t.Fatal("adb push must not execute on symlink")
+		}
+	})
 }

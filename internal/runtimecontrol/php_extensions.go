@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"havenamp/internal/core"
 	"havenamp/internal/sys"
 )
 
@@ -98,6 +99,9 @@ func (m *PHPExtensionManager) SetEnabled(ctx context.Context, name string, enabl
 		return PHPExtensionToggleResult{}, fmt.Errorf("ekstensi %q tidak ditemukan di folder ext/", normalized)
 	}
 
+	if err := validateSafePHPIniPath(m.PHPIniPath, true); err != nil {
+		return PHPExtensionToggleResult{}, err
+	}
 	origBytes, err := os.ReadFile(m.PHPIniPath)
 	if err != nil {
 		return PHPExtensionToggleResult{}, fmt.Errorf("gagal membaca php.ini %s: %w", m.PHPIniPath, err)
@@ -174,6 +178,9 @@ func (m *PHPExtensionManager) ResetToDefault(ctx context.Context) (PHPExtensions
 		return PHPExtensionsResetResult{}, err
 	}
 
+	if err := validateSafePHPIniPath(m.PHPIniPath, true); err != nil {
+		return PHPExtensionsResetResult{}, err
+	}
 	origBytes, err := os.ReadFile(m.PHPIniPath)
 	if err != nil {
 		return PHPExtensionsResetResult{}, fmt.Errorf("gagal membaca php.ini %s: %w", m.PHPIniPath, err)
@@ -285,6 +292,9 @@ func (m *PHPExtensionManager) CopyExtensionsFrom(ctx context.Context, sourceIniP
 		return PHPExtensionsCopyResult{}, errors.New("runtimecontrol: php.ini sumber dan target tidak boleh sama")
 	}
 
+	if err := validateSafePHPIniPath(srcIni, true); err != nil {
+		return PHPExtensionsCopyResult{}, err
+	}
 	srcBytes, err := os.ReadFile(srcIni)
 	if err != nil {
 		return PHPExtensionsCopyResult{}, fmt.Errorf("gagal membaca php.ini sumber %s: %w", srcIni, err)
@@ -303,6 +313,9 @@ func (m *PHPExtensionManager) CopyExtensionsFrom(ctx context.Context, sourceIniP
 		return PHPExtensionsCopyResult{}, err
 	}
 
+	if err := validateSafePHPIniPath(m.PHPIniPath, true); err != nil {
+		return PHPExtensionsCopyResult{}, err
+	}
 	origBytes, err := os.ReadFile(m.PHPIniPath)
 	if err != nil {
 		return PHPExtensionsCopyResult{}, fmt.Errorf("gagal membaca php.ini target %s: %w", m.PHPIniPath, err)
@@ -509,13 +522,57 @@ func parseLoadedModules(output string) map[string]bool {
 	return loaded
 }
 
+func validateSafePHPIniPath(targetPath string, mustExist bool) error {
+	cleaned := filepath.Clean(strings.TrimSpace(targetPath))
+	if cleaned == "" || cleaned == "." {
+		return errors.New("runtimecontrol: path php.ini tidak boleh kosong")
+	}
+	info, err := os.Lstat(cleaned)
+	if err != nil {
+		if !mustExist && errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("gagal memeriksa php.ini %s: %w", cleaned, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || core.IsReparsePoint(cleaned, info) || !info.Mode().IsRegular() {
+		return fmt.Errorf("php.ini %s tidak valid (symlink, reparse point, atau bukan file reguler)", cleaned)
+	}
+	return nil
+}
+
 func writeFileAtomic(targetPath string, data []byte) error {
-	tmpPath := targetPath + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
+	cleaned := filepath.Clean(strings.TrimSpace(targetPath))
+	if err := validateSafePHPIniPath(cleaned, false); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
+	tmpFile, err := os.CreateTemp(filepath.Dir(cleaned), ".php.ini.*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := func() {
 		_ = os.Remove(tmpPath)
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpPath, cleaned); err != nil {
+		cleanup()
 		return err
 	}
 	return nil

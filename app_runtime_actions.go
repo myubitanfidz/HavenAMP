@@ -288,7 +288,7 @@ func (a *App) OpenFolderInExplorer(targetPath string) error {
 		return fmt.Errorf("path %s bukan direktori", absPath)
 	}
 
-	cmd := exec.Command("explorer.exe", absPath)
+	cmd := exec.Command(core.WindowsExe("explorer.exe"), absPath)
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -486,13 +486,11 @@ func (a *App) SwitchPHPVersion(versionName string) error {
 
 // TogglePHPExtension mengaktifkan atau menonaktifkan ekstensi pada php.ini versi aktif.
 func (a *App) TogglePHPExtension(extName string, enabled bool) error {
-	if !a.phpExtMu.TryLock() {
+	unlock, ok := a.acquirePHPExtMutationLocks()
+	if !ok {
 		return errors.New("operasi ekstensi PHP sedang berjalan; tunggu hingga selesai")
 	}
-	defer a.phpExtMu.Unlock()
-
-	a.opMu.Lock()
-	defer a.opMu.Unlock()
+	defer unlock()
 
 	s, err := a.snapshot()
 	if err != nil {
@@ -537,6 +535,9 @@ func (a *App) GetPHPQuickConfig() (sys.PHPQuickConfig, error) {
 func (a *App) UpdatePHPQuickConfig(input sys.PHPQuickConfig) (sys.PHPQuickConfig, error) {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
+
+	a.phpExtMu.Lock()
+	defer a.phpExtMu.Unlock()
 
 	s, err := a.snapshot()
 	if err != nil {

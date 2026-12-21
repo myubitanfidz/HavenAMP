@@ -566,7 +566,7 @@ func killProcessTreeWithTimeout(pid int, timeout time.Duration) error {
     ctx, cancel := context.WithTimeout(context.Background(), timeout)
     defer cancel()
 
-    cmd := newHiddenCommand(ctx, "taskkill", "/PID", strconv.Itoa(pid), "/T", "/F")
+    cmd := newHiddenCommand(ctx, System32Exe("taskkill.exe"), "/PID", strconv.Itoa(pid), "/T", "/F")
     output, err := cmd.CombinedOutput()
     if err == nil {
         return nil

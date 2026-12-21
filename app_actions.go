@@ -1184,12 +1184,15 @@ func defaultLaunchProjectTerminal(projectDir string, prependedPaths []string) er
     if err != nil {
         return fmt.Errorf("jalur folder proyek tidak valid: %w", err)
     }
+    if strings.HasPrefix(absDir, "-") {
+        return fmt.Errorf("jalur folder proyek tidak valid: %q", absDir)
+    }
     info, err := os.Stat(absDir)
     if err != nil || !info.IsDir() {
         return fmt.Errorf("folder proyek tidak ditemukan di %s", absDir)
     }
 
-    shellExe := "powershell.exe"
+    shellExe := core.WindowsPowerShellExe()
     if pwshPath, lookErr := exec.LookPath("pwsh.exe"); lookErr == nil && strings.TrimSpace(pwshPath) != "" {
         shellExe = pwshPath
     }
@@ -1502,7 +1505,7 @@ func openURL(ctx context.Context, url string) error {
         wailsRuntime.BrowserOpenURL(ctx, url)
         return nil
     }
-    cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+    cmd := exec.Command(core.System32Exe("rundll32.exe"), "url.dll,FileProtocolHandler", url)
     if err := cmd.Start(); err != nil {
         return err
     }

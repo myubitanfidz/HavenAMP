@@ -38,6 +38,10 @@ func ReadPHPQuickConfig(iniPath string) (PHPQuickConfig, error) {
         return PHPQuickConfig{}, errors.New("path php.ini tidak boleh kosong")
     }
 
+    if err := validateSafePHPIniPath(iniPath, true); err != nil {
+        return PHPQuickConfig{}, err
+    }
+
     raw, err := os.ReadFile(iniPath)
     if err != nil {
         return PHPQuickConfig{}, fmt.Errorf("gagal membaca php.ini %s: %w", iniPath, err)
@@ -95,6 +99,10 @@ func UpdatePHPQuickConfig(iniPath string, cfg PHPQuickConfig) (PHPQuickConfig, e
     displayVal := "Off"
     if cfg.DisplayErrors {
         displayVal = "On"
+    }
+
+    if err := validateSafePHPIniPath(iniPath, true); err != nil {
+        return PHPQuickConfig{}, err
     }
 
     raw, err := os.ReadFile(iniPath)

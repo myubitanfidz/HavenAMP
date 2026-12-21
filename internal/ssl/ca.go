@@ -24,6 +24,8 @@ import (
 const (
     // RootCACommonName adalah identitas unik sertifikat Root CA lokal milik HavenAMP.
     RootCACommonName = "HavenAMP Local Root CA"
+    // DefaultRootCACommonName adalah alias kanonik untuk RootCACommonName.
+    DefaultRootCACommonName = RootCACommonName
 
     rootCertFilename = "havenamp-root-ca.crt"
     rootKeyFilename  = "havenamp-root-ca.key"
