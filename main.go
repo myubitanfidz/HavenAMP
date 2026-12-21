@@ -16,20 +16,22 @@ import (
 
 const (
     webView2AdditionalBrowserArgsEnv = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
-    lowMemWebView2Args               = "--disable-features=msSmartScreenProtection --renderer-process-limit=1"
+    defaultWebView2Args              = "--disable-features=msSmartScreenProtection,Translate,OptimizationHints"
+    lowMemWebView2Args               = "--disable-features=msSmartScreenProtection,Translate,OptimizationHints --renderer-process-limit=1"
 )
 
 func configureWebView2LaunchArgs(cfg config.AppConfig, getenv func(string) string, setenv func(string, string) error) bool {
-    if !strings.EqualFold(strings.TrimSpace(cfg.MemoryProfile), config.MemoryProfileLow) {
-        return false
-    }
     if getenv == nil || setenv == nil {
         return false
     }
     if strings.TrimSpace(getenv(webView2AdditionalBrowserArgsEnv)) != "" {
         return false
     }
-    return setenv(webView2AdditionalBrowserArgsEnv, lowMemWebView2Args) == nil
+    args := defaultWebView2Args
+    if strings.EqualFold(strings.TrimSpace(cfg.MemoryProfile), config.MemoryProfileLow) {
+        args = lowMemWebView2Args
+    }
+    return setenv(webView2AdditionalBrowserArgsEnv, args) == nil
 }
 
 //go:embed all:frontend/dist

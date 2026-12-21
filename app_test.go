@@ -1029,25 +1029,31 @@ func TestAppBeforeCloseTrimsUIWorkingSetWithCooldown(t *testing.T) {
 }
 
 func TestConfigureWebView2LaunchArgs(t *testing.T) {
-    t.Run("balanced profile does not touch env", func(t *testing.T) {
-        setenvCalled := false
+    t.Run("balanced profile sets safe default flags when env empty", func(t *testing.T) {
+        var gotKey, gotVal string
         cfg := config.DefaultAppConfig()
         cfg.MemoryProfile = config.MemoryProfileBalanced
 
         applied := configureWebView2LaunchArgs(
             cfg,
             func(string) string { return "" },
-            func(string, string) error {
-                setenvCalled = true
+            func(k, v string) error {
+                gotKey, gotVal = k, v
                 return nil
             },
         )
-        if applied || setenvCalled {
-            t.Fatalf("mode balanced tidak boleh mengubah env: applied=%v called=%v", applied, setenvCalled)
+        if !applied {
+            t.Fatal("mode balanced dengan env kosong seharusnya mengatur flag Chromium aman")
+        }
+        if gotKey != webView2AdditionalBrowserArgsEnv || gotVal != defaultWebView2Args {
+            t.Fatalf("env mode balanced tidak sesuai: %s=%q", gotKey, gotVal)
+        }
+        if strings.Contains(gotVal, "--renderer-process-limit=1") {
+            t.Fatalf("mode balanced tidak boleh memaksa --renderer-process-limit=1: %q", gotVal)
         }
     })
 
-    t.Run("low profile sets default flags when env empty", func(t *testing.T) {
+    t.Run("low profile sets low-memory flags when env empty", func(t *testing.T) {
         var gotKey, gotVal string
         cfg := config.DefaultAppConfig()
         cfg.MemoryProfile = config.MemoryProfileLow
@@ -1068,21 +1074,23 @@ func TestConfigureWebView2LaunchArgs(t *testing.T) {
         }
     })
 
-    t.Run("low profile preserves existing user env", func(t *testing.T) {
-        setenvCalled := false
-        cfg := config.DefaultAppConfig()
-        cfg.MemoryProfile = config.MemoryProfileLow
+    t.Run("preserves existing user env on all profiles", func(t *testing.T) {
+        for _, profile := range []string{config.MemoryProfileBalanced, config.MemoryProfileLow} {
+            setenvCalled := false
+            cfg := config.DefaultAppConfig()
+            cfg.MemoryProfile = profile
 
-        applied := configureWebView2LaunchArgs(
-            cfg,
-            func(string) string { return "--renderer-process-limit=2" },
-            func(string, string) error {
-                setenvCalled = true
-                return nil
-            },
-        )
-        if applied || setenvCalled {
-            t.Fatalf("mode low tidak boleh menimpa env kustom pengguna: applied=%v called=%v", applied, setenvCalled)
+            applied := configureWebView2LaunchArgs(
+                cfg,
+                func(string) string { return "--renderer-process-limit=2" },
+                func(string, string) error {
+                    setenvCalled = true
+                    return nil
+                },
+            )
+            if applied || setenvCalled {
+                t.Fatalf("mode %s tidak boleh menimpa env kustom pengguna: applied=%v called=%v", profile, applied, setenvCalled)
+            }
         }
     })
 }
