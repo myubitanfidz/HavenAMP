@@ -645,12 +645,7 @@ func (r *Registry) saveLocked() error {
         return fmt.Errorf("gagal menyusun JSON Registry: %w", err)
     }
 
-    tmpPath := r.filePath + ".tmp"
-    if err := os.WriteFile(tmpPath, payload, 0o644); err != nil {
-        return fmt.Errorf("gagal menulis file sementara Registry: %w", err)
-    }
-    if err := os.Rename(tmpPath, r.filePath); err != nil {
-        _ = os.Remove(tmpPath)
+    if err := core.WriteFileAtomic(r.filePath, payload, 0o644); err != nil {
         return fmt.Errorf("gagal mengganti file Registry secara atomik: %w", err)
     }
     return nil

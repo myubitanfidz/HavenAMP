@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"havenamp/internal/core"
 )
 
 // LaravelEnvParams defines the environment values patched into a Laravel .env file.
@@ -320,16 +322,5 @@ func formatEnvAssignment(key, value string) string {
 }
 
 func writeFileAtomic(targetPath string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
-		return err
-	}
-	tmpPath := targetPath + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
+	return core.WriteFileAtomic(targetPath, data, 0o644)
 }

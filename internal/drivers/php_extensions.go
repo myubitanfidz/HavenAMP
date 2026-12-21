@@ -598,38 +598,7 @@ func readVerifiedRegularFile(path string) ([]byte, error) {
 }
 
 func writeFileAtomic(targetPath string, data []byte) error {
-	tmpFile, err := os.CreateTemp(filepath.Dir(targetPath), "php.ini.*.tmp")
-	if err != nil {
-		return fmt.Errorf("gagal membuat berkas sementara untuk %q: %w", targetPath, err)
-	}
-	tmpPath := tmpFile.Name()
-	cleanup := func() {
-		_ = os.Remove(tmpPath)
-	}
-
-	if _, err := tmpFile.Write(data); err != nil {
-		_ = tmpFile.Close()
-		cleanup()
-		return fmt.Errorf("gagal menulis berkas sementara untuk %q: %w", targetPath, err)
-	}
-	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
-		cleanup()
-		return fmt.Errorf("gagal melakukan sync berkas sementara untuk %q: %w", targetPath, err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		cleanup()
-		return fmt.Errorf("gagal menutup berkas sementara untuk %q: %w", targetPath, err)
-	}
-	if err := os.Chmod(tmpPath, 0o644); err != nil {
-		cleanup()
-		return fmt.Errorf("gagal mengatur izin berkas sementara untuk %q: %w", targetPath, err)
-	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		cleanup()
-		return fmt.Errorf("gagal mengganti berkas %q secara atomik: %w", targetPath, err)
-	}
-	return nil
+	return core.WriteFileAtomic(targetPath, data, 0o644, core.WithRejectSymlink())
 }
 
 func splitIniLines(content string) []string {

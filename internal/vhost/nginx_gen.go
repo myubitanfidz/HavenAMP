@@ -741,13 +741,5 @@ func writeIfChanged(targetPath string, content []byte) (bool, error) {
 }
 
 func writeFileAtomic(targetPath string, content []byte) error {
-    tmpPath := targetPath + ".tmp"
-    if err := os.WriteFile(tmpPath, content, 0o644); err != nil {
-        return err
-    }
-    if err := os.Rename(tmpPath, targetPath); err != nil {
-        _ = os.Remove(tmpPath)
-        return err
-    }
-    return nil
+    return core.WriteFileAtomic(targetPath, content, 0o644)
 }

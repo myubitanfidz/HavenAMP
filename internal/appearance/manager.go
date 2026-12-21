@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"havenamp/internal/core"
 )
 
 const (
@@ -353,12 +355,7 @@ func (m *Manager) saveLocked(s Settings) error {
 	}
 	payload = append(payload, '\n')
 
-	tmpPath := m.configPath + ".tmp"
-	if err := os.WriteFile(tmpPath, payload, 0o600); err != nil {
-		return fmt.Errorf("gagal menulis file sementara konfigurasi tampilan: %w", err)
-	}
-	if err := os.Rename(tmpPath, m.configPath); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := core.WriteFileAtomic(m.configPath, payload, 0o600); err != nil {
 		return fmt.Errorf("gagal menyimpan konfigurasi tampilan secara atomik: %w", err)
 	}
 	m.updateCacheFromStatLocked(s)

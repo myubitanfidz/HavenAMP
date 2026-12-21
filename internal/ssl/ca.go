@@ -18,6 +18,7 @@ import (
     "time"
     "unicode"
 
+    "havenamp/internal/core"
     "havenamp/internal/sys"
 )
 
@@ -439,32 +440,11 @@ func randomSerialNumber() (*big.Int, error) {
 }
 
 func writeFileAtomic(targetPath string, content []byte, perm os.FileMode) error {
-    tmpFile, err := os.CreateTemp(filepath.Dir(targetPath), ".ssl-*.tmp")
-    if err != nil {
-        return err
-    }
-    tmpPath := tmpFile.Name()
-    if _, err := tmpFile.Write(content); err != nil {
-        _ = tmpFile.Close()
-        _ = os.Remove(tmpPath)
-        return err
-    }
-    if err := tmpFile.Close(); err != nil {
-        _ = os.Remove(tmpPath)
-        return err
-    }
-    _ = os.Chmod(tmpPath, perm)
+    var opts []core.AtomicWriteOption
     if perm&0o077 == 0 {
-        if err := sys.RestrictPathACL(tmpPath); err != nil {
-            _ = os.Remove(tmpPath)
-            return fmt.Errorf("gagal mengunci ACL file sensitif %s: %w", targetPath, err)
-        }
+        opts = append(opts, core.WithRestrictACL(sys.RestrictPathACL))
     }
-    if err := os.Rename(tmpPath, targetPath); err != nil {
-        _ = os.Remove(tmpPath)
-        return err
-    }
-    return nil
+    return core.WriteFileAtomic(targetPath, content, perm, opts...)
 }
 
 func fileExists(path string) bool {

@@ -545,37 +545,7 @@ func writeFileAtomic(targetPath string, data []byte) error {
 	if err := validateSafePHPIniPath(cleaned, false); err != nil {
 		return err
 	}
-	tmpFile, err := os.CreateTemp(filepath.Dir(cleaned), ".php.ini.*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmpFile.Name()
-	cleanup := func() {
-		_ = os.Remove(tmpPath)
-	}
-	if _, err := tmpFile.Write(data); err != nil {
-		_ = tmpFile.Close()
-		cleanup()
-		return err
-	}
-	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
-		cleanup()
-		return err
-	}
-	if err := tmpFile.Close(); err != nil {
-		cleanup()
-		return err
-	}
-	if err := os.Chmod(tmpPath, 0o644); err != nil {
-		cleanup()
-		return err
-	}
-	if err := os.Rename(tmpPath, cleaned); err != nil {
-		cleanup()
-		return err
-	}
-	return nil
+	return core.WriteFileAtomic(cleaned, data, 0o644, core.WithRejectSymlink())
 }
 
 func restoreFromBackup(bakPath, targetPath string, fallbackOrig []byte) error {

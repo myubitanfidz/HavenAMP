@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"havenamp/internal/core"
 )
 
 const (
@@ -419,15 +421,7 @@ func validatePharFile(path string) error {
 }
 
 func writeFileAtomic(targetPath string, data []byte) error {
-	tmpPath := targetPath + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
+	return core.WriteFileAtomic(targetPath, data, 0o644)
 }
 
 func emitProgress(cb func(Progress), p Progress) {

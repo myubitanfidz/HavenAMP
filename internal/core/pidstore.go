@@ -5,7 +5,6 @@ import (
     "errors"
     "fmt"
     "os"
-    "path/filepath"
     "sync"
     "time"
 )
@@ -136,43 +135,12 @@ func (s *PIDStore) load() error {
 }
 
 func (s *PIDStore) saveLocked() error {
-    dir := filepath.Dir(s.filePath)
-    if err := os.MkdirAll(dir, 0o755); err != nil {
-        return fmt.Errorf("gagal membuat direktori PIDStore: %w", err)
-    }
-
     payload, err := json.MarshalIndent(pidStoreFile{Processes: s.records}, "", "  ")
     if err != nil {
         return fmt.Errorf("gagal menyusun JSON PIDStore: %w", err)
     }
-
-    tmpFile, err := os.CreateTemp(dir, filepath.Base(s.filePath)+".*.tmp")
-    if err != nil {
-        return fmt.Errorf("gagal membuat file sementara PIDStore: %w", err)
+    if err := WriteFileAtomic(s.filePath, payload, 0o644); err != nil {
+        return fmt.Errorf("gagal mengganti file PIDStore secara atomik: %w", err)
     }
-    tmpPath := tmpFile.Name()
-
-    if _, err := tmpFile.Write(payload); err != nil {
-        _ = tmpFile.Close()
-        _ = os.Remove(tmpPath)
-        return fmt.Errorf("gagal menulis file sementara PIDStore: %w", err)
-    }
-    if err := tmpFile.Close(); err != nil {
-        _ = os.Remove(tmpPath)
-        return fmt.Errorf("gagal menutup file sementara PIDStore: %w", err)
-    }
-
-    var renameErr error
-    const maxRenameAttempts = 5
-    for attempt := 0; attempt < maxRenameAttempts; attempt++ {
-        if renameErr = os.Rename(tmpPath, s.filePath); renameErr == nil {
-            return nil
-        }
-        if attempt < maxRenameAttempts-1 {
-            time.Sleep(time.Duration(attempt+1) * 10 * time.Millisecond)
-        }
-    }
-
-    _ = os.Remove(tmpPath)
-    return fmt.Errorf("gagal mengganti file PIDStore secara atomik: %w", renameErr)
+    return nil
 }
