@@ -290,8 +290,9 @@ export function formatDevicesSummary(state: MobileDevicesState | null): string {
 }
 
 const MAX_BRIDGE_PORTS = 8;
+const MIN_BRIDGE_PORT = 1024;
 
-/** Parses comma- or whitespace-separated TCP ports (1–65535, unique, max 8). */
+/** Parses comma- or whitespace-separated non-privileged TCP ports (1024–65535, unique, max 8). */
 export function parseBridgePortsInput(raw: string): {
   valid: boolean;
   ports: number[];
@@ -303,12 +304,12 @@ export function parseBridgePortsInput(raw: string): {
   }
   const trimmed = input.trim();
   if (!trimmed) {
-    return { valid: false, ports: [], error: "Enter at least one port (1–65535)." };
+    return { valid: false, ports: [], error: "Enter at least one port (1024–65535)." };
   }
 
   const tokens = trimmed.split(/[\s,]+/).filter(Boolean);
   if (tokens.length === 0) {
-    return { valid: false, ports: [], error: "Enter at least one port (1–65535)." };
+    return { valid: false, ports: [], error: "Enter at least one port (1024–65535)." };
   }
 
   const seen = new Set<number>();
@@ -318,12 +319,19 @@ export function parseBridgePortsInput(raw: string): {
       return {
         valid: false,
         ports: [],
-        error: `Invalid port "${token}". Use integers 1–65535 without leading zeros.`,
+        error: `Invalid port "${token}". Use integers 1024–65535 without leading zeros.`,
       };
     }
     const port = Number(token);
     if (port > 65535) {
-      return { valid: false, ports: [], error: `Port ${token} is out of range (1–65535).` };
+      return { valid: false, ports: [], error: `Port ${token} is out of range (1024–65535).` };
+    }
+    if (port < MIN_BRIDGE_PORT) {
+      return {
+        valid: false,
+        ports: [],
+        error: `Port ${port} (< 1024) memerlukan root di Android. Gunakan port 1024–65535 (mis. 8000, 5173) atau LAN sslip.io untuk port 80/443.`,
+      };
     }
     if (seen.has(port)) {
       return { valid: false, ports: [], error: `Duplicate port ${port}.` };

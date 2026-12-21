@@ -32,7 +32,7 @@ export function DevicePortBridgeForm({
   onNotify,
   onActionResult,
 }: DevicePortBridgeFormProps) {
-  const [portsInput, setPortsInput] = useState("80, 443");
+  const [portsInput, setPortsInput] = useState("8000, 5173");
   const [feedback, setFeedback] = useState<InlineFeedback>({ tone: "muted", text: "" });
   const mountedRef = useRef(true);
   const actionInFlightRef = useRef(false);
@@ -128,16 +128,16 @@ export function DevicePortBridgeForm({
         <button
           type="button"
           className="btn btn-xs btn-ghost device-btn"
-          aria-label="Apply default ports 80 and 443"
+          aria-label="Apply default ports 8000 and 5173"
           disabled={isBusy}
-          onClick={() => void handleApply([80, 443])}
+          onClick={() => void handleApply([8000, 5173])}
         >
-          80, 443
+          8000, 5173
         </button>
         <input
           type="text"
           className="input-text mono device-port-bridge-input"
-          placeholder="80, 443, 8000"
+          placeholder="8000, 5173, 3000"
           aria-label={`Reverse bridge ports for ${device.name || device.serial}`}
           value={portsInput}
           disabled={isBusy}
@@ -167,7 +167,7 @@ export function DevicePortBridgeForm({
         }`}
         aria-live="polite"
       >
-        {feedback.text}
+        {feedback.text || "Gunakan port non-privileged >= 1024 (pakai LAN sslip.io untuk port 80/443)."}
       </div>
     </form>
   );

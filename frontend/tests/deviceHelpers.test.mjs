@@ -270,41 +270,44 @@ test("formatDevicesSummary handles null, missing tools, empty, and mixed device 
   );
 });
 
-test("parseBridgePortsInput accepts valid comma/whitespace port lists up to 8 ports", () => {
-  assert.deepEqual(parseBridgePortsInput("80, 443"), {
+test("parseBridgePortsInput accepts valid comma/whitespace non-privileged port lists up to 8 ports", () => {
+  assert.deepEqual(parseBridgePortsInput("8000, 5173"), {
     valid: true,
-    ports: [80, 443],
+    ports: [8000, 5173],
     error: "",
   });
-  assert.deepEqual(parseBridgePortsInput("80 443 8000"), {
+  assert.deepEqual(parseBridgePortsInput("3000 5173 8000"), {
     valid: true,
-    ports: [80, 443, 8000],
+    ports: [3000, 5173, 8000],
     error: "",
   });
-  assert.deepEqual(parseBridgePortsInput("  1, 2,3   4,5, 6, 7, 65535  "), {
+  assert.deepEqual(parseBridgePortsInput("  1024, 2000,3000   4000,5000, 6000, 7000, 65535  "), {
     valid: true,
-    ports: [1, 2, 3, 4, 5, 6, 7, 65535],
+    ports: [1024, 2000, 3000, 4000, 5000, 6000, 7000, 65535],
     error: "",
   });
 });
 
-test("parseBridgePortsInput rejects empty, control chars, invalid tokens, duplicates, out-of-range, and >8 ports", () => {
+test("parseBridgePortsInput rejects empty, privileged (<1024), control chars, invalid tokens, duplicates, out-of-range, and >8 ports", () => {
   const invalidCases = [
     "",
     "   ",
     ", ,",
-    "80\n443",
-    "80\u0000443",
+    "80",
+    "80, 443",
+    "1023",
+    "8000\n5173",
+    "8000\u00005173",
     "0",
     "65536",
     "abc",
-    "-80",
-    "+80",
-    "080",
-    "80.5",
-    "80:443",
-    "80, 443, 80",
-    "1, 2, 3, 4, 5, 6, 7, 8, 9",
+    "-8000",
+    "+8000",
+    "08000",
+    "8000.5",
+    "8000:5173",
+    "8000, 5173, 8000",
+    "1024, 1025, 1026, 1027, 1028, 1029, 1030, 1031, 1032",
   ];
   for (const input of invalidCases) {
     const res = parseBridgePortsInput(input);
@@ -312,6 +315,9 @@ test("parseBridgePortsInput rejects empty, control chars, invalid tokens, duplic
     assert.deepEqual(res.ports, []);
     assert.ok(res.error.length > 0, `expected error for ${JSON.stringify(input)}`);
   }
+  const privRes = parseBridgePortsInput("80, 443");
+  assert.match(privRes.error, /1024/);
+  assert.match(privRes.error, /sslip\.io/i);
 });
 
 test("resolveActiveTargetSerial and formatRunOnDeviceLabel resolve active online device cleanly", () => {
