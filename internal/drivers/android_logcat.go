@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,15 +39,108 @@ var (
 		"usage: pidof",
 		"bad option",
 	}
+	psUnknownOptionSubstrings = []string{
+		"invalid option",
+		"unknown option",
+		"bad option",
+		"bad pid",
+		"usage: ps",
+	}
 	adbTransportErrorSubstrings = []string{
 		"device offline",
-		"not found",
 		"unauthorized",
-		"error:",
-		"closed",
+		"device not found",
+		"no devices/emulators found",
+		"no devices found",
+		"cannot connect to daemon",
+		"daemon still not running",
 		"more than one",
+		"error: closed",
+		"protocol fault",
+		"adb.exe: error:",
+		"adb: error:",
 	}
+	reADBDeviceNotFound = regexp.MustCompile(`(?i)\bdevice\s+['"][^'"]+['"]\s+not\s+found\b`)
 )
+
+func isADBTransportError(s string) bool {
+	if s == "" {
+		return false
+	}
+	return containsAnySubstr(s, adbTransportErrorSubstrings) || reADBDeviceNotFound.MatchString(s)
+}
+
+func isPidofUnavailable(rawOut string, err error) bool {
+	var exitErr *exec.ExitError
+	if err != nil && errors.As(err, &exitErr) && exitErr.ExitCode() == 127 {
+		return true
+	}
+	lower := strings.ToLower(rawOut)
+	if strings.Contains(lower, "pidof") &&
+		(strings.Contains(lower, "not found") ||
+			strings.Contains(lower, "inaccessible") ||
+			strings.Contains(lower, "no such file")) {
+		return true
+	}
+	return false
+}
+
+// ParsePSOutputForApp parses `ps -A` or `ps` output and returns the PID whose NAME column matches appID exactly.
+// Auxiliary processes such as appID:remote or appID:push are ignored so the main app process is selected.
+func ParsePSOutputForApp(raw, appID string) (int, bool) {
+	validAppID, err := ValidateApplicationID(appID)
+	if err != nil {
+		return 0, false
+	}
+	stripped := stripADBDaemonLines(raw)
+	for _, rawLine := range strings.Split(stripped, "\n") {
+		fields := strings.Fields(rawLine)
+		if len(fields) < 2 {
+			continue
+		}
+		if fields[len(fields)-1] != validAppID {
+			continue
+		}
+		// Standard Android ps columns: USER PID ... NAME (fields[1]), or compact PID NAME (fields[0]).
+		for _, candidate := range []string{fields[1], fields[0]} {
+			if isASCIIDigits(candidate) {
+				if pid, convErr := strconv.Atoi(candidate); convErr == nil && pid > 0 {
+					return pid, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func resolveAppPIDViaPS(ctx context.Context, runner AndroidRunner, adbPath, serial, appID string) (int, error) {
+	out, err := runner.Run(ctx, adbPath, "-s", serial, "shell", "ps", "-A")
+	if !isCanceledErr(ctx, err) &&
+		!isADBTransportError(out) &&
+		(err == nil || !isADBTransportError(err.Error())) &&
+		(err != nil || containsAnySubstr(out, psUnknownOptionSubstrings) || strings.TrimSpace(stripADBDaemonLines(out)) == "") {
+		out, err = runner.Run(ctx, adbPath, "-s", serial, "shell", "ps")
+	}
+
+	rawTrimmed := strings.TrimSpace(out)
+	if err != nil {
+		var execErr *exec.Error
+		if isCanceledErr(ctx, err) ||
+			errors.As(err, &execErr) ||
+			isADBTransportError(rawTrimmed) ||
+			isADBTransportError(err.Error()) {
+			return 0, wrapADBErr("adb ps "+appID, rawTrimmed, err)
+		}
+		return 0, wrapADBErr("adb ps "+appID, rawTrimmed, err)
+	}
+	if isADBTransportError(rawTrimmed) {
+		return 0, fmt.Errorf("adb ps %s failed: %s", appID, rawTrimmed)
+	}
+	if pid, ok := ParsePSOutputForApp(out, appID); ok {
+		return pid, nil
+	}
+	return 0, ErrAppNotRunning
+}
 
 // LogcatEntry represents a single parsed and sanitized Android logcat line.
 type LogcatEntry struct {
@@ -170,13 +264,21 @@ func ResolveAppPID(ctx context.Context, runner AndroidRunner, adbPath, serial, a
 
 	rawTrimmed := strings.TrimSpace(out)
 	strippedOut := stripADBDaemonLines(out)
+
+	if !isCanceledErr(ctx, err) &&
+		!isADBTransportError(rawTrimmed) &&
+		(err == nil || !isADBTransportError(err.Error())) &&
+		isPidofUnavailable(rawTrimmed, err) {
+		return resolveAppPIDViaPS(ctx, runner, trimmedADB, validSerial, validAppID)
+	}
+
 	if err != nil {
 		var execErr *exec.Error
 		var exitErr *exec.ExitError
 		if isCanceledErr(ctx, err) ||
 			errors.As(err, &execErr) ||
-			containsAnySubstr(rawTrimmed, adbTransportErrorSubstrings) ||
-			containsAnySubstr(err.Error(), adbTransportErrorSubstrings) {
+			isADBTransportError(rawTrimmed) ||
+			isADBTransportError(err.Error()) {
 			return 0, wrapADBErr("adb pidof "+validAppID, rawTrimmed, err)
 		}
 		// Android toybox/toolbox pidof exits with status 1 and empty output when no matching process exists.
@@ -186,7 +288,7 @@ func ResolveAppPID(ctx context.Context, runner AndroidRunner, adbPath, serial, a
 		return 0, wrapADBErr("adb pidof "+validAppID, rawTrimmed, err)
 	}
 
-	if containsAnySubstr(rawTrimmed, adbTransportErrorSubstrings) {
+	if isADBTransportError(rawTrimmed) {
 		return 0, fmt.Errorf("adb pidof %s failed: %s", validAppID, rawTrimmed)
 	}
 	if strippedOut == "" {

@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"time"
 
@@ -14,11 +15,15 @@ import (
 
 const (
 	logcatPIDResolveTimeout = 8 * time.Second
+	logcatPIDRecheckTimeout = 2 * time.Second
 	logcatStopWaitTimeout   = 3 * time.Second
+	logcatMaxRawCopyBytes   = drivers.LogcatMaxLineBytes + 256
 	logcatAppNotRunningMsg  = "Aplikasi belum berjalan di perangkat. Buka aplikasi terlebih dahulu lalu coba lagi."
 	logcatQuittingMsg       = "Aplikasi sedang ditutup."
 	logcatStartCanceledMsg  = "Operasi mulai logcat dibatalkan."
 )
+
+var logcatCancelWaitTimeout = logcatStopWaitTimeout
 
 // AppLogcatSnapshot represents the on-demand logcat stream state and filtered ring buffer entries.
 type AppLogcatSnapshot struct {
@@ -57,6 +62,53 @@ func emptyLogcatSnapshot(filter, errMsg string) AppLogcatSnapshot {
 		LevelFilter: filter,
 		Entries:     []drivers.LogcatEntry{},
 		Error:       errMsg,
+	}
+}
+
+func waitLogcatStreamWithTimeout(stream drivers.LogcatStream, timeout time.Duration) error {
+	if stream == nil {
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- stream.Wait()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		return context.DeadlineExceeded
+	}
+}
+
+func readClampedLogcatStream(r io.Reader, onLine func(string)) error {
+	reader := bufio.NewReaderSize(r, drivers.LogcatScannerMaxTokenBytes)
+	for {
+		frag, err := reader.ReadSlice('\n')
+		if len(frag) > 0 {
+			copySlice := frag
+			if len(copySlice) > logcatMaxRawCopyBytes {
+				copySlice = copySlice[:logcatMaxRawCopyBytes]
+			}
+			line := string(copySlice)
+			if err == bufio.ErrBufferFull {
+				for err == bufio.ErrBufferFull {
+					_, err = reader.ReadSlice('\n')
+				}
+			}
+			if onLine != nil {
+				onLine(line)
+			}
+		}
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
 	}
 }
 
@@ -282,7 +334,7 @@ func (a *App) StartAppLogcat(serial string, appID string) AppLogcatSnapshot {
 		a.logcatMu.Unlock()
 		startCancel()
 		_ = stream.Close()
-		_ = stream.Wait()
+		_ = waitLogcatStreamWithTimeout(stream, logcatCancelWaitTimeout)
 		return canceledSnapshot()
 	}
 	a.logcatStartCancel = nil
@@ -292,39 +344,36 @@ func (a *App) StartAppLogcat(serial string, appID string) AppLogcatSnapshot {
 	go func() {
 		defer close(session.done)
 		defer startCancel()
-		reader := bufio.NewReaderSize(stream.ReadCloser(), drivers.LogcatScannerMaxTokenBytes)
-		var readErr error
-		for {
-			frag, err := reader.ReadSlice('\n')
-			if len(frag) > 0 {
-				line := string(frag)
-				if err == bufio.ErrBufferFull {
-					for err == bufio.ErrBufferFull {
-						_, err = reader.ReadSlice('\n')
-					}
-				}
-				session.buf.AppendLine(line)
-			}
-			if err == nil {
-				continue
-			}
-			if !errors.Is(err, io.EOF) {
-				readErr = err
-			}
-			break
-		}
+		readErr := readClampedLogcatStream(stream.ReadCloser(), func(line string) {
+			session.buf.AppendLine(line)
+		})
 		_ = stream.Close()
-		waitErr := stream.Wait()
+		waitErr := waitLogcatStreamWithTimeout(stream, logcatCancelWaitTimeout)
 
 		a.logcatMu.Lock()
 		wasStopping := session.stopping
-		session.running = false
+		a.logcatMu.Unlock()
+
+		var finalErr string
 		if !wasStopping {
 			if readErr != nil {
-				session.lastErr = readErr.Error()
+				finalErr = readErr.Error()
 			} else if waitErr != nil {
-				session.lastErr = waitErr.Error()
+				finalErr = waitErr.Error()
+			} else if !a.quitting.Load() {
+				recheckCtx, recheckCancel := context.WithTimeout(a.lifecycleContext(), logcatPIDRecheckTimeout)
+				newPID, recheckErr := mgr.ResolveAppPID(recheckCtx, tools, validSerial, validAppID)
+				recheckCancel()
+				if recheckErr == nil && newPID > 0 && newPID != pid {
+					finalErr = fmt.Sprintf("Aplikasi dimulai ulang dengan PID baru (%d -> %d). Klik Start untuk menyambung ulang.", pid, newPID)
+				}
 			}
+		}
+
+		a.logcatMu.Lock()
+		session.running = false
+		if !session.stopping && finalErr != "" {
+			session.lastErr = finalErr
 		}
 		a.logcatMu.Unlock()
 	}()

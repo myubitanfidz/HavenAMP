@@ -544,3 +544,60 @@ func TestStartADBLogcatStreamValidation(t *testing.T) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
+
+func TestResolveAppPIDFallbackPS(t *testing.T) {
+	const adb = `C:\Sdk\platform-tools\adb.exe`
+	const serial = "USB123"
+	const appID = "com.example.demo"
+
+	t.Run("exit 127 falls back to ps -A and picks exact main process over :remote", func(t *testing.T) {
+		_, exit127 := exitErrorWithCode(t, 127, "")
+		psOut := strings.Join([]string{
+			"USER           PID  PPID     VSZ    RSS WCHAN            ADDR S NAME",
+			"u0_a210       1111   500 1234560  54321 SyS_epoll_wait      0 S com.example.demo:remote",
+			"u0_a210       2222   500 1234560  54321 SyS_epoll_wait      0 S com.example.demo:push",
+			"u0_a210       3333   500 1234560  98765 SyS_epoll_wait      0 S com.example.demo",
+			"u0_a211       4444   500 1234560  11111 SyS_epoll_wait      0 S com.example.demo.other",
+		}, "\n")
+
+		r := &fakeAndroidRunner{
+			runFn: func(ctx context.Context, binary string, args ...string) (string, error) {
+				joined := strings.Join(args, " ")
+				switch {
+				case strings.Contains(joined, "pidof"):
+					return "/system/bin/sh: pidof: inaccessible or not found\n", exit127
+				case joined == "-s USB123 shell ps -A":
+					return psOut, nil
+				}
+				return "", errors.New("unexpected call: " + joined)
+			},
+		}
+
+		pid, err := ResolveAppPID(context.Background(), r, adb, serial, appID)
+		if err != nil || pid != 3333 {
+			t.Fatalf("ResolveAppPID fallback ps -A = (%d, %v), want (3333, nil)", pid, err)
+		}
+	})
+
+	t.Run("ps -A rejected falls back to legacy ps and returns ErrAppNotRunning when only :remote exists", func(t *testing.T) {
+		r := &fakeAndroidRunner{
+			runFn: func(ctx context.Context, binary string, args ...string) (string, error) {
+				joined := strings.Join(args, " ")
+				switch {
+				case strings.Contains(joined, "pidof"):
+					return "sh: pidof: not found\n", errors.New("exit status 127")
+				case joined == "-s USB123 shell ps -A":
+					return "bad pid '-A'\n", errors.New("exit status 1")
+				case joined == "-s USB123 shell ps":
+					return "USER PID PPID VSIZE RSS WCHAN PC NAME\nu0_a210 1111 500 100 50 0 0 com.example.demo:remote\n", nil
+				}
+				return "", errors.New("unexpected call: " + joined)
+			},
+		}
+
+		_, err := ResolveAppPID(context.Background(), r, adb, serial, appID)
+		if !errors.Is(err, ErrAppNotRunning) {
+			t.Fatalf("expected ErrAppNotRunning when only :remote matches, got %v", err)
+		}
+	})
+}

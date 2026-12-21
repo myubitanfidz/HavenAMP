@@ -473,3 +473,106 @@ func TestAppLogcatSupersededStartDoesNotOverwriteNewerSession(t *testing.T) {
 		t.Fatal("expected newer stream closed on stop")
 	}
 }
+
+func TestLogcatReaderClampsOverlongLineBeforeStringAlloc(t *testing.T) {
+	hugeLine := "12-20 08:54:18.100  3333  3333 I Huge: " + strings.Repeat("Z", 128*1024) + "\n"
+	nextLine := "12-20 08:54:18.200  3333  3333 I Next: clean tail\n"
+
+	var received []string
+	if err := readClampedLogcatStream(strings.NewReader(hugeLine+nextLine), func(line string) {
+		received = append(received, line)
+	}); err != nil {
+		t.Fatalf("readClampedLogcatStream failed: %v", err)
+	}
+	if len(received) != 2 {
+		t.Fatalf("expected 2 lines, got %d", len(received))
+	}
+	if len(received[0]) > logcatMaxRawCopyBytes {
+		t.Fatalf("overlong line was not clamped before string alloc: len=%d max=%d", len(received[0]), logcatMaxRawCopyBytes)
+	}
+	if received[1] != nextLine {
+		t.Fatalf("subsequent line after huge drain mismatch: got %q want %q", received[1], nextLine)
+	}
+}
+
+type hangingWaitLogcatStream struct {
+	*fakeLogcatStream
+	releaseWait chan struct{}
+}
+
+func (h *hangingWaitLogcatStream) Wait() error {
+	h.waited.Store(true)
+	<-h.releaseWait
+	return nil
+}
+
+func TestLogcatCancelDoesNotHang(t *testing.T) {
+	origTimeout := logcatCancelWaitTimeout
+	logcatCancelWaitTimeout = 80 * time.Millisecond
+	defer func() { logcatCancelWaitTimeout = origTimeout }()
+
+	app, runner, _ := newTestMobileApp(t)
+	runner.runFn = func(ctx context.Context, binary string, args ...string) (string, error) {
+		return "7777\n", nil
+	}
+
+	releaseWait := make(chan struct{})
+	defer close(releaseWait)
+	hungStream := &hangingWaitLogcatStream{
+		fakeLogcatStream: newFakeLogcatStream(),
+		releaseWait:      releaseWait,
+	}
+
+	app.startLogcatStreamFn = func(ctx context.Context, adbPath, serial string, pid int) (drivers.LogcatStream, error) {
+		// Trigger quitting right before attaching session so cancel path invokes waitLogcatStreamWithTimeout.
+		app.quitting.Store(true)
+		return hungStream, nil
+	}
+
+	start := time.Now()
+	snap := app.StartAppLogcat("USB123", "com.example.hang")
+	elapsed := time.Since(start)
+	if snap.Running {
+		t.Fatalf("expected stopped snapshot on cancel, got %+v", snap)
+	}
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("StartAppLogcat cancel path hung waiting on stream.Wait(): %v", elapsed)
+	}
+	if !hungStream.closed.Load() || !hungStream.waited.Load() {
+		t.Fatalf("expected stream closed and Wait invoked: closed=%v waited=%v", hungStream.closed.Load(), hungStream.waited.Load())
+	}
+}
+
+func TestAppLogcatDetectsPIDRestartOnEOF(t *testing.T) {
+	app, runner, _ := newTestMobileApp(t)
+	var currentPID atomic.Int32
+	currentPID.Store(4100)
+
+	runner.runFn = func(ctx context.Context, binary string, args ...string) (string, error) {
+		return strconv.Itoa(int(currentPID.Load())) + "\n", nil
+	}
+
+	s := newFakeLogcatStream()
+	app.startLogcatStreamFn = func(ctx context.Context, adbPath, serial string, pid int) (drivers.LogcatStream, error) {
+		return s, nil
+	}
+
+	startSnap := app.StartAppLogcat("USB123", "com.example.restarted")
+	if !startSnap.Running || startSnap.PID != 4100 {
+		t.Fatalf("unexpected start snapshot: %+v", startSnap)
+	}
+
+	// Simulate app restart to a new PID followed by normal logcat EOF.
+	currentPID.Store(5200)
+	_ = s.pw.Close()
+
+	waitForCondition(t, 2*time.Second, func() bool {
+		snap := app.GetAppLogcatSnapshot("all")
+		return !snap.Running && strings.Contains(snap.Error, "5200")
+	}, "PID restart message in AppLogcatSnapshot.Error")
+
+	snap := app.GetAppLogcatSnapshot("all")
+	if !strings.Contains(snap.Error, "4100") || !strings.Contains(snap.Error, "5200") {
+		t.Fatalf("expected PID change details in Error, got %q", snap.Error)
+	}
+}
