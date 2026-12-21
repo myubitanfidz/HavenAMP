@@ -1285,14 +1285,27 @@ func (a *App) getDriverLocked(serviceID string) (drivers.ServiceDriver, error) {
 }
 
 func resolveRuntimeRoot() string {
-    if cwd, err := os.Getwd(); err == nil {
+    exePath, _ := os.Executable()
+    cwd, _ := os.Getwd()
+    return resolveRuntimeRootFrom(exePath, cwd)
+}
+
+func resolveRuntimeRootFrom(exePath, cwd string) string {
+    if strings.TrimSpace(exePath) != "" {
+        exeRuntime := filepath.Join(filepath.Dir(exePath), "runtime")
+        if info, statErr := os.Stat(exeRuntime); statErr == nil && info.IsDir() {
+            return exeRuntime
+        }
+    }
+
+    if strings.TrimSpace(cwd) != "" {
         devRuntime := filepath.Join(cwd, "runtime")
         if info, statErr := os.Stat(devRuntime); statErr == nil && info.IsDir() {
             return devRuntime
         }
     }
 
-    if exePath, err := os.Executable(); err == nil {
+    if strings.TrimSpace(exePath) != "" {
         return filepath.Join(filepath.Dir(exePath), "runtime")
     }
 

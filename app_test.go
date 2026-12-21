@@ -3099,3 +3099,189 @@ func TestAppProxyProjectLifecycleGuardsAndRollback(t *testing.T) {
 		t.Fatalf("file vhost proxy seharusnya terhapus setelah RemoveProject")
 	}
 }
+
+func TestResolveRuntimeRootPrefersExeDirOverCWD(t *testing.T) {
+	base := t.TempDir()
+	exeDir := filepath.Join(base, "install")
+	cwdDir := filepath.Join(base, "workspace")
+	exeRuntime := filepath.Join(exeDir, "runtime")
+	cwdRuntime := filepath.Join(cwdDir, "runtime")
+	exePath := filepath.Join(exeDir, "HavenAMP.exe")
+
+	if err := os.MkdirAll(exeRuntime, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cwdRuntime, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both exist -> must prefer <exeDir>\runtime.
+	if got := resolveRuntimeRootFrom(exePath, cwdDir); got != exeRuntime {
+		t.Fatalf("both exist: got %q, want %q", got, exeRuntime)
+	}
+
+	// Only <cwd>\runtime exists (dev go run mode) -> fallback to <cwd>\runtime.
+	missingExePath := filepath.Join(base, "go-build-temp", "HavenAMP.exe")
+	if got := resolveRuntimeRootFrom(missingExePath, cwdDir); got != cwdRuntime {
+		t.Fatalf("only cwd exists: got %q, want %q", got, cwdRuntime)
+	}
+
+	// Neither exists -> default to <exeDir>\runtime.
+	emptyCWD := filepath.Join(base, "empty")
+	wantDefault := filepath.Join(filepath.Dir(missingExePath), "runtime")
+	if got := resolveRuntimeRootFrom(missingExePath, emptyCWD); got != wantDefault {
+		t.Fatalf("neither exists: got %q, want %q", got, wantDefault)
+	}
+
+	// <exeDir>\runtime is a regular file (not dir) while <cwd>\runtime is dir -> fallback to <cwd>\runtime.
+	fileExeDir := filepath.Join(base, "file-exe")
+	if err := os.MkdirAll(fileExeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fileExeDir, "runtime"), []byte("not-a-dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveRuntimeRootFrom(filepath.Join(fileExeDir, "HavenAMP.exe"), cwdDir); got != cwdRuntime {
+		t.Fatalf("exe runtime is file: got %q, want %q", got, cwdRuntime)
+	}
+
+	// Empty exePath and empty cwd -> "runtime".
+	if got := resolveRuntimeRootFrom("", ""); got != "runtime" {
+		t.Fatalf("both empty: got %q, want %q", got, "runtime")
+	}
+}
+
+func TestUpgradeV110PreservesRuntimeState(t *testing.T) {
+	base := t.TempDir()
+	appRoot := filepath.Join(base, "HavenAMP")
+	runtimeRoot := filepath.Join(appRoot, "runtime")
+
+	// Simulate an existing v1.10 installation with 5 sentinel runtime files.
+	v110ConfigJSON := `{
+  "version": "1.0.0",
+  "firstRunCompleted": true,
+  "activeWebServer": "nginx",
+  "activePhpVersion": "php-8.2",
+  "ports": {
+    "http": 8080,
+    "https": 8443,
+    "mysql": 3307,
+    "phpCgiBase": 9001
+  },
+  "phpPoolWorkers": 3,
+  "syncUserPath": true,
+  "minimizeToTray": true
+}
+`
+	sentinels := map[string][]byte{
+		filepath.Join(runtimeRoot, "bin", "php", "php-8.2", "php-cgi.exe"): []byte("MZ-v110-php-cgi-sentinel"),
+		filepath.Join(runtimeRoot, "bin", "nginx", "nginx.exe"):           []byte("MZ-v110-nginx-sentinel"),
+		filepath.Join(runtimeRoot, "bin", "mysql", "bin", "mysqld.exe"):   []byte("MZ-v110-mysqld-sentinel"),
+		filepath.Join(runtimeRoot, "config", "app.json"):                  []byte(v110ConfigJSON),
+		filepath.Join(runtimeRoot, "data", "mysql", "sentinel.ibd"):       {0x00, 0xFE, 0xED, 0xFA, 0xCE, 0x11, 0x00, 0x42, 'v', '1', '1', '0'},
+	}
+	for p, content := range sentinels {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Build a valid core release ZIP containing valid PE stubs for HavenAMP.exe and havenamp-hosts.exe.
+	makePE := func(tag string) []byte {
+		buf := make([]byte, 128)
+		buf[0] = 'M'
+		buf[1] = 'Z'
+		copy(buf[2:], tag)
+		return buf
+	}
+	zipPath := filepath.Join(base, "HavenAMP-v1.13.0-core-windows-amd64.zip")
+	zf, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(zf)
+	for name, data := range map[string][]byte{
+		"HavenAMP.exe":       makePE("havenamp-v1.13.0"),
+		"havenamp-hosts.exe": makePE("havenamp-hosts-v1.13.0"),
+	} {
+		w, err := zw.Create(name)
+		if err != nil {
+			_ = zw.Close()
+			_ = zf.Close()
+			t.Fatal(err)
+		}
+		if _, err := w.Write(data); err != nil {
+			_ = zw.Close()
+			_ = zf.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		_ = zf.Close()
+		t.Fatal(err)
+	}
+	if err := zf.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	workDir := filepath.Join(base, "update-work")
+	pkg, err := updater.StageAndValidateZip(zipPath, workDir, nil)
+	if err != nil {
+		t.Fatalf("StageAndValidateZip failed: %v", err)
+	}
+	if pkg.Kind != updater.PackageKindCore || !pkg.HasCoreExe {
+		t.Fatalf("unexpected staged package: %+v", pkg)
+	}
+
+	applied, err := updater.ApplyRuntimeComponents(pkg, appRoot, runtimeRoot, nil)
+	if err != nil {
+		t.Fatalf("ApplyRuntimeComponents failed: %v", err)
+	}
+	if len(applied) != 0 {
+		t.Fatalf("core archive must not touch runtime components, applied: %v", applied)
+	}
+
+	// Simulate core binary swap into appRoot from pkg.CoreStageDir.
+	for _, coreName := range []string{"HavenAMP.exe", "havenamp-hosts.exe"} {
+		srcBytes, err := os.ReadFile(filepath.Join(pkg.CoreStageDir, coreName))
+		if err != nil {
+			t.Fatalf("read staged %s: %v", coreName, err)
+		}
+		if err := os.WriteFile(filepath.Join(appRoot, coreName), srcBytes, 0o755); err != nil {
+			t.Fatalf("write core %s: %v", coreName, err)
+		}
+	}
+
+	// Verify resolveRuntimeRootFrom still picks <appRoot>\runtime even when launched from another cwd containing a decoy runtime dir.
+	decoyCWD := filepath.Join(base, "decoy-cwd")
+	if err := os.MkdirAll(filepath.Join(decoyCWD, "runtime"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveRuntimeRootFrom(filepath.Join(appRoot, "HavenAMP.exe"), decoyCWD); got != runtimeRoot {
+		t.Fatalf("post-upgrade resolveRuntimeRootFrom = %q, want %q", got, runtimeRoot)
+	}
+
+	// Verify config.Load() preserves custom v1.10 configuration.
+	cfgPath := filepath.Join(runtimeRoot, "config", "app.json")
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load failed: %v", err)
+	}
+	if !loaded.FirstRunCompleted || loaded.ActivePHPVersion != "php-8.2" || loaded.Ports.HTTP != 8080 || loaded.Ports.HTTPS != 8443 || loaded.Ports.MySQL != 3307 || loaded.PHPPoolWorkers != 3 {
+		t.Fatalf("v1.10 config was not preserved: %+v", loaded)
+	}
+
+	// Verify 100% of sentinel runtime files remain byte-for-byte identical.
+	for p, want := range sentinels {
+		got, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("missing sentinel file %s: %v", p, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("sentinel file %s changed after upgrade:\ngot:  %x\nwant: %x", p, got, want)
+		}
+	}
+}

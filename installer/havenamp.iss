@@ -32,6 +32,7 @@ AppSupportURL={#AppURL}/issues
 AppUpdatesURL={#AppURL}/releases
 
 DefaultDirName=C:\HavenAMP
+UsePreviousAppDir=yes
 DisableDirPage=no
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
@@ -95,6 +96,69 @@ Type: files; Name: "{app}\*.log"
 Type: files; Name: "{app}\*.pid"
 
 [Code]
+const
+  HavenAMPUninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E4F2C91-5B3A-4D7E-9A1C-3F6B8D2E4A10}_is1';
+
+var
+  CrossHiveInstallDir: String;
+
+function ReadUninstallAppDir(const RootKey: Integer): String;
+var
+  DirValue: String;
+begin
+  Result := '';
+  if RegQueryStringValue(RootKey, HavenAMPUninstallKey, 'Inno Setup: App Path', DirValue) then
+    Result := Trim(DirValue)
+  else if RegQueryStringValue(RootKey, HavenAMPUninstallKey, 'InstallLocation', DirValue) then
+    Result := Trim(DirValue);
+
+  if Result <> '' then
+    Result := RemoveBackslashUnlessRoot(Result);
+end;
+
+function InitializeSetup(): Boolean;
+var
+  CurrentHive, OppositeHive: Integer;
+  CurrentDir, OppositeDir, ModeLabel, Msg: String;
+begin
+  Result := True;
+  CrossHiveInstallDir := '';
+
+  if IsAdminInstallMode then
+  begin
+    CurrentHive := HKLM;
+    OppositeHive := HKCU;
+    ModeLabel := 'Current User (HKCU)';
+  end
+  else
+  begin
+    CurrentHive := HKCU;
+    OppositeHive := HKLM;
+    ModeLabel := 'All Users / Administrator (HKLM)';
+  end;
+
+  CurrentDir := ReadUninstallAppDir(CurrentHive);
+  OppositeDir := ReadUninstallAppDir(OppositeHive);
+
+  if (CurrentDir = '') and (OppositeDir <> '') then
+  begin
+    CrossHiveInstallDir := OppositeDir;
+    Msg := 'HavenAMP sudah terpasang di mode instalasi berbeda (' + ModeLabel + ') pada lokasi:' + #13#10 +
+      OppositeDir + #13#10#13#10 +
+      'Melanjutkan tanpa mengarah ke folder tersebut dapat membuat instalasi ganda kosong di C:\HavenAMP.' + #13#10 +
+      'Pilih Yes untuk mengarahkan folder tujuan secara otomatis ke lokasi sebelumnya (data runtime\ tetap aman),' + #13#10 +
+      'atau No untuk membatalkan dan menjalankan ulang installer dengan mode elevasi yang sama.';
+    if SuppressibleMsgBox(Msg, mbConfirmation, MB_YESNO, IDYES) = IDNO then
+      Result := False;
+  end;
+end;
+
+procedure InitializeWizard();
+begin
+  if (CrossHiveInstallDir <> '') and (ExpandConstant('{param:DIR|}') = '') then
+    WizardForm.DirEdit.Text := CrossHiveInstallDir;
+end;
+
 function PSQuote(const S: String): String;
 begin
   Result := S;
