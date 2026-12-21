@@ -17,6 +17,7 @@ import type {
 interface NewProjectModalProps {
   open: boolean;
   onClose: () => void;
+  onCreatingChange?: (creating: boolean) => void;
   onCreated: (result: CreateProjectResult) => Promise<void> | void;
   onProxyAdded?: (result: ProjectSyncResult) => Promise<void> | void;
   nginxHttpPort?: number;
@@ -102,6 +103,7 @@ function isOutsideDialog(
 export function NewProjectModal({
   open,
   onClose,
+  onCreatingChange,
   onCreated,
   onProxyAdded,
   nginxHttpPort,
@@ -111,6 +113,9 @@ export function NewProjectModal({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const prevOpenRef = useRef(false);
   const pressedOutsideRef = useRef(false);
+  const ignoreCloseRef = useRef(false);
+  const mountedRef = useRef(true);
+  const creatingRef = useRef(false);
   const logBoxRef = useRef<HTMLDivElement | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const dbInputRef = useRef<HTMLInputElement | null>(null);
@@ -155,6 +160,31 @@ export function NewProjectModal({
   const isProxy = projectType === PROJECT_TYPE_PROXY;
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      onCreatingChange?.(false);
+    };
+  }, [onCreatingChange]);
+
+  useEffect(() => {
+    creatingRef.current = creating;
+    onCreatingChange?.(creating);
+  }, [creating, onCreatingChange]);
+
+  const requestCloseDialog = () => {
+    if (creating) {
+      return;
+    }
+    const dialog = dialogRef.current;
+    if (dialog?.open) {
+      dialog.close();
+      return;
+    }
+    onClose();
+  };
+
+  useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) {
       return;
@@ -186,18 +216,36 @@ export function NewProjectModal({
         void havenampApi
           .GetDefaultProjectsDir()
           .then((dir) => {
-            if (dir) {
+            if (mountedRef.current && dir) {
               setParentDir(dir);
             }
           })
           .catch(() => {});
       }
-    } else if (dialog.open) {
-      dialog.close();
+    } else {
+      if (dialog.open) {
+        ignoreCloseRef.current = true;
+        dialog.close();
+      }
+      if (!creating) {
+        setLogs([]);
+        setProgressMeta(null);
+        setSubmitError(null);
+      }
     }
 
     prevOpenRef.current = open;
-  }, [open]);
+  }, [creating, open]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    return () => {
+      if (dialog?.open) {
+        ignoreCloseRef.current = true;
+        dialog.close();
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if ((!open && !creating) || isProxy) {
@@ -296,7 +344,7 @@ export function NewProjectModal({
 
   const handleCancelClick = async () => {
     if (!creating) {
-      onClose();
+      requestCloseDialog();
       return;
     }
     if (isProxy || canceling) {
@@ -343,6 +391,7 @@ export function NewProjectModal({
         return;
       }
 
+      creatingRef.current = true;
       setCreating(true);
       setCanceling(false);
       setSubmitError(null);
@@ -356,12 +405,20 @@ export function NewProjectModal({
           onNotify("ok", `Proyek reverse proxy ${domain} siap diakses.`);
         }
         await onProxyAdded?.(res);
-        onClose();
+        creatingRef.current = false;
+        setCreating(false);
+        setCanceling(false);
+        if (dialogRef.current?.open) {
+          dialogRef.current.close();
+        } else {
+          onClose();
+        }
       } catch (err) {
         const msg = formatError(err);
         setSubmitError(msg);
         onNotify("err", msg);
       } finally {
+        creatingRef.current = false;
         setCreating(false);
         setCanceling(false);
       }
@@ -383,6 +440,7 @@ export function NewProjectModal({
       return;
     }
 
+    creatingRef.current = true;
     setCreating(true);
     setCanceling(false);
     setSubmitError(null);
@@ -409,13 +467,21 @@ export function NewProjectModal({
       }
 
       await onCreated(res);
-      onClose();
+      creatingRef.current = false;
+      setCreating(false);
+      setCanceling(false);
+      if (dialogRef.current?.open) {
+        dialogRef.current.close();
+      } else {
+        onClose();
+      }
     } catch (err) {
       const msg = formatError(err);
       setSubmitError(msg);
       setLogs((prev) => [...prev, `ERROR: ${msg}`]);
       onNotify("err", msg);
     } finally {
+      creatingRef.current = false;
       setCreating(false);
       setCanceling(false);
     }
@@ -447,10 +513,17 @@ export function NewProjectModal({
         if (dialogRef.current) {
           dialogRef.current.returnValue = "";
         }
-        if (creating) {
+        if (ignoreCloseRef.current) {
+          ignoreCloseRef.current = false;
+          return;
+        }
+        if (creatingRef.current) {
           dialogRef.current?.showModal();
           return;
         }
+        setLogs([]);
+        setProgressMeta(null);
+        setSubmitError(null);
         onClose();
       }}
       onPointerDown={(e) => {
@@ -470,7 +543,7 @@ export function NewProjectModal({
         const wasOutside = pressedOutsideRef.current;
         pressedOutsideRef.current = false;
         if (wasOutside && dialog && isOutsideDialog(e, dialog)) {
-          onClose();
+          requestCloseDialog();
         }
       }}
     >

@@ -32,6 +32,7 @@ export interface AppLogcatTarget {
 
 interface AppLogcatModalProps {
   target: AppLogcatTarget;
+  windowVisible?: boolean;
   onClose: () => void;
   onNotify: (tone: "ok" | "warn" | "err", message: string) => void;
 }
@@ -61,7 +62,12 @@ function createEmptySnapshot(levelFilter: LogcatFilter): AppLogcatSnapshot {
   };
 }
 
-export function AppLogcatModal({ target, onClose, onNotify }: AppLogcatModalProps) {
+export function AppLogcatModal({
+  target,
+  windowVisible = true,
+  onClose,
+  onNotify,
+}: AppLogcatModalProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const outputRef = useRef<HTMLDivElement | null>(null);
   const pressedOutsideRef = useRef(false);
@@ -73,6 +79,8 @@ export function AppLogcatModal({ target, onClose, onNotify }: AppLogcatModalProp
   const activeOrStartingRef = useRef(false);
   const stopSentRef = useRef(false);
   const snapshotRunningRef = useRef(false);
+  const windowVisibleRef = useRef(windowVisible);
+  const pausedByVisibilityRef = useRef(false);
   const pollTimerRef = useRef<number | null>(null);
   const requestSeqRef = useRef(0);
   const startAttemptSeqRef = useRef(0);
@@ -140,9 +148,17 @@ export function AppLogcatModal({ target, onClose, onNotify }: AppLogcatModalProp
     [clearPollTimer]
   );
 
+  const isVisibilityActive = useCallback(() => {
+    return windowVisibleRef.current && (typeof document === "undefined" || !document.hidden);
+  }, []);
+
   const pollOnce = useCallback(async () => {
     pollTimerRef.current = null;
     if (closedRef.current || !mountedRef.current || !snapshotRunningRef.current) {
+      return;
+    }
+    if (!isVisibilityActive()) {
+      pausedByVisibilityRef.current = true;
       return;
     }
     const seq = ++requestSeqRef.current;
@@ -154,7 +170,11 @@ export function AppLogcatModal({ target, onClose, onNotify }: AppLogcatModalProp
       }
       applySnapshot(next);
       if (next.running) {
-        schedulePollRef.current();
+        if (isVisibilityActive()) {
+          schedulePollRef.current();
+        } else {
+          pausedByVisibilityRef.current = true;
+        }
       }
     } catch (err) {
       if (closedRef.current || !mountedRef.current || seq !== requestSeqRef.current) {
@@ -170,21 +190,53 @@ export function AppLogcatModal({ target, onClose, onNotify }: AppLogcatModalProp
         error: message,
       }));
     }
-  }, [applySnapshot, clearPollTimer]);
+  }, [applySnapshot, clearPollTimer, isVisibilityActive]);
 
   const schedulePoll = useCallback(() => {
     clearPollTimer();
     if (closedRef.current || !mountedRef.current || !snapshotRunningRef.current) {
       return;
     }
+    if (!isVisibilityActive()) {
+      pausedByVisibilityRef.current = true;
+      return;
+    }
+    pausedByVisibilityRef.current = false;
     pollTimerRef.current = window.setTimeout(() => {
       void pollOnce();
     }, POLL_INTERVAL_MS);
-  }, [clearPollTimer, pollOnce]);
+  }, [clearPollTimer, isVisibilityActive, pollOnce]);
 
   useEffect(() => {
     schedulePollRef.current = schedulePoll;
   }, [schedulePoll]);
+
+  useEffect(() => {
+    windowVisibleRef.current = windowVisible;
+    const syncVisibilityPolling = () => {
+      if (!isVisibilityActive()) {
+        pausedByVisibilityRef.current = true;
+        clearPollTimer();
+        return;
+      }
+      if (
+        pausedByVisibilityRef.current &&
+        snapshotRunningRef.current &&
+        !closedRef.current &&
+        mountedRef.current
+      ) {
+        pausedByVisibilityRef.current = false;
+        clearPollTimer();
+        void pollOnce();
+      }
+    };
+
+    syncVisibilityPolling();
+    document.addEventListener("visibilitychange", syncVisibilityPolling);
+    return () => {
+      document.removeEventListener("visibilitychange", syncVisibilityPolling);
+    };
+  }, [clearPollTimer, isVisibilityActive, pollOnce, windowVisible]);
 
   const startSession = useCallback(
     async (rawAppId: string) => {

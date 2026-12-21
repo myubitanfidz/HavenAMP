@@ -1,5 +1,5 @@
-import { memo, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { AppLogcatModal, type AppLogcatTarget } from "../components/AppLogcatModal";
+import { Suspense, lazy, memo, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import type { AppLogcatTarget } from "../components/AppLogcatModal";
 import { DevicePortBridgeForm } from "../components/DevicePortBridgeForm";
 import type { ToastTone } from "../components/ToastHost";
 import {
@@ -27,9 +27,14 @@ import {
 import type { MobileDevice, MobileDevicesState } from "../types/havenamp";
 
 interface DevicesViewProps {
+  windowVisible?: boolean;
   onNotify: (tone: ToastTone, message: string) => void;
   onRefreshDashboard: () => Promise<void>;
 }
+
+const AppLogcatModal = lazy(() =>
+  import("../components/AppLogcatModal").then((m) => ({ default: m.AppLogcatModal }))
+);
 
 interface InlineFeedback {
   tone: "ok" | "err" | "muted";
@@ -55,6 +60,7 @@ function notifyActionResult(
 }
 
 export const DevicesView = memo(function DevicesView({
+  windowVisible = true,
   onNotify,
   onRefreshDashboard,
 }: DevicesViewProps) {
@@ -973,12 +979,15 @@ export const DevicesView = memo(function DevicesView({
         </>
       )}
       {logcatTarget && (
-        <AppLogcatModal
-          key={`${logcatTarget.serial}:${logcatTarget.initialAppId ?? ""}`}
-          target={logcatTarget}
-          onClose={() => setLogcatTarget(null)}
-          onNotify={onNotify}
-        />
+        <Suspense fallback={null}>
+          <AppLogcatModal
+            key={`${logcatTarget.serial}:${logcatTarget.initialAppId ?? ""}`}
+            target={logcatTarget}
+            windowVisible={windowVisible}
+            onClose={() => setLogcatTarget(null)}
+            onNotify={onNotify}
+          />
+        </Suspense>
       )}
     </div>
   );

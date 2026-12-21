@@ -17,6 +17,7 @@ interface UpdateModalProps {
   open: boolean;
   currentVersion: string;
   onClose: () => void;
+  onApplyingChange?: (applying: boolean) => void;
   onUpdated: () => Promise<void> | void;
   onNotify: (tone: "ok" | "warn" | "err", message: string) => void;
 }
@@ -139,12 +140,16 @@ export const UpdateModal = memo(function UpdateModal({
   open,
   currentVersion,
   onClose,
+  onApplyingChange,
   onUpdated,
   onNotify,
 }: UpdateModalProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const prevOpenRef = useRef(false);
   const pressedOutsideRef = useRef(false);
+  const ignoreCloseRef = useRef(false);
+  const mountedRef = useRef(true);
+  const applyingRef = useRef(false);
 
   const [checking, setChecking] = useState(false);
   const [applying, setApplying] = useState(false);
@@ -153,11 +158,39 @@ export const UpdateModal = memo(function UpdateModal({
   const [progress, setProgress] = useState<UpdateProgressEvent | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      onApplyingChange?.(false);
+    };
+  }, [onApplyingChange]);
+
+  useEffect(() => {
+    applyingRef.current = applying;
+    onApplyingChange?.(applying);
+  }, [applying, onApplyingChange]);
+
+  const requestCloseDialog = useCallback(() => {
+    if (applying) {
+      return;
+    }
+    const dialog = dialogRef.current;
+    if (dialog?.open) {
+      dialog.close();
+      return;
+    }
+    onClose();
+  }, [applying, onClose]);
+
   const runCheck = useCallback(async () => {
     setChecking(true);
     setError(null);
     try {
       const res = await havenampApi.CheckForUpdates();
+      if (!mountedRef.current) {
+        return;
+      }
       setResult(res);
       const assets = res.assets ?? [];
       setSelectedAssetName((prev) => {
@@ -167,9 +200,14 @@ export const UpdateModal = memo(function UpdateModal({
         return assets.find((a) => a.kind === "core")?.name ?? assets[0]?.name ?? "";
       });
     } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
       setError(formatError(err));
     } finally {
-      setChecking(false);
+      if (mountedRef.current) {
+        setChecking(false);
+      }
     }
   }, []);
 
@@ -187,11 +225,29 @@ export const UpdateModal = memo(function UpdateModal({
         setError(null);
         void runCheck();
       }
-    } else if (dialog.open) {
-      dialog.close();
+    } else {
+      if (dialog.open) {
+        ignoreCloseRef.current = true;
+        dialog.close();
+      }
+      if (!applying) {
+        setResult(null);
+        setProgress(null);
+        setError(null);
+      }
     }
     prevOpenRef.current = open;
-  }, [open, runCheck]);
+  }, [applying, open, runCheck]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    return () => {
+      if (dialog?.open) {
+        ignoreCloseRef.current = true;
+        dialog.close();
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!open && !applying) {
@@ -238,9 +294,10 @@ export const UpdateModal = memo(function UpdateModal({
   const primarySizeBytes = selectedAsset?.size ?? result?.assetSize ?? 0;
 
   const handleApply = async () => {
-    if (!selectedAsset || applying || checking) {
+    if (!selectedAsset || applyingRef.current || checking) {
       return;
     }
+    applyingRef.current = true;
     setApplying(true);
     setError(null);
     setProgress({
@@ -287,13 +344,20 @@ export const UpdateModal = memo(function UpdateModal({
       });
       await onUpdated();
       onNotify("ok", res.message || "Pembaruan berhasil diterapkan.");
-      onClose();
+      applyingRef.current = false;
+      setApplying(false);
+      if (dialogRef.current?.open) {
+        dialogRef.current.close();
+      } else {
+        onClose();
+      }
     } catch (err) {
       const msg = formatError(err);
       setError(msg);
       onNotify("err", msg);
     } finally {
       if (!keepApplying) {
+        applyingRef.current = false;
         setApplying(false);
       }
     }
@@ -331,10 +395,20 @@ export const UpdateModal = memo(function UpdateModal({
         }
       }}
       onClose={() => {
-        if (applying) {
+        if (dialogRef.current) {
+          dialogRef.current.returnValue = "";
+        }
+        if (ignoreCloseRef.current) {
+          ignoreCloseRef.current = false;
+          return;
+        }
+        if (applyingRef.current) {
           dialogRef.current?.showModal();
           return;
         }
+        setResult(null);
+        setProgress(null);
+        setError(null);
         onClose();
       }}
       onPointerDown={(e) => {
@@ -354,7 +428,7 @@ export const UpdateModal = memo(function UpdateModal({
         const wasOutside = pressedOutsideRef.current;
         pressedOutsideRef.current = false;
         if (wasOutside && dialog && isOutsideDialog(e, dialog)) {
-          onClose();
+          requestCloseDialog();
         }
       }}
     >
@@ -476,7 +550,7 @@ export const UpdateModal = memo(function UpdateModal({
             type="button"
             className="btn btn-ghost"
             disabled={applying}
-            onClick={onClose}
+            onClick={requestCloseDialog}
           >
             Tutup
           </button>

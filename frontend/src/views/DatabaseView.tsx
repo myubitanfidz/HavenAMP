@@ -22,6 +22,7 @@ import {
 import type { DatabaseImportStatus, DatabaseInfo, DatabaseOverview } from "../types/havenamp";
 
 interface DatabaseViewProps {
+  windowVisible?: boolean;
   droppedSQLPath: string | null;
   onConsumeSQLDrop: () => void;
   onRefreshDashboard: () => Promise<void>;
@@ -29,7 +30,11 @@ interface DatabaseViewProps {
   onNotify: (tone: "ok" | "warn" | "err", message: string) => void;
 }
 
+const IMPORT_POLL_VISIBLE_MS = 500;
+const IMPORT_POLL_HIDDEN_MS = 2000;
+
 export const DatabaseView = memo(function DatabaseView({
+  windowVisible = true,
   droppedSQLPath,
   onConsumeSQLDrop,
   onRefreshDashboard,
@@ -50,14 +55,17 @@ export const DatabaseView = memo(function DatabaseView({
   const [cancelPending, setCancelPending] = useState(false);
 
   const mountedRef = useRef(true);
+  const windowVisibleRef = useRef(windowVisible);
   const pollTimerRef = useRef<number | null>(null);
   const pollGenRef = useRef(0);
+  const activePollRef = useRef<{ gen: number; notifyOnDone: boolean } | null>(null);
   const importInFlightRef = useRef(false);
 
   const stopImportPolling = useCallback(() => {
     pollGenRef.current += 1;
+    activePollRef.current = null;
     if (pollTimerRef.current !== null) {
-      window.clearInterval(pollTimerRef.current);
+      window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
   }, []);
@@ -101,8 +109,24 @@ export const DatabaseView = memo(function DatabaseView({
 
   const startImportPolling = useCallback(
     (activeGen: number, notifyOnDone: boolean) => {
+      activePollRef.current = { gen: activeGen, notifyOnDone };
       let inFlight = false;
+
+      const scheduleNext = () => {
+        if (!mountedRef.current || pollGenRef.current !== activeGen) {
+          return;
+        }
+        if (pollTimerRef.current !== null) {
+          window.clearTimeout(pollTimerRef.current);
+        }
+        const delayMs = windowVisibleRef.current
+          ? IMPORT_POLL_VISIBLE_MS
+          : IMPORT_POLL_HIDDEN_MS;
+        pollTimerRef.current = window.setTimeout(pollOnce, delayMs);
+      };
+
       const pollOnce = () => {
+        pollTimerRef.current = null;
         if (inFlight || !mountedRef.current || pollGenRef.current !== activeGen) {
           return;
         }
@@ -114,6 +138,7 @@ export const DatabaseView = memo(function DatabaseView({
             }
             if (status.running) {
               setImportStatus(status);
+              scheduleNext();
               return;
             }
             stopImportPolling();
@@ -133,15 +158,30 @@ export const DatabaseView = memo(function DatabaseView({
           })
           .catch(() => {
             // Keep polling active import; transient status read errors resolve on next tick.
+            scheduleNext();
           })
           .finally(() => {
             inFlight = false;
           });
       };
-      pollTimerRef.current = window.setInterval(pollOnce, 500);
+
+      scheduleNext();
     },
     [loadData, onNotify, stopImportPolling]
   );
+
+  useEffect(() => {
+    const prevVisible = windowVisibleRef.current;
+    windowVisibleRef.current = windowVisible;
+    const active = activePollRef.current;
+    if (prevVisible !== windowVisible && active && pollGenRef.current === active.gen) {
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+      startImportPolling(active.gen, active.notifyOnDone);
+    }
+  }, [startImportPolling, windowVisible]);
 
   useEffect(() => {
     mountedRef.current = true;

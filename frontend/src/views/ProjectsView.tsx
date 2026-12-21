@@ -1,5 +1,7 @@
 import {
   type FormEvent,
+  Suspense,
+  lazy,
   memo,
   useCallback,
   useEffect,
@@ -8,43 +10,20 @@ import {
   useRef,
   useState,
 } from "react";
-import { AppLogcatModal, type AppLogcatTarget } from "../components/AppLogcatModal";
+import type { AppLogcatTarget } from "../components/AppLogcatModal";
 import { LANStatusBar } from "../components/LANStatusBar";
-import { type ApkModalState, MobileApkModal } from "../components/MobileApkModal";
-import { NewProjectModal } from "../components/NewProjectModal";
-import { ProjectLANBox } from "../components/ProjectLANBox";
+import type { ApkModalState } from "../components/MobileApkModal";
+import { CloudflareHelpDetails, ProjectCard } from "../components/ProjectCard";
 import {
-  formatDevServerButtonState,
-  formatDevServerErrorSnippet,
-  formatDevServerRuntimeLabel,
-  formatDevServerStatusBadge,
-} from "../lib/devServerHelpers";
-import {
-  formatMobileProjectTypeLabel,
   formatRunOnDeviceLabel,
   resolveActiveOnlineTarget,
   resolveActiveTargetSerial,
 } from "../lib/deviceHelpers";
 import {
-  buildProjectLANUrl,
   countActiveLANProjects,
   countStaleLANProjects,
-  hasProjectLANIPMismatch,
 } from "../lib/lanAccessHelpers";
-import { isPhpOrLaravelProject } from "../lib/mailpitHelpers";
-import { summarizeOutputDrawer } from "../lib/outputPhpExtHelpers";
-import {
-  PHP_VERSION_GLOBAL,
-  formatFastCGIEndpoint,
-  formatPHPVersionLabel,
-  resolveDomainPHPStatus,
-} from "../lib/phpVersionHelpers";
-import {
-  formatProxyBadge,
-  formatProxyUpstream,
-  isProxyProject,
-  validateProxyPort,
-} from "../lib/projectProxyHelpers";
+import { isProxyProject } from "../lib/projectProxyHelpers";
 import {
   cancelProjectMobileBuild,
   formatError,
@@ -85,41 +64,25 @@ import type {
 } from "../types/havenamp";
 import type { PHPVersionsOverview } from "../types/runtimeControl";
 
-function CloudflareHelpDetails() {
-  return (
-    <details className="tunnel-help">
-      <summary className="tunnel-help-summary">? Bantuan &amp; Domain Sendiri</summary>
-      <div className="tunnel-help-body">
-        <ul className="tunnel-help-list">
-          <li>
-            <strong>Cloudflare Quick Tunnel (<span className="mono">trycloudflare.com</span>):</strong>{" "}
-            Gratis tanpa akun atau token, menghasilkan URL HTTPS sementara yang berubah tiap sesi,
-            dan hanya aktif selama laptop menyala serta <span className="mono">HavenAMP</span> + Nginx
-            berjalan.
-          </li>
-          <li>
-            <strong>Jika gagal dibuka perangkat lain:</strong> Tunggu 5–15 detik propagasi DNS
-            awal, aktifkan <em>Secure DNS</em> (Cloudflare <span className="mono">1.1.1.1</span>{" "}
-            atau Google DNS) di browser penerima, atau uji lewat data seluler/tethering; bila
-            Wi-Fi memblokir Cloudflare, beralih ke provider <strong>ngrok</strong>.
-          </li>
-          <li>
-            <strong>Pakai domain sendiri (Cloudflare Zero Trust):</strong> Gunakan akun{" "}
-            <span className="mono">dash.cloudflare.com</span> paket Free + arahkan nameserver
-            domain &rarr; buka{" "}
-            <em>Zero Trust &gt; Networks &gt; Tunnels &gt; Create a tunnel</em> &rarr; jalankan{" "}
-            <code className="mono">cloudflared tunnel run --token &lt;TOKEN&gt;</code> (atau pasang
-            service) &rarr; tambah <em>Public Hostname</em> subdomain ke{" "}
-            <span className="mono">HTTP</span> <code className="mono">127.0.0.1:80</code>{" "}
-            (sesuaikan port HTTP <span className="mono">HavenAMP</span>), lalu isi{" "}
-            <strong>HTTP Host Header</strong> sesuai domain lokal proyek (mis.{" "}
-            <code className="mono">proyek.test</code>) di{" "}
-            <em>Additional application settings &gt; HTTP Settings</em>.
-          </li>
-        </ul>
-      </div>
-    </details>
-  );
+const NewProjectModal = lazy(() =>
+  import("../components/NewProjectModal").then((m) => ({ default: m.NewProjectModal }))
+);
+const MobileApkModal = lazy(() =>
+  import("../components/MobileApkModal").then((m) => ({ default: m.MobileApkModal }))
+);
+const AppLogcatModal = lazy(() =>
+  import("../components/AppLogcatModal").then((m) => ({ default: m.AppLogcatModal }))
+);
+
+function getCardBusyAction(busyKey: string | null, projectId: string): string | null {
+  if (!busyKey) {
+    return null;
+  }
+  const suffix = `-${projectId}`;
+  if (!busyKey.endsWith(suffix)) {
+    return null;
+  }
+  return busyKey.slice(0, -suffix.length);
 }
 
 function validateNgrokToken(raw: string): string | null {
@@ -133,71 +96,8 @@ function validateNgrokToken(raw: string): string | null {
   return null;
 }
 
-interface ProjectOutputDrawerProps {
-  title: string;
-  rawOutput?: string;
-  fallbackError?: string;
-  refreshing: boolean;
-  onRefresh: () => void;
-  onCopy: (text: string) => void;
-  onClose: () => void;
-}
-
-function ProjectOutputDrawer({
-  title,
-  rawOutput,
-  fallbackError,
-  refreshing,
-  onRefresh,
-  onCopy,
-  onClose,
-}: ProjectOutputDrawerProps) {
-  const summary = summarizeOutputDrawer(rawOutput, fallbackError);
-  const lineLabel = `${summary.lineCount} ${summary.lineCount === 1 ? "line" : "lines"}`;
-
-  return (
-    <section className="project-output-drawer" aria-label={title}>
-      <div className="project-output-head">
-        <div className="project-output-title-group">
-          <span className="project-output-title">{title}</span>
-          <span className="pill pill-muted mono tabular project-output-count">{lineLabel}</span>
-        </div>
-        <div className="project-output-actions">
-          <button
-            type="button"
-            className="btn btn-xs btn-ghost"
-            aria-busy={refreshing}
-            onClick={onRefresh}
-          >
-            Refresh
-          </button>
-          <button
-            type="button"
-            className="btn btn-xs btn-ghost"
-            disabled={summary.isEmpty}
-            onClick={() => onCopy(summary.text)}
-          >
-            Copy
-          </button>
-          <button type="button" className="btn btn-xs btn-ghost" onClick={onClose}>
-            Close
-          </button>
-        </div>
-      </div>
-      <div className="project-output-body" tabIndex={0}>
-        {summary.isEmpty ? (
-          <div className="project-output-empty">
-            Belum ada output. Jalankan proses atau klik Refresh untuk memeriksa buffer 4 KB.
-          </div>
-        ) : (
-          <pre className="project-output-pre">{summary.text}</pre>
-        )}
-      </div>
-    </section>
-  );
-}
-
 interface ProjectsViewProps {
+  windowVisible?: boolean;
   projects: Project[];
   sslStatus: SSLStatus | null;
   shareStatus: ShareStatus | null;
@@ -213,6 +113,7 @@ interface ProjectsViewProps {
 }
 
 export const ProjectsView = memo(function ProjectsView({
+  windowVisible = true,
   projects,
   sslStatus,
   shareStatus,
@@ -227,7 +128,7 @@ export const ProjectsView = memo(function ProjectsView({
   onNotify,
 }: ProjectsViewProps) {
   const [newModalOpen, setNewModalOpen] = useState(false);
-  const [newModalMounted, setNewModalMounted] = useState(false);
+  const [newModalCreating, setNewModalCreating] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<ShareDownloadProgress | null>(null);
   const [customDomain, setCustomDomain] = useState("");
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -256,13 +157,11 @@ export const ProjectsView = memo(function ProjectsView({
     http: 80,
     https: 443,
   });
-  const [editingProxyId, setEditingProxyId] = useState<string | null>(null);
-  const [editingProxyPort, setEditingProxyPort] = useState("");
-  const [editingProxyError, setEditingProxyError] = useState<string | null>(null);
-  const editingProxyInputRef = useRef<HTMLInputElement | null>(null);
-  const focusProxyInputAfterBusyRef = useRef(false);
   const ngrokTokenInputRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
+  const isBusyRef = useRef(false);
   const mobileLoadSeqRef = useRef(0);
   const queueLoadSeqRef = useRef(0);
   const queueInFlightCountRef = useRef(0);
@@ -274,13 +173,7 @@ export const ProjectsView = memo(function ProjectsView({
   const projectsLoadSeqRef = useRef(0);
   const ngrokTokenId = useId();
   const isBusy = busyKey !== null;
-
-  useEffect(() => {
-    if (busyKey === null && focusProxyInputAfterBusyRef.current) {
-      focusProxyInputAfterBusyRef.current = false;
-      editingProxyInputRef.current?.focus();
-    }
-  }, [busyKey]);
+  isBusyRef.current = isBusy;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -309,32 +202,6 @@ export const ProjectsView = memo(function ProjectsView({
       cancelled = true;
     };
   }, []);
-
-  const closeProxyPortEditor = useCallback(() => {
-    setEditingProxyId(null);
-    setEditingProxyPort("");
-    setEditingProxyError(null);
-  }, []);
-
-  const handleToggleProxyPortEditor = useCallback(
-    (project: Project) => {
-      if (editingProxyId === project.id) {
-        closeProxyPortEditor();
-        return;
-      }
-      setEditingProxyId(project.id);
-      setEditingProxyPort(
-        typeof project.proxyPort === "number" && project.proxyPort > 0
-          ? String(project.proxyPort)
-          : ""
-      );
-      setEditingProxyError(null);
-      window.requestAnimationFrame(() => {
-        editingProxyInputRef.current?.focus();
-      });
-    },
-    [closeProxyPortEditor, editingProxyId]
-  );
 
   const loadPHPOverview = useCallback(async () => {
     try {
@@ -559,32 +426,40 @@ export const ProjectsView = memo(function ProjectsView({
   );
 
   useEffect(() => {
-    if (!hasRunningOpenDevDrawer) {
+    if (!hasRunningOpenDevDrawer || !windowVisible) {
       return;
     }
+    if (!document.hidden && devServerInFlightCountRef.current === 0) {
+      void loadDevServerStatuses();
+    }
     const timer = window.setInterval(() => {
-      if (!document.hidden && devServerInFlightCountRef.current === 0) {
-        void loadDevServerStatuses();
+      if (!windowVisible || document.hidden || devServerInFlightCountRef.current > 0) {
+        return;
       }
+      void loadDevServerStatuses();
     }, 1500);
     return () => {
       window.clearInterval(timer);
     };
-  }, [hasRunningOpenDevDrawer, loadDevServerStatuses]);
+  }, [hasRunningOpenDevDrawer, windowVisible, loadDevServerStatuses]);
 
   useEffect(() => {
-    if (!hasRunningOpenQueueDrawer) {
+    if (!hasRunningOpenQueueDrawer || !windowVisible) {
       return;
     }
+    if (!document.hidden && queueInFlightCountRef.current === 0) {
+      void loadQueueStatuses();
+    }
     const timer = window.setInterval(() => {
-      if (!document.hidden && queueInFlightCountRef.current === 0) {
-        void loadQueueStatuses();
+      if (!windowVisible || document.hidden || queueInFlightCountRef.current > 0) {
+        return;
       }
+      void loadQueueStatuses();
     }, 1500);
     return () => {
       window.clearInterval(timer);
     };
-  }, [hasRunningOpenQueueDrawer, loadQueueStatuses]);
+  }, [hasRunningOpenQueueDrawer, windowVisible, loadQueueStatuses]);
 
   useEffect(() => {
     if (!sharedLoaded) {
@@ -785,90 +660,110 @@ export const ProjectsView = memo(function ProjectsView({
     setShowNgrokToken(false);
   };
 
-  const handleToggleShare = async (project: Project) => {
-    const activeTunnel = tunnelByProject.get(project.id);
-    setBusyKey(`share-${project.id}`);
-    try {
-      if (activeTunnel) {
-        await havenampApi.StopProjectShare(project.id);
-        onNotify("ok", `Share publik untuk ${project.domain} dihentikan.`);
-      } else {
-        const tunnel = await havenampApi.StartProjectShareWithProvider(project.id, selectedProvider);
-        onNotify("ok", `Proyek ${project.domain} aktif di ${tunnel.publicUrl}`);
-      }
-    } catch (err) {
-      onNotify("err", formatError(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
+  const activeLANCount = useMemo(() => countActiveLANProjects(projects), [projects]);
 
-  const handleSyncFullEnv = async (project: Project) => {
-    setBusyKey(`full-env-${project.id}`);
-    try {
-      const res = await syncProjectFullEnv(project.id);
-      const tone = res.success ? (res.warnings?.length ? "warn" : "ok") : "err";
-      onNotify(tone, res.message);
-    } catch (err) {
-      onNotify("err", formatError(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleOpenProjectTerminal = async (project: Project) => {
-    setBusyKey(`terminal-${project.id}`);
-    try {
-      const res = await openProjectTerminal(project.id);
-      const tone = res.success ? (res.warnings?.length ? "warn" : "ok") : "err";
-      onNotify(tone, res.message);
-    } catch (err) {
-      onNotify("err", formatError(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleToggleQueueWorker = async (project: Project, enabled: boolean) => {
-    setBusyKey(`queue-${project.id}`);
-    try {
-      const res = await toggleProjectQueueWorker(project.id, enabled);
-      await loadQueueStatuses();
-      const tone = res.success ? (res.warnings?.length ? "warn" : "ok") : "err";
-      onNotify(tone, res.message);
-    } catch (err) {
-      await loadQueueStatuses();
-      onNotify("err", formatError(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleToggleDevServer = async (project: Project, enabled: boolean) => {
-    if (isBusy) {
-      return;
-    }
-    setBusyKey(`devserver-${project.id}`);
-    try {
-      const res = await toggleProjectDevServer(project.id, enabled);
-      await loadDevServerStatuses();
-      if (!mountedRef.current) {
-        return;
-      }
-      const tone = res.success ? (res.warnings?.length ? "warn" : "ok") : "err";
-      onNotify(tone, res.message);
-    } catch (err) {
-      await loadDevServerStatuses();
-      if (!mountedRef.current) {
-        return;
-      }
-      onNotify("err", formatError(err));
-    } finally {
-      if (mountedRef.current) {
+  const handleToggleShare = useCallback(
+    async (project: Project) => {
+      const activeTunnel = tunnelByProject.get(project.id);
+      setBusyKey(`share-${project.id}`);
+      try {
+        if (activeTunnel) {
+          await havenampApi.StopProjectShare(project.id);
+          onNotify("ok", `Share publik untuk ${project.domain} dihentikan.`);
+        } else {
+          const tunnel = await havenampApi.StartProjectShareWithProvider(
+            project.id,
+            selectedProvider
+          );
+          onNotify("ok", `Proyek ${project.domain} aktif di ${tunnel.publicUrl}`);
+        }
+      } catch (err) {
+        onNotify("err", formatError(err));
+      } finally {
         setBusyKey(null);
       }
-    }
-  };
+    },
+    [onNotify, selectedProvider, tunnelByProject]
+  );
+
+  const handleSyncFullEnv = useCallback(
+    async (project: Project) => {
+      setBusyKey(`full-env-${project.id}`);
+      try {
+        const res = await syncProjectFullEnv(project.id);
+        const tone = res.success ? (res.warnings?.length ? "warn" : "ok") : "err";
+        onNotify(tone, res.message);
+      } catch (err) {
+        onNotify("err", formatError(err));
+      } finally {
+        setBusyKey(null);
+      }
+    },
+    [onNotify]
+  );
+
+  const handleOpenProjectTerminal = useCallback(
+    async (project: Project) => {
+      setBusyKey(`terminal-${project.id}`);
+      try {
+        const res = await openProjectTerminal(project.id);
+        const tone = res.success ? (res.warnings?.length ? "warn" : "ok") : "err";
+        onNotify(tone, res.message);
+      } catch (err) {
+        onNotify("err", formatError(err));
+      } finally {
+        setBusyKey(null);
+      }
+    },
+    [onNotify]
+  );
+
+  const handleToggleQueueWorker = useCallback(
+    async (project: Project, enabled: boolean) => {
+      setBusyKey(`queue-${project.id}`);
+      try {
+        const res = await toggleProjectQueueWorker(project.id, enabled);
+        await loadQueueStatuses();
+        const tone = res.success ? (res.warnings?.length ? "warn" : "ok") : "err";
+        onNotify(tone, res.message);
+      } catch (err) {
+        await loadQueueStatuses();
+        onNotify("err", formatError(err));
+      } finally {
+        setBusyKey(null);
+      }
+    },
+    [loadQueueStatuses, onNotify]
+  );
+
+  const handleToggleDevServer = useCallback(
+    async (project: Project, enabled: boolean) => {
+      if (isBusyRef.current) {
+        return;
+      }
+      setBusyKey(`devserver-${project.id}`);
+      try {
+        const res = await toggleProjectDevServer(project.id, enabled);
+        await loadDevServerStatuses();
+        if (!mountedRef.current) {
+          return;
+        }
+        const tone = res.success ? (res.warnings?.length ? "warn" : "ok") : "err";
+        onNotify(tone, res.message);
+      } catch (err) {
+        await loadDevServerStatuses();
+        if (!mountedRef.current) {
+          return;
+        }
+        onNotify("err", formatError(err));
+      } finally {
+        if (mountedRef.current) {
+          setBusyKey(null);
+        }
+      }
+    },
+    [loadDevServerStatuses, onNotify]
+  );
 
   const handleStopAllShares = async () => {
     setBusyKey("stop-all-shares");
@@ -882,102 +777,108 @@ export const ProjectsView = memo(function ProjectsView({
     }
   };
 
-  const handleCopyURL = async (url: string) => {
-    try {
-      await navigator.clipboard.writeText(url);
-      onNotify("ok", `URL disalin: ${url}`);
-    } catch {
-      onNotify("warn", `Salin manual URL berikut: ${url}`);
-    }
-  };
+  const handleCopyURL = useCallback(
+    async (url: string) => {
+      try {
+        await navigator.clipboard.writeText(url);
+        onNotify("ok", `URL disalin: ${url}`);
+      } catch {
+        onNotify("warn", `Salin manual URL berikut: ${url}`);
+      }
+    },
+    [onNotify]
+  );
 
-  const handleToggleSSL = async (project: Project) => {
-    setBusyKey(`ssl-${project.id}`);
-    try {
-      const nextEnabled = !project.sslEnabled;
-      const res = await havenampApi.ToggleProjectSSL(project.id, nextEnabled);
-      onProjectsChange(res.projects);
-      const updatedSSL = await havenampApi.GetSSLStatus();
-      onSslStatusChange(updatedSSL);
-      if (project.lanAccess || activeLANCount > 0) {
-        await loadLANState();
-      }
-
-      if (res.warning) {
-        onNotify("warn", res.warning);
-      } else {
-        onNotify(
-          "ok",
-          nextEnabled
-            ? `HTTPS aktif untuk https://${project.domain}`
-            : `HTTPS dinonaktifkan untuk http://${project.domain}`
-        );
-      }
-    } catch (err) {
-      onNotify("err", formatError(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleRelocate = async (project: Project) => {
-    setBusyKey(`relocate-${project.id}`);
-    try {
-      const newFolder = await havenampApi.PickFolderDialog(`Pindahkan Lokasi ${project.domain}`);
-      if (!newFolder) {
-        return;
-      }
-      const res = await havenampApi.RelocateProject(project.id, newFolder);
-      onProjectsChange(res.projects);
-      if (editingProxyId === project.id) {
-        closeProxyPortEditor();
-      }
-      await loadQueueStatuses();
-      onNotify(
-        res.warning ? "warn" : "ok",
-        res.warning || `Lokasi folder ${project.domain} diperbarui.`
-      );
-    } catch (err) {
-      onNotify("err", formatError(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleRemove = async (project: Project) => {
-    setBusyKey(`remove-${project.id}`);
-    try {
-      const res = await havenampApi.RemoveProject(project.id);
-      onProjectsChange(res.projects);
-      if (editingProxyId === project.id) {
-        closeProxyPortEditor();
-      }
-      setOpenOutputDrawers((prev) => {
-        const devKey = `${project.id}:devserver`;
-        const queueKey = `${project.id}:queue`;
-        if (!prev[devKey] && !prev[queueKey]) {
-          return prev;
+  const handleToggleSSL = useCallback(
+    async (project: Project) => {
+      setBusyKey(`ssl-${project.id}`);
+      try {
+        const nextEnabled = !project.sslEnabled;
+        const res = await havenampApi.ToggleProjectSSL(project.id, nextEnabled);
+        onProjectsChange(res.projects);
+        const updatedSSL = await havenampApi.GetSSLStatus();
+        onSslStatusChange(updatedSSL);
+        if (project.lanAccess || activeLANCount > 0) {
+          await loadLANState();
         }
-        const next = { ...prev };
-        delete next[devKey];
-        delete next[queueKey];
-        return next;
-      });
-      await loadQueueStatuses();
-      if (project.lanAccess || activeLANCount > 0) {
-        await loadLANState();
+
+        if (res.warning) {
+          onNotify("warn", res.warning);
+        } else {
+          onNotify(
+            "ok",
+            nextEnabled
+              ? `HTTPS aktif untuk https://${project.domain}`
+              : `HTTPS dinonaktifkan untuk http://${project.domain}`
+          );
+        }
+      } catch (err) {
+        onNotify("err", formatError(err));
+      } finally {
+        setBusyKey(null);
       }
-      await onRefreshDashboard();
-      onNotify(
-        res.warning ? "warn" : "ok",
-        res.warning || `Proyek ${project.domain} dihapus dari daftar.`
-      );
-    } catch (err) {
-      onNotify("err", formatError(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
+    },
+    [activeLANCount, loadLANState, onNotify, onProjectsChange, onSslStatusChange]
+  );
+
+  const handleRelocate = useCallback(
+    async (project: Project) => {
+      setBusyKey(`relocate-${project.id}`);
+      try {
+        const newFolder = await havenampApi.PickFolderDialog(`Pindahkan Lokasi ${project.domain}`);
+        if (!newFolder) {
+          return;
+        }
+        const res = await havenampApi.RelocateProject(project.id, newFolder);
+        onProjectsChange(res.projects);
+        await loadQueueStatuses();
+        onNotify(
+          res.warning ? "warn" : "ok",
+          res.warning || `Lokasi folder ${project.domain} diperbarui.`
+        );
+      } catch (err) {
+        onNotify("err", formatError(err));
+      } finally {
+        setBusyKey(null);
+      }
+    },
+    [loadQueueStatuses, onNotify, onProjectsChange]
+  );
+
+  const handleRemove = useCallback(
+    async (project: Project) => {
+      setBusyKey(`remove-${project.id}`);
+      try {
+        const res = await havenampApi.RemoveProject(project.id);
+        onProjectsChange(res.projects);
+        setOpenOutputDrawers((prev) => {
+          const devKey = `${project.id}:devserver`;
+          const queueKey = `${project.id}:queue`;
+          if (!prev[devKey] && !prev[queueKey]) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[devKey];
+          delete next[queueKey];
+          return next;
+        });
+        await loadQueueStatuses();
+        if (project.lanAccess || activeLANCount > 0) {
+          await loadLANState();
+        }
+        await onRefreshDashboard();
+        onNotify(
+          res.warning ? "warn" : "ok",
+          res.warning || `Proyek ${project.domain} dihapus dari daftar.`
+        );
+      } catch (err) {
+        onNotify("err", formatError(err));
+      } finally {
+        setBusyKey(null);
+      }
+    },
+    [activeLANCount, loadLANState, loadQueueStatuses, onNotify, onProjectsChange, onRefreshDashboard]
+  );
 
   const handleSyncHosts = async () => {
     setBusyKey("sync-hosts");
@@ -997,213 +898,238 @@ export const ProjectsView = memo(function ProjectsView({
     }
   };
 
-  const handleSaveProxyPort = async (e: FormEvent<HTMLFormElement>, project: Project) => {
-    e.preventDefault();
-    if (isBusy) {
-      return;
-    }
-    const validation = validateProxyPort(editingProxyPort, nginxPorts.http, nginxPorts.https);
-    if (validation.port === null) {
-      setEditingProxyError(validation.error);
-      editingProxyInputRef.current?.focus();
-      return;
-    }
-    setBusyKey(`proxy-port-${project.id}`);
-    setEditingProxyError(null);
-    try {
-      const res = await updateProjectProxyPort(project.id, validation.port);
-      if (!mountedRef.current) {
-        return;
+  const handleSaveProxyPort = useCallback(
+    async (project: Project, port: number): Promise<string | null> => {
+      if (isBusyRef.current) {
+        return null;
       }
-      const tone = res.success ? (res.warnings?.length ? "warn" : "ok") : "err";
-      onNotify(tone, res.message);
-      if (res.success) {
-        onProjectsChange(
-          projects.map((p) => (p.id === project.id ? { ...p, proxyPort: validation.port } : p))
-        );
-        closeProxyPortEditor();
-        try {
-          const refreshed = await havenampApi.ListProjects();
-          if (mountedRef.current) {
-            onProjectsChange(refreshed);
-          }
-        } catch (refreshErr) {
-          if (mountedRef.current) {
-            onNotify(
-              "warn",
-              `Port diperbarui, tetapi gagal memuat ulang daftar proyek: ${formatError(refreshErr)}`
-            );
-          }
+      setBusyKey(`proxy-port-${project.id}`);
+      try {
+        const res = await updateProjectProxyPort(project.id, port);
+        if (!mountedRef.current) {
+          return null;
         }
-      } else {
-        setEditingProxyError(res.message);
-        focusProxyInputAfterBusyRef.current = true;
+        const tone = res.success ? (res.warnings?.length ? "warn" : "ok") : "err";
+        onNotify(tone, res.message);
+        if (res.success) {
+          onProjectsChange(
+            projectsRef.current.map((p) => (p.id === project.id ? { ...p, proxyPort: port } : p))
+          );
+          try {
+            const refreshed = await havenampApi.ListProjects();
+            if (mountedRef.current) {
+              onProjectsChange(refreshed);
+            }
+          } catch (refreshErr) {
+            if (mountedRef.current) {
+              onNotify(
+                "warn",
+                `Port diperbarui, tetapi gagal memuat ulang daftar proyek: ${formatError(refreshErr)}`
+              );
+            }
+          }
+          return null;
+        }
+        return res.message;
+      } catch (err) {
+        if (!mountedRef.current) {
+          return null;
+        }
+        const msg = formatError(err);
+        onNotify("err", msg);
+        return msg;
+      } finally {
+        if (mountedRef.current) {
+          setBusyKey(null);
+        }
       }
-    } catch (err) {
-      if (!mountedRef.current) {
-        return;
-      }
-      const msg = formatError(err);
-      setEditingProxyError(msg);
-      onNotify("err", msg);
-      focusProxyInputAfterBusyRef.current = true;
-    } finally {
-      if (mountedRef.current) {
+    },
+    [onNotify, onProjectsChange]
+  );
+
+  const handleChangeProjectPHPVersion = useCallback(
+    async (project: Project, nextVersionId: string) => {
+      setBusyKey(`php-${project.id}`);
+      try {
+        const res = await setDomainPHPVersion(project.id, nextVersionId);
+        onProjectsChange(res.projects);
+        setPhpOverview(res.overview);
+        await loadQueueStatuses();
+        await onRefreshDashboard();
+        onNotify("ok", res.message);
+      } catch (err) {
+        onNotify("err", formatError(err));
+      } finally {
         setBusyKey(null);
       }
-    }
-  };
+    },
+    [loadQueueStatuses, onNotify, onProjectsChange, onRefreshDashboard]
+  );
 
-  const handleChangeProjectPHPVersion = async (project: Project, nextVersionId: string) => {
-    setBusyKey(`php-${project.id}`);
-    try {
-      const res = await setDomainPHPVersion(project.id, nextVersionId);
-      onProjectsChange(res.projects);
-      setPhpOverview(res.overview);
-      await loadQueueStatuses();
-      await onRefreshDashboard();
-      onNotify("ok", res.message);
-    } catch (err) {
-      onNotify("err", formatError(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleRunOnDevice = async (project: Project, mobileInfo: ProjectMobileInfo) => {
-    if (isBusy || !mobileInfo.applicationId || mobileInfo.buildStatus?.running) {
-      return;
-    }
-    const target = resolveActiveOnlineTarget(mobileDevicesState);
-    const serial = target?.serial ?? "";
-    const activeTargetName = target?.name ?? "";
-
-    setBusyKey(`run-mobile-${project.id}`);
-    try {
-      const res = await runProjectOnDevice(project.id, serial);
-      if (!mountedRef.current) {
+  const handleRunOnDevice = useCallback(
+    async (project: Project, mobileInfo: ProjectMobileInfo) => {
+      if (isBusyRef.current || !mobileInfo.applicationId || mobileInfo.buildStatus?.running) {
         return;
       }
-      if (res.status === "launched") {
-        onNotify("ok", res.message || `Launched ${mobileInfo.applicationId}.`);
-      } else if (res.status === "apk_missing") {
-        setApkModal({
-          projectId: project.id,
-          serial: res.serial || serial,
-          deviceName: res.deviceName || activeTargetName || res.serial || serial || "Target Device",
-          applicationId: res.applicationId || mobileInfo.applicationId,
-          projectType: res.projectType || mobileInfo.projectType,
-          detectedApkPath: res.detectedApkPath || mobileInfo.detectedApkPath,
-          busyAction: null,
-          canceling: false,
-          error: "",
-          hint: "",
-        });
-      } else if (res.status === "device_offline") {
-        onNotify("warn", res.message || "Target Android device is offline.");
-      } else {
-        onNotify("err", res.message || "Failed to launch project on device.");
-      }
-    } catch (err) {
-      if (!mountedRef.current) {
-        return;
-      }
-      onNotify("err", formatError(err));
-    } finally {
-      if (mountedRef.current) {
-        setBusyKey(null);
-      }
-    }
-  };
+      const target = resolveActiveOnlineTarget(mobileDevicesState);
+      const serial = target?.serial ?? "";
+      const activeTargetName = target?.name ?? "";
 
-  const handleOpenLogcat = (mobileInfo: ProjectMobileInfo) => {
-    if (!mobileInfo.applicationId) {
-      return;
-    }
-    const target = resolveActiveOnlineTarget(mobileDevicesState);
-    if (!target) {
-      onNotify(
-        "warn",
-        "Tidak ada perangkat Android online. Hubungkan perangkat di menu Devices terlebih dahulu."
-      );
-      return;
-    }
-    setLogcatTarget({
-      serial: target.serial,
-      deviceName: target.name || target.serial,
-      initialAppId: mobileInfo.applicationId,
-      autoStart: true,
-    });
-  };
+      setBusyKey(`run-mobile-${project.id}`);
+      try {
+        const res = await runProjectOnDevice(project.id, serial);
+        if (!mountedRef.current) {
+          return;
+        }
+        if (res.status === "launched") {
+          onNotify("ok", res.message || `Launched ${mobileInfo.applicationId}.`);
+        } else if (res.status === "apk_missing") {
+          setApkModal({
+            projectId: project.id,
+            serial: res.serial || serial,
+            deviceName:
+              res.deviceName || activeTargetName || res.serial || serial || "Target Device",
+            applicationId: res.applicationId || mobileInfo.applicationId,
+            projectType: res.projectType || mobileInfo.projectType,
+            detectedApkPath: res.detectedApkPath || mobileInfo.detectedApkPath,
+            busyAction: null,
+            canceling: false,
+            error: "",
+            hint: "",
+          });
+        } else if (res.status === "device_offline") {
+          onNotify("warn", res.message || "Target Android device is offline.");
+        } else {
+          onNotify("err", res.message || "Failed to launch project on device.");
+        }
+      } catch (err) {
+        if (!mountedRef.current) {
+          return;
+        }
+        onNotify("err", formatError(err));
+      } finally {
+        if (mountedRef.current) {
+          setBusyKey(null);
+        }
+      }
+    },
+    [mobileDevicesState, onNotify]
+  );
 
-  const handleCancelMobileBuild = async (project: Project) => {
-    if (isBusy) {
-      return;
-    }
-    setBusyKey(`cancel-mobile-${project.id}`);
-    try {
-      const res = await cancelProjectMobileBuild(project.id);
-      if (!mountedRef.current) {
+  const handleOpenLogcat = useCallback(
+    (mobileInfo: ProjectMobileInfo) => {
+      if (!mobileInfo.applicationId) {
         return;
       }
-      onNotify(
-        res.success ? (res.warnings?.length ? "warn" : "ok") : "err",
-        res.message || (res.success ? "Build cancellation requested." : "Failed to cancel build.")
-      );
-      await loadMobileInfos();
-    } catch (err) {
-      if (!mountedRef.current) {
+      const target = resolveActiveOnlineTarget(mobileDevicesState);
+      if (!target) {
+        onNotify(
+          "warn",
+          "Tidak ada perangkat Android online. Hubungkan perangkat di menu Devices terlebih dahulu."
+        );
         return;
       }
-      onNotify("err", formatError(err));
-    } finally {
-      if (mountedRef.current) {
-        setBusyKey(null);
-      }
-    }
-  };
+      setLogcatTarget({
+        serial: target.serial,
+        deviceName: target.name || target.serial,
+        initialAppId: mobileInfo.applicationId,
+        autoStart: true,
+      });
+    },
+    [mobileDevicesState, onNotify]
+  );
 
-  const runLANAction = async (key: string, action: () => Promise<ActionResult>) => {
-    if (isBusy) {
-      return;
-    }
-    setBusyKey(key);
-    try {
-      const res = await action();
-      const listError = mountedRef.current ? await refreshProjectsAndLANState() : null;
-      if (!mountedRef.current) {
+  const handleCancelMobileBuild = useCallback(
+    async (project: Project) => {
+      if (isBusyRef.current) {
         return;
       }
-      const tone = res.success ? (res.warnings?.length ? "warn" : "ok") : "err";
-      onNotify(tone, res.message);
-      if (listError) {
-        onNotify("warn", `Gagal memuat ulang daftar proyek: ${listError}`);
+      setBusyKey(`cancel-mobile-${project.id}`);
+      try {
+        const res = await cancelProjectMobileBuild(project.id);
+        if (!mountedRef.current) {
+          return;
+        }
+        onNotify(
+          res.success ? (res.warnings?.length ? "warn" : "ok") : "err",
+          res.message ||
+            (res.success ? "Build cancellation requested." : "Failed to cancel build.")
+        );
+        await loadMobileInfos();
+      } catch (err) {
+        if (!mountedRef.current) {
+          return;
+        }
+        onNotify("err", formatError(err));
+      } finally {
+        if (mountedRef.current) {
+          setBusyKey(null);
+        }
       }
-    } catch (err) {
-      const listError = mountedRef.current ? await refreshProjectsAndLANState() : null;
-      if (!mountedRef.current) {
-        return;
-      }
-      onNotify("err", formatError(err));
-      if (listError) {
-        onNotify("warn", `Gagal memuat ulang daftar proyek: ${listError}`);
-      }
-    } finally {
-      if (mountedRef.current) {
-        setBusyKey(null);
-      }
-    }
-  };
+    },
+    [loadMobileInfos, onNotify]
+  );
 
-  const activeLANCount = useMemo(() => countActiveLANProjects(projects), [projects]);
+  const runLANAction = useCallback(
+    async (key: string, action: () => Promise<ActionResult>) => {
+      if (isBusyRef.current) {
+        return;
+      }
+      setBusyKey(key);
+      try {
+        const res = await action();
+        const listError = mountedRef.current ? await refreshProjectsAndLANState() : null;
+        if (!mountedRef.current) {
+          return;
+        }
+        const tone = res.success ? (res.warnings?.length ? "warn" : "ok") : "err";
+        onNotify(tone, res.message);
+        if (listError) {
+          onNotify("warn", `Gagal memuat ulang daftar proyek: ${listError}`);
+        }
+      } catch (err) {
+        const listError = mountedRef.current ? await refreshProjectsAndLANState() : null;
+        if (!mountedRef.current) {
+          return;
+        }
+        onNotify("err", formatError(err));
+        if (listError) {
+          onNotify("warn", `Gagal memuat ulang daftar proyek: ${listError}`);
+        }
+      } finally {
+        if (mountedRef.current) {
+          setBusyKey(null);
+        }
+      }
+    },
+    [onNotify, refreshProjectsAndLANState]
+  );
+
+  const handleToggleProjectLAN = useCallback(
+    (project: Project, enabled: boolean) => {
+      void runLANAction(`lan-${project.id}`, () => toggleProjectLANAccess(project.id, enabled));
+    },
+    [runLANAction]
+  );
+
+  const handleRefreshDevServerOutput = useCallback(() => {
+    void loadDevServerStatuses(true);
+  }, [loadDevServerStatuses]);
+
+  const handleRefreshQueueOutput = useCallback(() => {
+    void loadQueueStatuses(true);
+  }, [loadQueueStatuses]);
+
   const staleLANCount = useMemo(
     () => countStaleLANProjects(projects, lanState?.currentIp),
     [projects, lanState?.currentIp]
   );
   const lanHttpPort = lanState?.httpPort || nginxPorts.http;
   const lanHttpsPort = lanState?.httpsPort || nginxPorts.https;
+  const lanCurrentIp = lanState?.currentIp ?? "";
 
   const activeTargetSerial = resolveActiveTargetSerial(mobileDevicesState);
+  const defaultRunOnDeviceLabel = formatRunOnDeviceLabel(mobileDevicesState, false);
   const rootCATrusted = Boolean(sslStatus?.rootTrusted);
   const showSSLTrustBanner = projects.some((p) => p.sslEnabled) && sslStatus !== null && !rootCATrusted;
 
@@ -1222,10 +1148,7 @@ export const ProjectsView = memo(function ProjectsView({
             type="button"
             className="btn btn-primary"
             disabled={isBusy}
-            onClick={() => {
-              setNewModalMounted(true);
-              setNewModalOpen(true);
-            }}
+            onClick={() => setNewModalOpen(true)}
           >
             + Proyek Baru
           </button>
@@ -1694,769 +1617,108 @@ export const ProjectsView = memo(function ProjectsView({
         ) : (
           <div className="row-list">
             {projects.map((project) => {
-              const isProxy = isProxyProject(project);
-              const upstream = formatProxyUpstream(project.proxyPort);
-              const editingThisProxy = editingProxyId === project.id;
-              const savingProxyPort = busyKey === `proxy-port-${project.id}`;
-              const activeTunnel = tunnelByProject.get(project.id);
-              const sharingThis = busyKey === `share-${project.id}`;
-              const changingPHP = busyKey === `php-${project.id}`;
-              const syncingEnv = busyKey === `full-env-${project.id}`;
-              const openingTerminal = busyKey === `terminal-${project.id}`;
-              const togglingQueue = busyKey === `queue-${project.id}`;
-              const queueStatus = queueStatuses[project.id];
-              const queueRunning = Boolean(queueStatus?.running);
-              const showQueueControl =
-                !isProxy &&
-                (project.framework === "laravel" ||
-                  queueRunning ||
-                  Boolean(queueStatus?.lastError || queueStatus?.lastOutput));
-              const devStatus = isProxy ? devServerStatuses[project.id] : undefined;
-              const devRunning = Boolean(devStatus?.running);
-              const showDevOutputControl =
-                isProxy &&
-                (Boolean(devStatus?.supported) ||
-                  devRunning ||
-                  Boolean(devStatus?.lastOutput || devStatus?.lastError));
               const devDrawerOpen = Boolean(openOutputDrawers[`${project.id}:devserver`]);
               const queueDrawerOpen = Boolean(openOutputDrawers[`${project.id}:queue`]);
-              const togglingDevServer = busyKey === `devserver-${project.id}`;
-              const devBadge = isProxy ? formatDevServerStatusBadge(devStatus) : null;
-              const devRuntimeLabel = isProxy ? formatDevServerRuntimeLabel(devStatus?.runtime) : "";
-              const devPresetLabel =
-                [devRuntimeLabel, devStatus?.commandLabel].filter(Boolean).join(" · ") ||
-                "Dev Server";
-              const devErrorSnippet =
-                isProxy && !devRunning ? formatDevServerErrorSnippet(devStatus) : "";
-              const mobileInfo = mobileInfos[project.id];
-              const mobileTypeLabel = formatMobileProjectTypeLabel(mobileInfo?.projectType);
-              const runningMobile = busyKey === `run-mobile-${project.id}`;
-              const mobileBuildRunning = Boolean(mobileInfo?.buildStatus?.running);
-              const cancelingMobileBuild = busyKey === `cancel-mobile-${project.id}`;
-              const mobileBuildStage = mobileInfo?.buildStatus?.stage;
-              const mobileBuildLabel =
-                mobileBuildStage === "installing"
-                  ? "Installing..."
-                  : mobileBuildStage === "launching"
-                    ? "Launching..."
-                    : "Building...";
-              const tunnelProvider: ShareProvider = activeTunnel?.provider ?? "cloudflare";
-              const isLANActive = Boolean(project.lanAccess);
-              const isLANStale = hasProjectLANIPMismatch(project, lanState?.currentIp);
-              const togglingLAN = busyKey === `lan-${project.id}`;
-              const lanUrl = isLANActive
-                ? buildProjectLANUrl(project, lanHttpPort, lanHttpsPort, "")
-                : null;
-              const phpVersions = phpOverview?.versions ?? [];
-              const phpStatus = resolveDomainPHPStatus(project.phpVersion, phpOverview);
-              const globalPHPInfo =
-                phpVersions.find((v) => v.isGlobal) ??
-                phpVersions.find((v) => v.id === phpOverview?.globalVersionId) ??
-                phpVersions[0];
-
               return (
-                <div className="row-item project-item" key={project.id}>
-                  <div className="project-item-title-row">
-                    <span
-                      className="mono project-domain"
-                      title={`${project.sslEnabled ? "https://" : "http://"}${project.domain}`}
-                    >
-                      {project.sslEnabled ? "https://" : "http://"}
-                      {project.domain}
-                    </span>
-                    <span className={`pill ${project.sslEnabled ? "pill-ok" : "pill-muted"}`}>
-                      {project.sslEnabled ? "HTTPS" : "HTTP"}
-                    </span>
-                    {isLANActive && (
-                      <span
-                        className={`pill ${isLANStale ? "pill-warn" : "pill-ok"}`}
-                        title={
-                          isLANStale
-                            ? `IP LAN tersimpan (${project.lanIp || "kosong"}) berbeda dari IP laptop saat ini (${lanState?.currentIp ?? ""}). Klik Sync LAN IP.`
-                            : lanUrl
-                              ? `Akses LAN aktif di ${lanUrl}`
-                              : "Akses LAN aktif"
-                        }
-                      >
-                        <span
-                          className={`dot ${isLANStale ? "dot-warn" : "dot-ok"}`}
-                          aria-hidden="true"
-                        />
-                        {isLANStale ? "LAN IP Stale" : "LAN"}
-                      </span>
-                    )}
-                    {isProxy ? (
-                      <span
-                        className="pill pill-accent mono tabular"
-                        title={`Reverse Proxy ke http://${upstream}`}
-                      >
-                        {formatProxyBadge(project.proxyPort)}
-                      </span>
-                    ) : (
-                      <span className="pill pill-muted">{project.framework}</span>
-                    )}
-                    {isProxy && (devStatus?.supported || devRunning) && devRunning && devBadge && (
-                      <span
-                        className={`pill pill-${devBadge.tone} mono tabular`}
-                        title={devPresetLabel}
-                      >
-                        <span className="dot dot-ok" aria-hidden="true" />
-                        {devBadge.label}
-                      </span>
-                    )}
-                    {mobileInfo?.isMobile && mobileTypeLabel && (
-                      <span className="pill pill-accent">{mobileTypeLabel}</span>
-                    )}
-                    {mobileInfo?.isMobile && mobileInfo.applicationId && (
-                      <span
-                        className="pill pill-muted mono project-mobile-appid"
-                        title={`Application ID: ${mobileInfo.applicationId}`}
-                      >
-                        {mobileInfo.applicationId}
-                      </span>
-                    )}
-                    {mobileInfo?.isMobile && mobileBuildRunning && (
-                      <span className="pill pill-warn" role="status" aria-live="polite">
-                        <span className="diag-spinner" aria-hidden="true" />
-                        <span>{mobileBuildLabel}</span>
-                      </span>
-                    )}
-                    {!isProxy && phpVersions.length > 0 && (
-                      <span
-                        className={`pill mono ${
-                          phpStatus.missingOverride
-                            ? "pill-warn"
-                            : phpStatus.running
-                              ? "pill-ok"
-                              : "pill-muted"
-                        }`}
-                        title={
-                          phpStatus.missingOverride
-                            ? `Versi PHP override ${phpStatus.selection} tidak ditemukan`
-                            : `${phpStatus.effectiveLabel} · FastCGI ${phpStatus.endpoint} (${
-                                phpStatus.mode === "global" ? "mengikuti Global" : "override domain"
-                              })`
-                        }
-                      >
-                        <span
-                          className={`dot ${
-                            phpStatus.running && !phpStatus.missingOverride ? "dot-ok" : "dot-off"
-                          }`}
-                        />
-                        {phpStatus.effectiveLabel} · {phpStatus.endpoint}
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="project-item-paths">
-                    <div className="mono muted project-path-text" title={project.rootPath}>
-                      {project.rootPath}
-                    </div>
-
-                    {isProxy ? (
-                      <>
-                        <div className="project-path-row muted">
-                          <span className="project-path-label">Upstream:</span>
-                          <span
-                            className="mono subtle project-path-text tabular"
-                            title={upstream === "-" ? "-" : `http://${upstream}`}
-                          >
-                            {upstream === "-" ? "-" : `http://${upstream}`}
-                          </span>
-                        </div>
-                        {devStatus && !devStatus.supported && (
-                          <div className="project-devserver-hint muted">
-                            {devStatus.reason ||
-                              "Preset Dev Server otomatis belum terdeteksi (package.json, go.mod, atau manage.py) — jalankan server manual di target port."}
-                          </div>
-                        )}
-                      </>
-                    ) : (
-                      <div className="project-path-row muted">
-                        <span className="project-path-label">Document root:</span>
-                        <span
-                          className="mono subtle project-path-text"
-                          title={project.documentRoot}
-                        >
-                          {project.documentRoot}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="btn-row project-item-actions">
-                    {!isProxy && phpVersions.length > 0 && (
-                      <select
-                        className="input-select input-select-sm mono project-php-select"
-                        aria-label={`Versi PHP untuk ${project.domain}`}
-                        title="Pilih versi PHP untuk domain ini"
-                        value={phpStatus.selection}
-                        disabled={isBusy}
-                        onChange={(e) =>
-                          void handleChangeProjectPHPVersion(project, e.target.value)
-                        }
-                      >
-                        <option value={PHP_VERSION_GLOBAL}>
-                          Global (
-                          {globalPHPInfo ? formatPHPVersionLabel(globalPHPInfo) : "Default"})
-                        </option>
-                        {phpVersions.map((v) => (
-                          <option key={v.id} value={v.id}>
-                            {formatPHPVersionLabel(v)} ({formatFastCGIEndpoint(v.port)})
-                          </option>
-                        ))}
-                        {phpStatus.missingOverride && (
-                          <option value={phpStatus.selection}>
-                            {phpStatus.selection} (Tidak ada)
-                          </option>
-                        )}
-                      </select>
-                    )}
-                    {!isProxy && changingPHP && (
-                      <span className="diag-spinner" aria-hidden="true" />
-                    )}
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      onClick={() =>
-                        havenampApi
-                          .OpenProjectInBrowser(project.domain)
-                          .catch((err) => onNotify("err", formatError(err)))
-                      }
-                    >
-                      Open
-                    </button>
-                    {isProxy && (
-                      <button
-                        type="button"
-                        className={`btn btn-sm ${editingThisProxy ? "btn-primary" : "btn-ghost"}`}
-                        disabled={isBusy}
-                        aria-expanded={editingThisProxy}
-                        onClick={() => handleToggleProxyPortEditor(project)}
-                      >
-                        Edit Port
-                      </button>
-                    )}
-                    {mobileInfo?.isMobile && (
-                      <>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-success project-btn-run-device"
-                          disabled={isBusy || !mobileInfo.applicationId || mobileBuildRunning}
-                          aria-busy={runningMobile || mobileBuildRunning}
-                          title={
-                            !mobileInfo.applicationId
-                              ? "Application ID not detected for this project"
-                              : mobileBuildRunning
-                                ? `${mobileBuildLabel} in progress for ${mobileInfo.applicationId}`
-                                : activeTargetSerial
-                                  ? `Launch ${mobileInfo.applicationId} on ${activeTargetSerial}`
-                                  : `Launch ${mobileInfo.applicationId} on active Android device`
-                          }
-                          onClick={() => void handleRunOnDevice(project, mobileInfo)}
-                        >
-                          <span className="project-btn-run-device-label">
-                            {formatRunOnDeviceLabel(mobileDevicesState, runningMobile)}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-ghost project-btn-logcat"
-                          disabled={!mobileInfo.applicationId}
-                          title={
-                            !mobileInfo.applicationId
-                              ? "Application ID not detected for this project"
-                              : activeTargetSerial
-                                ? `Stream logcat for ${mobileInfo.applicationId} on ${activeTargetSerial}`
-                                : `Stream logcat for ${mobileInfo.applicationId}`
-                          }
-                          onClick={() => handleOpenLogcat(mobileInfo)}
-                        >
-                          Logcat
-                        </button>
-                        {mobileBuildRunning && (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-danger-ghost"
-                            disabled={isBusy}
-                            aria-busy={cancelingMobileBuild}
-                            onClick={() => void handleCancelMobileBuild(project)}
-                          >
-                            {cancelingMobileBuild ? "Canceling..." : "Cancel Build"}
-                          </button>
-                        )}
-                      </>
-                    )}
-                    <button
-                      type="button"
-                      className={`btn btn-sm ${activeTunnel ? "btn-danger-ghost" : "btn-success"}`}
-                      disabled={isBusy || (!activeTunnel && !selectedProviderReady)}
-                      title={!activeTunnel ? shareDisabledReason : undefined}
-                      onClick={() => void handleToggleShare(project)}
-                    >
-                      {sharingThis
-                        ? activeTunnel
-                          ? "Stopping..."
-                          : "Starting..."
-                        : activeTunnel
-                          ? "Stop Share"
-                          : "Share"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost"
-                      disabled={isBusy}
-                      onClick={() => handleToggleSSL(project)}
-                    >
-                      {project.sslEnabled ? "Disable HTTPS" : "Enable HTTPS"}
-                    </button>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={isLANActive}
-                      aria-busy={togglingLAN}
-                      aria-label={`Sakelar LAN Access untuk ${project.domain}`}
-                      className={`btn btn-sm btn-ghost btn-project-lan ${
-                        isLANActive ? "btn-project-lan-active" : ""
-                      }`}
-                      disabled={isBusy}
-                      title={
-                        isLANActive
-                          ? "Nonaktifkan akses Wi-Fi LAN (sslip.io) untuk proyek ini"
-                          : "Aktifkan akses Wi-Fi LAN (sslip.io) agar bisa dibuka dari HP di Wi-Fi yang sama"
-                      }
-                      onClick={() =>
-                        void runLANAction(`lan-${project.id}`, () =>
-                          toggleProjectLANAccess(project.id, !isLANActive)
-                        )
-                      }
-                    >
-                      <span className="btn-project-queue-left">
-                        <span
-                          className={`dot ${
-                            isLANActive ? (isLANStale ? "dot-warn" : "dot-ok") : "dot-off"
-                          }`}
-                          aria-hidden="true"
-                        />
-                        <span>LAN Access</span>
-                      </span>
-                      <span className="lan-state-label mono">
-                        {togglingLAN ? "Saving..." : isLANActive ? "On" : "Off"}
-                      </span>
-                    </button>
-                    {!isProxy && isPhpOrLaravelProject(project.framework) && (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-ghost btn-project-sync-env"
-                        disabled={isBusy}
-                        aria-busy={syncingEnv}
-                        title="Sinkronkan APP_URL, DB_* (buat database bila MySQL aktif), dan MAIL_* di .env proyek"
-                        onClick={() => void handleSyncFullEnv(project)}
-                      >
-                        {syncingEnv ? "Syncing..." : "Sync Full .env"}
-                      </button>
-                    )}
-                    {showQueueControl && (
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={queueRunning}
-                        aria-busy={togglingQueue}
-                        aria-label={`Sakelar Queue Worker untuk ${project.domain}`}
-                        className={`btn btn-sm btn-ghost btn-project-queue ${
-                          queueRunning ? "btn-project-queue-running" : ""
-                        }`}
-                        disabled={isBusy}
-                        title={
-                          queueRunning
-                            ? `Queue Worker aktif (PID ${queueStatus?.pid ?? "-"}, ${
-                                queueStatus?.phpVersion ?? "PHP"
-                              }). Klik untuk menghentikan.`
-                            : "Jalankan php artisan queue:work on-demand di bawah Windows Job Object"
-                        }
-                        onClick={() => void handleToggleQueueWorker(project, !queueRunning)}
-                      >
-                        <span className="btn-project-queue-left">
-                          <span className={`dot ${queueRunning ? "dot-ok" : "dot-off"}`} />
-                          <span>Queue Worker</span>
-                        </span>
-                        <span className="queue-state-label mono">
-                          {togglingQueue
-                            ? queueRunning
-                              ? "Stopping..."
-                              : "Starting..."
-                            : queueRunning
-                              ? "Running"
-                              : "Stopped"}
-                        </span>
-                      </button>
-                    )}
-                    {isProxy && (devStatus?.supported || devRunning) && (
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={devRunning}
-                        aria-busy={togglingDevServer}
-                        aria-label={`Sakelar Dev Server untuk ${project.domain}`}
-                        className={`btn btn-sm btn-ghost btn-project-devserver ${
-                          devRunning ? "btn-project-devserver-running" : ""
-                        }`}
-                        disabled={isBusy}
-                        title={
-                          devRunning
-                            ? `${devPresetLabel} aktif${
-                                devStatus?.pid && devStatus.pid > 0 ? ` (PID ${devStatus.pid})` : ""
-                              }. Klik untuk menghentikan.`
-                            : `Jalankan ${devPresetLabel} on-demand di bawah Windows Job Object`
-                        }
-                        onClick={() => void handleToggleDevServer(project, !devRunning)}
-                      >
-                        <span className="btn-project-queue-left">
-                          <span
-                            className={`dot ${devRunning ? "dot-ok" : "dot-off"}`}
-                            aria-hidden="true"
-                          />
-                          <span>Dev Server</span>
-                          {devStatus?.commandLabel && (
-                            <span className="devserver-cmd-label mono">
-                              {devStatus.commandLabel}
-                            </span>
-                          )}
-                        </span>
-                        <span className="queue-state-label mono">
-                          {formatDevServerButtonState(devStatus, togglingDevServer)}
-                        </span>
-                      </button>
-                    )}
-                    {showDevOutputControl && (
-                      <button
-                        type="button"
-                        className={`btn btn-sm btn-ghost btn-project-output ${
-                          devDrawerOpen ? "is-open" : ""
-                        }`}
-                        aria-expanded={devDrawerOpen}
-                        aria-label={`Tampilkan output Dev Server untuk ${project.domain}`}
-                        onClick={() => handleToggleOutputDrawer(project.id, "devserver")}
-                      >
-                        Output
-                      </button>
-                    )}
-                    {showQueueControl && (
-                      <button
-                        type="button"
-                        className={`btn btn-sm btn-ghost btn-project-output ${
-                          queueDrawerOpen ? "is-open" : ""
-                        }`}
-                        aria-expanded={queueDrawerOpen}
-                        aria-label={`Tampilkan output Queue Worker untuk ${project.domain}`}
-                        onClick={() => handleToggleOutputDrawer(project.id, "queue")}
-                      >
-                        Output
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost"
-                      onClick={() =>
-                        havenampApi
-                          .OpenFolderInExplorer(project.rootPath)
-                          .catch((err) => onNotify("err", formatError(err)))
-                      }
-                    >
-                      Folder
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost btn-project-terminal"
-                      disabled={isBusy}
-                      aria-busy={openingTerminal}
-                      title={
-                        isProxy
-                          ? "Buka PowerShell di folder proyek"
-                          : "Buka PowerShell terisolasi di folder proyek dengan versi PHP proyek"
-                      }
-                      aria-label={`Buka Terminal untuk ${project.domain}`}
-                      onClick={() => void handleOpenProjectTerminal(project)}
-                    >
-                      <svg
-                        width="14"
-                        height="14"
-                        viewBox="0 0 16 16"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="1.5"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden="true"
-                      >
-                        <rect x="1.5" y="2.5" width="13" height="11" rx="2" />
-                        <path d="M4.5 6.2 6.8 8 4.5 9.8" />
-                        <path d="M8.5 10h3" />
-                      </svg>
-                      <span>{openingTerminal ? "Opening..." : "Terminal"}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost btn-icon-compact"
-                      title="Buka di VS Code"
-                      aria-label={`Buka ${project.domain} di VS Code`}
-                      onClick={() =>
-                        havenampApi
-                          .OpenProjectInVSCode(project.rootPath)
-                          .catch((err) => onNotify("err", formatError(err)))
-                      }
-                    >
-                      <svg
-                        width="14"
-                        height="14"
-                        viewBox="0 0 16 16"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="1.5"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden="true"
-                      >
-                        <path d="M5.5 4.5 2 8l3.5 3.5" />
-                        <path d="M10.5 4.5 14 8l-3.5 3.5" />
-                        <path d="M9 3.5 7 12.5" />
-                      </svg>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost"
-                      disabled={isBusy}
-                      onClick={() => handleRelocate(project)}
-                    >
-                      Relocate
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-danger-ghost"
-                      disabled={isBusy}
-                      onClick={() => handleRemove(project)}
-                    >
-                      Remove
-                    </button>
-                  </div>
-
-                  {isProxy && editingThisProxy && (
-                    <form
-                      className="proxy-port-inline-form"
-                      onSubmit={(e) => void handleSaveProxyPort(e, project)}
-                      noValidate
-                    >
-                      <div className="proxy-port-inline-row">
-                        <span className="project-path-label muted">Target baru:</span>
-                        <div
-                          className={`proxy-port-input-group proxy-port-inline-group${
-                            editingProxyError ? " is-invalid" : ""
-                          }`}
-                        >
-                          <span className="proxy-port-prefix mono" aria-hidden="true">
-                            127.0.0.1:
-                          </span>
-                          <input
-                            ref={editingProxyInputRef}
-                            type="text"
-                            inputMode="numeric"
-                            className="proxy-port-input proxy-port-inline-input mono tabular"
-                            placeholder="5173"
-                            aria-label={`Port target reverse proxy untuk ${project.domain}`}
-                            aria-invalid={editingProxyError ? "true" : undefined}
-                            aria-describedby={`proxy-port-err-${project.id}`}
-                            value={editingProxyPort}
-                            disabled={isBusy}
-                            autoCorrect="off"
-                            autoCapitalize="none"
-                            spellCheck={false}
-                            onChange={(e) => {
-                              setEditingProxyPort(e.target.value);
-                              if (editingProxyError) {
-                                setEditingProxyError(null);
-                              }
-                            }}
-                            onBlur={() => {
-                              setEditingProxyError(
-                                validateProxyPort(
-                                  editingProxyPort,
-                                  nginxPorts.http,
-                                  nginxPorts.https
-                                ).error
-                              );
-                            }}
-                          />
-                        </div>
-                        <button
-                          type="submit"
-                          className="btn btn-sm btn-primary"
-                          disabled={isBusy}
-                          aria-busy={savingProxyPort}
-                        >
-                          {savingProxyPort ? "Menyimpan..." : "Simpan"}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-ghost"
-                          disabled={isBusy}
-                          onClick={closeProxyPortEditor}
-                        >
-                          Batal
-                        </button>
-                      </div>
-                      <div
-                        id={`proxy-port-err-${project.id}`}
-                        className="proxy-port-inline-error"
-                        role={editingProxyError ? "alert" : "status"}
-                        aria-live="polite"
-                      >
-                        {editingProxyError ?? ""}
-                      </div>
-                    </form>
-                  )}
-
-                  {!isProxy && !queueRunning && queueStatus?.lastError && (
-                    <div className="project-queue-error mono" role="status">
-                      <strong>Queue Worker berhenti:</strong> {queueStatus.lastError}
-                    </div>
-                  )}
-
-                  {isProxy && devErrorSnippet && (
-                    <div className="project-devserver-error mono" role="status">
-                      <strong>Dev Server berhenti:</strong> {devErrorSnippet}
-                    </div>
-                  )}
-
-                  {isProxy && devDrawerOpen && (
-                    <ProjectOutputDrawer
-                      title="Dev Server Output"
-                      rawOutput={devStatus?.lastOutput}
-                      fallbackError={devStatus?.lastError}
-                      refreshing={refreshingOutputKind.devserver}
-                      onRefresh={() => void loadDevServerStatuses(true)}
-                      onCopy={(text) => void handleCopyOutput(text)}
-                      onClose={() => handleCloseOutputDrawer(project.id, "devserver")}
-                    />
-                  )}
-
-                  {!isProxy && queueDrawerOpen && (
-                    <ProjectOutputDrawer
-                      title="Queue Worker Output"
-                      rawOutput={queueStatus?.lastOutput}
-                      fallbackError={queueStatus?.lastError}
-                      refreshing={refreshingOutputKind.queue}
-                      onRefresh={() => void loadQueueStatuses(true)}
-                      onCopy={(text) => void handleCopyOutput(text)}
-                      onClose={() => handleCloseOutputDrawer(project.id, "queue")}
-                    />
-                  )}
-
-                  {isLANActive && (
-                    <ProjectLANBox
-                      project={project}
-                      currentIp={lanState?.currentIp ?? ""}
-                      httpPort={lanHttpPort}
-                      httpsPort={lanHttpsPort}
-                      onCopyURL={(url) => void handleCopyURL(url)}
-                    />
-                  )}
-
-                  {activeTunnel && (
-                    <div className="tunnel-box">
-                      <div className="tunnel-box-row">
-                        <div className="tunnel-meta">
-                          <span className="pill pill-ok" style={{ flexShrink: 0 }}>
-                            <span className="dot dot-ok" />
-                            {tunnelProvider === "ngrok"
-                              ? "ngrok active"
-                              : "Cloudflare active (HTTP/2)"}
-                          </span>
-                          <span
-                            className="mono tunnel-url scrollable-mono"
-                            title={activeTunnel.publicUrl}
-                          >
-                            {activeTunnel.publicUrl}
-                          </span>
-                        </div>
-                        <div className="btn-row tunnel-actions">
-                          <button
-                            type="button"
-                            className="btn btn-xs btn-ghost"
-                            onClick={() => void handleCopyURL(activeTunnel.publicUrl)}
-                          >
-                            Copy URL
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-xs btn-primary"
-                            onClick={() =>
-                              havenampApi
-                                .OpenExternalURL(activeTunnel.publicUrl)
-                                .catch((err) => onNotify("err", formatError(err)))
-                            }
-                          >
-                            Open Public URL
-                          </button>
-                        </div>
-                      </div>
-
-                      {tunnelProvider === "ngrok" ? (
-                        <div className="tunnel-note muted">
-                          Catatan plan gratis ngrok: pengunjung pertama akan melihat layar
-                          konfirmasi <strong>Visit Site</strong>.
-                        </div>
-                      ) : (
-                        <CloudflareHelpDetails />
-                      )}
-                    </div>
-                  )}
-                </div>
+                <ProjectCard
+                  key={project.id}
+                  project={project}
+                  isBusy={isBusy}
+                  cardBusyAction={getCardBusyAction(busyKey, project.id)}
+                  activeTunnel={tunnelByProject.get(project.id)}
+                  queueStatus={queueStatuses[project.id]}
+                  devStatus={devServerStatuses[project.id]}
+                  devDrawerOpen={devDrawerOpen}
+                  queueDrawerOpen={queueDrawerOpen}
+                  refreshingDevOutput={devDrawerOpen && refreshingOutputKind.devserver}
+                  refreshingQueueOutput={queueDrawerOpen && refreshingOutputKind.queue}
+                  mobileInfo={mobileInfos[project.id]}
+                  activeTargetSerial={activeTargetSerial}
+                  defaultRunOnDeviceLabel={defaultRunOnDeviceLabel}
+                  lanCurrentIp={lanCurrentIp}
+                  lanHttpPort={lanHttpPort}
+                  lanHttpsPort={lanHttpsPort}
+                  nginxHttpPort={nginxPorts.http}
+                  nginxHttpsPort={nginxPorts.https}
+                  phpOverview={phpOverview}
+                  selectedProviderReady={selectedProviderReady}
+                  shareDisabledReason={shareDisabledReason}
+                  onChangePHPVersion={handleChangeProjectPHPVersion}
+                  onSaveProxyPort={handleSaveProxyPort}
+                  onRunOnDevice={handleRunOnDevice}
+                  onOpenLogcat={handleOpenLogcat}
+                  onCancelMobileBuild={handleCancelMobileBuild}
+                  onToggleShare={handleToggleShare}
+                  onToggleSSL={handleToggleSSL}
+                  onToggleLAN={handleToggleProjectLAN}
+                  onSyncFullEnv={handleSyncFullEnv}
+                  onToggleQueueWorker={handleToggleQueueWorker}
+                  onToggleDevServer={handleToggleDevServer}
+                  onToggleOutputDrawer={handleToggleOutputDrawer}
+                  onCloseOutputDrawer={handleCloseOutputDrawer}
+                  onRefreshDevServerOutput={handleRefreshDevServerOutput}
+                  onRefreshQueueOutput={handleRefreshQueueOutput}
+                  onCopyOutput={handleCopyOutput}
+                  onCopyURL={handleCopyURL}
+                  onOpenTerminal={handleOpenProjectTerminal}
+                  onRelocate={handleRelocate}
+                  onRemove={handleRemove}
+                  onNotify={onNotify}
+                />
               );
             })}
           </div>
         )}
       </div>
 
-      {(newModalOpen || newModalMounted) && (
-        <NewProjectModal
-          open={newModalOpen}
-          onClose={() => setNewModalOpen(false)}
-          nginxHttpPort={nginxPorts.http}
-          nginxHttpsPort={nginxPorts.https}
-          onCreated={async (res: CreateProjectResult) => {
-            if (res.projects?.length) {
+      {(newModalOpen || newModalCreating) && (
+        <Suspense fallback={null}>
+          <NewProjectModal
+            open={newModalOpen}
+            onClose={() => setNewModalOpen(false)}
+            onCreatingChange={setNewModalCreating}
+            nginxHttpPort={nginxPorts.http}
+            nginxHttpsPort={nginxPorts.https}
+            onCreated={async (res: CreateProjectResult) => {
+              if (res.projects?.length) {
+                onProjectsChange(res.projects);
+              } else {
+                await onRefreshShared();
+              }
+              await onRefreshDashboard();
+            }}
+            onProxyAdded={async (res: ProjectSyncResult) => {
               onProjectsChange(res.projects);
-            } else {
-              await onRefreshShared();
-            }
-            await onRefreshDashboard();
-          }}
-          onProxyAdded={async (res: ProjectSyncResult) => {
-            onProjectsChange(res.projects);
-            await onRefreshDashboard();
-          }}
-          onNotify={onNotify}
-        />
+              await onRefreshDashboard();
+            }}
+            onNotify={onNotify}
+          />
+        </Suspense>
       )}
 
       {apkModal && (
-        <MobileApkModal
-          modal={apkModal}
-          canBuild={mobileInfos[apkModal.projectId]?.canBuild !== false}
-          onUpdate={setApkModal}
-          onClose={() => setApkModal(null)}
-          onRefreshMobileInfos={loadMobileInfos}
-          onNotify={onNotify}
-        />
+        <Suspense fallback={null}>
+          <MobileApkModal
+            modal={apkModal}
+            canBuild={mobileInfos[apkModal.projectId]?.canBuild !== false}
+            onUpdate={setApkModal}
+            onClose={() => setApkModal(null)}
+            onRefreshMobileInfos={loadMobileInfos}
+            onNotify={onNotify}
+          />
+        </Suspense>
       )}
 
       {logcatTarget && (
-        <AppLogcatModal
-          key={`${logcatTarget.serial}:${logcatTarget.initialAppId ?? ""}`}
-          target={logcatTarget}
-          onClose={() => setLogcatTarget(null)}
-          onNotify={onNotify}
-        />
+        <Suspense fallback={null}>
+          <AppLogcatModal
+            key={`${logcatTarget.serial}:${logcatTarget.initialAppId ?? ""}`}
+            target={logcatTarget}
+            windowVisible={windowVisible}
+            onClose={() => setLogcatTarget(null)}
+            onNotify={onNotify}
+          />
+        </Suspense>
       )}
     </div>
   );
