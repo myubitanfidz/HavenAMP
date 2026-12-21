@@ -223,6 +223,9 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
 			}
 		}
 
+		a.invalidateDiscoveryCaches()
+		a.invalidateDiagnosticsCache()
+
 		if err := a.syncUpdatedPHP(staged, paths, &cfg, php); err != nil {
 			_, _ = restartStopped()
 			a.refreshTrayTooltip()
@@ -277,6 +280,9 @@ func (a *App) ApplyUpdateAsset(assetName string, downloadURL string) (updater.Ap
 			return fail(err)
 		}
 		setup.InvalidateRuntimeSizeCache()
+		a.invalidateDiscoveryCaches()
+		a.invalidateDiagnosticsCache()
+
 		if err := a.syncUpdatedPHP(staged, paths, &cfg, php); err != nil {
 			return fail(err)
 		}

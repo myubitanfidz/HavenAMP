@@ -105,7 +105,7 @@ func NewNginxDriver(pm *core.ProcessManager, cfg NginxConfig) *NginxDriver {
 
 func (d *NginxDriver) ID() string          { return nginxProcessID }
 func (d *NginxDriver) DisplayName() string { return "Nginx" }
-func (d *NginxDriver) IsInstalled() bool   { return fileExists(d.cfg.Paths.NginxBinary()) }
+func (d *NginxDriver) IsInstalled() bool   { return cachedFileExists(d.cfg.Paths.NginxBinary()) }
 
 func (d *NginxDriver) LogFiles() []string {
     return []string{
@@ -207,7 +207,7 @@ func (d *NginxDriver) WriteConfig() error {
     }
 
     content := d.renderConfig()
-    if err := os.WriteFile(d.cfg.Paths.NginxConfFile(), []byte(content), 0o644); err != nil {
+    if err := core.WriteFileAtomic(d.cfg.Paths.NginxConfFile(), []byte(content), 0o644); err != nil {
         return fmt.Errorf("gagal menulis konfigurasi Nginx %s: %w", d.cfg.Paths.NginxConfFile(), err)
     }
     return nil
@@ -362,9 +362,9 @@ func (d *NginxDriver) Restart() error {
 
 func (d *NginxDriver) Status() ServiceStatus {
     info := d.pm.Status(nginxProcessID)
-    pids := make([]int, 0, 1)
+    pids := emptyPIDs
     if info.Running && info.PID > 0 {
-        pids = append(pids, info.PID)
+        pids = []int{info.PID}
     }
 
     return ServiceStatus{
@@ -390,7 +390,7 @@ func (d *NginxDriver) ensureSupportFile(filename, fallbackContent string) error 
         return nil
     }
 
-    if err := os.WriteFile(dst, []byte(fallbackContent), 0o644); err != nil {
+    if err := core.WriteFileAtomic(dst, []byte(fallbackContent), 0o644); err != nil {
         return fmt.Errorf("gagal membuat file pendukung %s: %w", filename, err)
     }
     return nil

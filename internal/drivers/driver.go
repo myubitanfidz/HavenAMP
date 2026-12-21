@@ -10,6 +10,7 @@ import (
     "os/exec"
     "path/filepath"
     "strings"
+    "sync"
     "syscall"
     "time"
 
@@ -20,7 +21,60 @@ const (
     createNoWindowFlag uint32 = 0x08000000
     defaultCmdTimeout         = 10 * time.Second
     portPollInterval          = 50 * time.Millisecond
+    installedCacheTTL         = 4 * time.Second
 )
+
+var emptyPIDs = []int{}
+
+type installedCacheEntry struct {
+    installed bool
+    checkedAt time.Time
+}
+
+var (
+    installedCacheMu sync.RWMutex
+    installedCache   = make(map[string]installedCacheEntry, 8)
+)
+
+// InvalidateInstalledCache menghapus cache TTL hasil IsInstalled() untuk path tertentu
+// (atau seluruh cache bila dipanggil tanpa argumen).
+func InvalidateInstalledCache(paths ...string) {
+    installedCacheMu.Lock()
+    defer installedCacheMu.Unlock()
+    if len(paths) == 0 {
+        clear(installedCache)
+        return
+    }
+    for _, p := range paths {
+        if p == "" {
+            continue
+        }
+        delete(installedCache, p)
+        delete(installedCache, filepath.Clean(p))
+    }
+}
+
+func cachedFileExists(path string) bool {
+    if path == "" {
+        return false
+    }
+    now := time.Now()
+    installedCacheMu.RLock()
+    entry, ok := installedCache[path]
+    installedCacheMu.RUnlock()
+    if ok && now.Sub(entry.checkedAt) < installedCacheTTL {
+        return entry.installed
+    }
+
+    exists := fileExists(path)
+    installedCacheMu.Lock()
+    installedCache[path] = installedCacheEntry{
+        installed: exists,
+        checkedAt: now,
+    }
+    installedCacheMu.Unlock()
+    return exists
+}
 
 // ServiceStatus merangkum kondisi terkini sebuah layanan server untuk UI Wails.
 type ServiceStatus struct {
@@ -91,10 +145,39 @@ func (p RuntimePaths) PHPCurrentDir() string { return filepath.Join(p.PHPDir(), 
 func (p RuntimePaths) MySQLDir() string         { return filepath.Join(p.BinDir, "mysql") }
 func (p RuntimePaths) MySQLBinary() string      { return filepath.Join(p.MySQLDir(), "bin", "mysqld.exe") }
 func (p RuntimePaths) MySQLAdminBinary() string { return filepath.Join(p.MySQLDir(), "bin", "mysqladmin.exe") }
+func (p RuntimePaths) MariaDBDir() string       { return filepath.Join(p.BinDir, "mariadb") }
 func (p RuntimePaths) MySQLConfDir() string     { return filepath.Join(p.EtcDir, "mysql") }
 func (p RuntimePaths) MySQLConfFile() string    { return filepath.Join(p.MySQLConfDir(), "my.ini") }
 func (p RuntimePaths) MySQLDataDir() string     { return filepath.Join(p.DataDir, "mysql") }
 func (p RuntimePaths) MySQLTmpDir() string      { return filepath.Join(p.TmpDir, "mysql") }
+
+// ResolveMySQLClientBinDirs mengembalikan urutan direktori biner klien SQL (mysql/bin lalu mariadb/bin).
+func ResolveMySQLClientBinDirs(paths RuntimePaths) []string {
+    mysqlBin := filepath.Join(paths.MySQLDir(), "bin")
+    mariaBin := filepath.Join(paths.MariaDBDir(), "bin")
+    if strings.EqualFold(filepath.Clean(mysqlBin), filepath.Clean(mariaBin)) {
+        return []string{mysqlBin}
+    }
+    return []string{mysqlBin, mariaBin}
+}
+
+// ResolveMySQLClientBinDir memilih direktori biner klien SQL yang tersedia dengan prioritas
+// runtime/bin/mysql/bin lalu fallback runtime/bin/mariadb/bin.
+func ResolveMySQLClientBinDir(paths RuntimePaths) string {
+    candidates := ResolveMySQLClientBinDirs(paths)
+    binaries := []string{"mysql.exe", "mariadb.exe", "mysqldump.exe", "mariadb-dump.exe"}
+    for _, dir := range candidates {
+        for _, name := range binaries {
+            if fileExists(filepath.Join(dir, name)) {
+                return dir
+            }
+        }
+    }
+    if len(candidates) > 0 {
+        return candidates[0]
+    }
+    return filepath.Join(paths.MySQLDir(), "bin")
+}
 
 func (p RuntimePaths) MailpitDir() string     { return filepath.Join(p.BinDir, "mailpit") }
 func (p RuntimePaths) MailpitBinary() string  { return filepath.Join(p.MailpitDir(), "mailpit.exe") }
@@ -179,7 +262,7 @@ func copyFileIfMissing(srcPath, dstPath string) (bool, error) {
     if err != nil {
         return false, fmt.Errorf("gagal membaca %s: %w", srcPath, err)
     }
-    if err := os.WriteFile(dstPath, raw, 0o644); err != nil {
+    if err := core.WriteFileAtomic(dstPath, raw, 0o644); err != nil {
         return false, fmt.Errorf("gagal menyalin ke %s: %w", dstPath, err)
     }
     return true, nil

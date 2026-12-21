@@ -280,32 +280,82 @@ func (m *PHPPoolManager) AnyRunning() bool {
 	return false
 }
 
-// StatusSummary returns whether any managed pool is running and all active worker PIDs in one pass.
+// StatusSummary returns whether any managed pool is running and all active worker PIDs in one pass
+// without calling os.Stat / IsInstalled on each pool.
 func (m *PHPPoolManager) StatusSummary() (anyRunning bool, pids []int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	var seen map[int]bool
-	for _, drv := range m.pools {
-		if drv == nil {
-			continue
+	return m.collectRunningSummaryLocked(nil)
+}
+
+// CombinedStatus aggregates global PHP metadata (Installed, Port, LastError) together with running state
+// and worker PIDs across all managed pools in a single pass without duplicate status or os.Stat calls.
+func (m *PHPPoolManager) CombinedStatus(global *PHPDriver) ServiceStatus {
+	if global == nil {
+		return ServiceStatus{
+			ID:   phpDriverID,
+			Name: "PHP FastCGI Pool",
+			PIDs: emptyPIDs,
 		}
-		st := drv.Status()
-		if st.Running {
+	}
+
+	m.mu.Lock()
+	anyRunning, pids := m.collectRunningSummaryLocked(global)
+	m.mu.Unlock()
+
+	if len(pids) == 0 {
+		pids = emptyPIDs
+	}
+
+	return ServiceStatus{
+		ID:        global.ID(),
+		Name:      global.DisplayName(),
+		Installed: global.IsInstalled(),
+		Running:   anyRunning,
+		Port:      global.cfg.BasePort,
+		PIDs:      pids,
+		LastError: global.lastErrorValue(),
+	}
+}
+
+func (m *PHPPoolManager) collectRunningSummaryLocked(extra *PHPDriver) (anyRunning bool, pids []int) {
+	var seen map[int]bool
+	var scratch []int
+	extraSeen := false
+
+	collect := func(drv *PHPDriver) {
+		if drv == nil {
+			return
+		}
+		scratch = scratch[:0]
+		var running bool
+		scratch, running = drv.appendRunningPIDs(scratch)
+		if running {
 			anyRunning = true
 		}
-		if len(st.PIDs) == 0 {
-			continue
+		if len(scratch) == 0 {
+			return
 		}
 		if seen == nil {
-			seen = make(map[int]bool, len(st.PIDs))
+			seen = make(map[int]bool, len(scratch))
 		}
-		for _, pid := range st.PIDs {
+		for _, pid := range scratch {
 			if pid > 0 && !seen[pid] {
 				seen[pid] = true
 				pids = append(pids, pid)
 			}
 		}
+	}
+
+	for _, drv := range m.pools {
+		if drv == extra {
+			extraSeen = true
+		}
+		collect(drv)
+	}
+	if extra != nil && !extraSeen {
+		collect(extra)
 	}
 	if len(pids) > 1 {
 		sort.Ints(pids)
@@ -315,23 +365,10 @@ func (m *PHPPoolManager) StatusSummary() (anyRunning bool, pids []int) {
 
 // AllPIDs returns all running PIDs across every managed PHP version pool.
 func (m *PHPPoolManager) AllPIDs() []int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	seen := make(map[int]bool)
-	pids := make([]int, 0)
-	for _, drv := range m.pools {
-		if drv == nil {
-			continue
-		}
-		for _, pid := range drv.Status().PIDs {
-			if pid > 0 && !seen[pid] {
-				seen[pid] = true
-				pids = append(pids, pid)
-			}
-		}
+	_, pids := m.StatusSummary()
+	if pids == nil {
+		return emptyPIDs
 	}
-	sort.Ints(pids)
 	return pids
 }
 

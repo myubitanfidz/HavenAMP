@@ -77,7 +77,7 @@ func (d *MailpitDriver) ID() string          { return mailpitProcessID }
 func (d *MailpitDriver) DisplayName() string { return "Mailpit" }
 func (d *MailpitDriver) Name() string        { return d.DisplayName() }
 func (d *MailpitDriver) BinaryPath() string  { return d.cfg.Paths.MailpitBinary() }
-func (d *MailpitDriver) IsInstalled() bool   { return fileExists(d.BinaryPath()) }
+func (d *MailpitDriver) IsInstalled() bool   { return cachedFileExists(d.BinaryPath()) }
 func (d *MailpitDriver) Ports() []int        { return []int{d.cfg.SMTPPort, d.cfg.HTTPPort} }
 
 func (d *MailpitDriver) LogFiles() []string {

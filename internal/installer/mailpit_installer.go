@@ -102,19 +102,37 @@ func buildMailpitAPIHTTPClient(base *http.Client, allowedHosts []string) *http.C
 	return client
 }
 
-// InstallLatestMailpit mengunduh rilis resmi terbaru axllent/mailpit, memverifikasi SHA-256
-// melalui field digest GitHub API, berkas .sha256 pendamping, atau checksums.txt, mencegah Zip-Slip,
-// memvalidasi header PE, lalu mengganti destBinaryPath secara atomik.
-func InstallLatestMailpit(ctx context.Context, destBinaryPath string, opts MailpitInstallOptions) (MailpitInstallResult, error) {
+// StagedMailpitBinary menyimpan hasil unduhan & verifikasi Mailpit di direktori staging
+// sebelum fase kritis stop-swap-restart pada biner tujuan.
+type StagedMailpitBinary struct {
+	Version    string
+	StagedPath string
+	SHA256     string
+	ReleaseURL string
+	workDir    string
+}
+
+// Cleanup menghapus direktori staging sementara secara idempoten.
+func (s *StagedMailpitBinary) Cleanup() {
+	if s == nil || s.workDir == "" {
+		return
+	}
+	_ = os.RemoveAll(s.workDir)
+	s.workDir = ""
+}
+
+// StageLatestMailpit mengunduh rilis resmi terbaru axllent/mailpit, memverifikasi SHA-256,
+// mencegah Zip-Slip, dan memvalidasi header PE ke direktori staging sementara tanpa menyentuh biner aktif.
+func StageLatestMailpit(ctx context.Context, stagingParentDir string, opts MailpitInstallOptions) (StagedMailpitBinary, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	cleanedDest := strings.TrimSpace(destBinaryPath)
-	if cleanedDest == "" {
-		return MailpitInstallResult{}, errors.New("destination path for mailpit.exe is empty")
+	destDir := strings.TrimSpace(stagingParentDir)
+	if destDir == "" {
+		return StagedMailpitBinary{}, errors.New("staging parent directory for mailpit.exe is empty")
 	}
-	cleanedDest = filepath.Clean(cleanedDest)
+	destDir = filepath.Clean(destDir)
 
 	apiURL := strings.TrimSpace(opts.APIURL)
 	if apiURL == "" {
@@ -137,12 +155,12 @@ func InstallLatestMailpit(ctx context.Context, destBinaryPath string, opts Mailp
 	}
 
 	if err := updater.ValidateDownloadURL(apiURL, allowedHosts, false); err != nil {
-		return MailpitInstallResult{}, fmt.Errorf("invalid Mailpit release API URL: %w", err)
+		return StagedMailpitBinary{}, fmt.Errorf("invalid Mailpit release API URL: %w", err)
 	}
 
 	meta, err := fetchLatestMailpitRelease(ctx, apiURL, allowedHosts, opts.HTTPClient)
 	if err != nil {
-		return MailpitInstallResult{}, err
+		return StagedMailpitBinary{}, err
 	}
 
 	dlClient := &updater.Client{
@@ -155,42 +173,88 @@ func InstallLatestMailpit(ctx context.Context, destBinaryPath string, opts Mailp
 
 	expectedSHA256, err := resolveExpectedMailpitSHA256(ctx, meta, dlClient, allowedHosts, opts.HTTPClient)
 	if err != nil {
-		return MailpitInstallResult{}, err
+		return StagedMailpitBinary{}, err
 	}
 
-	destDir := filepath.Dir(cleanedDest)
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		return MailpitInstallResult{}, fmt.Errorf("create Mailpit directory: %w", err)
+		return StagedMailpitBinary{}, fmt.Errorf("create Mailpit directory: %w", err)
 	}
 
 	workDir, err := os.MkdirTemp(destDir, ".mailpit-install-*")
 	if err != nil {
-		return MailpitInstallResult{}, fmt.Errorf("create Mailpit staging directory: %w", err)
+		return StagedMailpitBinary{}, fmt.Errorf("create Mailpit staging directory: %w", err)
 	}
+	keepWorkDir := false
 	defer func() {
-		_ = os.RemoveAll(workDir)
+		if !keepWorkDir {
+			_ = os.RemoveAll(workDir)
+		}
 	}()
 
 	archivePath := filepath.Join(workDir, MailpitWindowsAssetName)
 	if err := dlClient.DownloadAsset(ctx, meta.ArchiveURL, archivePath, expectedSHA256, nil); err != nil {
-		return MailpitInstallResult{}, fmt.Errorf("download Mailpit archive: %w", err)
+		return StagedMailpitBinary{}, fmt.Errorf("download Mailpit archive: %w", err)
 	}
 
 	stagedExePath := filepath.Join(workDir, "mailpit.exe")
 	if err := extractVerifiedMailpitBinary(archivePath, stagedExePath, maxBinaryBytes); err != nil {
-		return MailpitInstallResult{}, err
+		return StagedMailpitBinary{}, err
 	}
 
-	if err := swapFileSafely(stagedExePath, cleanedDest, renameWithRetry); err != nil {
+	keepWorkDir = true
+	return StagedMailpitBinary{
+		Version:    strings.TrimSpace(meta.Release.TagName),
+		StagedPath: stagedExePath,
+		SHA256:     expectedSHA256,
+		ReleaseURL: meta.ReleaseURL,
+		workDir:    workDir,
+	}, nil
+}
+
+// ApplyStagedMailpit memindahkan biner Mailpit yang sudah terverifikasi dari staging ke destBinaryPath secara atomik.
+func ApplyStagedMailpit(staged StagedMailpitBinary, destBinaryPath string) (MailpitInstallResult, error) {
+	cleanedDest := strings.TrimSpace(destBinaryPath)
+	if cleanedDest == "" {
+		return MailpitInstallResult{}, errors.New("destination path for mailpit.exe is empty")
+	}
+	cleanedDest = filepath.Clean(cleanedDest)
+
+	if strings.TrimSpace(staged.StagedPath) == "" {
+		return MailpitInstallResult{}, errors.New("staged mailpit.exe path is empty")
+	}
+	if err := os.MkdirAll(filepath.Dir(cleanedDest), 0o755); err != nil {
+		return MailpitInstallResult{}, fmt.Errorf("create Mailpit directory: %w", err)
+	}
+
+	if err := swapFileSafely(staged.StagedPath, cleanedDest, renameWithRetry); err != nil {
 		return MailpitInstallResult{}, fmt.Errorf("install mailpit.exe: %w", err)
 	}
 
 	return MailpitInstallResult{
-		Version:    strings.TrimSpace(meta.Release.TagName),
+		Version:    staged.Version,
 		BinaryPath: cleanedDest,
-		SHA256:     expectedSHA256,
-		ReleaseURL: meta.ReleaseURL,
+		SHA256:     staged.SHA256,
+		ReleaseURL: staged.ReleaseURL,
 	}, nil
+}
+
+// InstallLatestMailpit mengunduh rilis resmi terbaru axllent/mailpit, memverifikasi SHA-256
+// melalui field digest GitHub API, berkas .sha256 pendamping, atau checksums.txt, mencegah Zip-Slip,
+// memvalidasi header PE, lalu mengganti destBinaryPath secara atomik.
+func InstallLatestMailpit(ctx context.Context, destBinaryPath string, opts MailpitInstallOptions) (MailpitInstallResult, error) {
+	cleanedDest := strings.TrimSpace(destBinaryPath)
+	if cleanedDest == "" {
+		return MailpitInstallResult{}, errors.New("destination path for mailpit.exe is empty")
+	}
+	cleanedDest = filepath.Clean(cleanedDest)
+
+	staged, err := StageLatestMailpit(ctx, filepath.Dir(cleanedDest), opts)
+	if err != nil {
+		return MailpitInstallResult{}, err
+	}
+	defer staged.Cleanup()
+
+	return ApplyStagedMailpit(staged, cleanedDest)
 }
 
 // InstallMailpitFromLocalFile mengimpor arsip .zip atau biner .exe Mailpit lokal,

@@ -199,7 +199,24 @@ func (a *App) runNginxMutationTx(
 		}
 	}
 
+	a.invalidateDiagnosticsCache()
 	return ActionResult{Success: true}
+}
+
+const lanFirewallCacheTTL = 20 * time.Second
+
+type lanFirewallCacheKey struct {
+	nginxExe  string
+	httpPort  int
+	httpsPort int
+}
+
+func (a *App) invalidateLANFirewallCache() {
+	a.lanFWCacheMu.Lock()
+	a.lanFWCacheValid = false
+	a.lanFWCacheAt = time.Time{}
+	a.lanFWCacheStatus = core.LANFirewallStatus{}
+	a.lanFWCacheMu.Unlock()
 }
 
 // GetLANNetworkState membaca status IPv4 LAN, aturan Windows Firewall Private, dan jumlah proyek LAN secara read-only.
@@ -240,18 +257,46 @@ func (a *App) GetLANNetworkState() LANNetworkState {
 	}
 	state.NeedsIPSync = state.StaleLANProjectCount > 0
 
-	baseCtx := s.ctx
-	if baseCtx == nil {
-		baseCtx = context.Background()
+	nginxExe := s.paths.NginxBinary()
+	fwKey := lanFirewallCacheKey{
+		nginxExe:  strings.ToLower(filepath.Clean(nginxExe)),
+		httpPort:  httpPort,
+		httpsPort: httpsPort,
 	}
-	inspectCtx, cancel := context.WithTimeout(baseCtx, lanFirewallInspectTimeout)
-	defer cancel()
 
-	inspectFn := s.inspectLANFirewallFn
-	if inspectFn == nil {
-		inspectFn = core.InspectLANFirewallStatus
+	var fwStatus core.LANFirewallStatus
+	var fwErr error
+	cacheHit := false
+
+	a.lanFWCacheMu.Lock()
+	if a.lanFWCacheValid && a.lanFWCacheKey == fwKey && time.Since(a.lanFWCacheAt) < lanFirewallCacheTTL {
+		fwStatus = a.lanFWCacheStatus
+		cacheHit = true
 	}
-	fwStatus, fwErr := inspectFn(inspectCtx, s.paths.NginxBinary(), httpPort, httpsPort)
+	a.lanFWCacheMu.Unlock()
+
+	if !cacheHit {
+		baseCtx := s.ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		inspectCtx, cancel := context.WithTimeout(baseCtx, lanFirewallInspectTimeout)
+		defer cancel()
+
+		inspectFn := s.inspectLANFirewallFn
+		if inspectFn == nil {
+			inspectFn = core.InspectLANFirewallStatus
+		}
+		fwStatus, fwErr = inspectFn(inspectCtx, nginxExe, httpPort, httpsPort)
+		if fwErr == nil {
+			a.lanFWCacheMu.Lock()
+			a.lanFWCacheValid = true
+			a.lanFWCacheKey = fwKey
+			a.lanFWCacheStatus = fwStatus
+			a.lanFWCacheAt = time.Now()
+			a.lanFWCacheMu.Unlock()
+		}
+	}
 	if fwErr != nil {
 		state.FirewallEnabled = false
 		state.FirewallMessage = fmt.Sprintf("Gagal memeriksa status Firewall: %v", fwErr)
@@ -548,6 +593,9 @@ func (a *App) SetLANFirewallAccess(enabled bool) ActionResult {
 		}
 		return ActionResult{Success: false, Message: fmt.Sprintf("Gagal memperbarui aturan Windows Firewall: %v", err)}
 	}
+
+	a.invalidateLANFirewallCache()
+	a.invalidateDiagnosticsCache()
 
 	if enabled {
 		return ActionResult{

@@ -204,13 +204,15 @@ func (a *App) ImportDatabaseSQL(dbName string, filePath string) ActionResult {
 		a.dbImportMu.Unlock()
 	}()
 
+	host, port, user, password := resolveMySQLClientCredentials(s)
 	res, importErr := drivers.StreamImportSQL(
 		runCtx,
 		drivers.SQLImportConfig{
-			MySQLBinDir: filepath.Join(s.paths.MySQLDir(), "bin"),
-			Host:        "127.0.0.1",
-			Port:        s.cfg.Ports.MySQL,
-			User:        "root",
+			MySQLBinDir: resolveMySQLClientBinDir(s.paths),
+			Host:        host,
+			Port:        port,
+			User:        user,
+			Password:    password,
 			Runner:      runner,
 		},
 		trimmedDB,

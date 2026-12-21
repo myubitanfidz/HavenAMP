@@ -9,6 +9,7 @@ import (
     "strings"
 
     "havenamp/internal/config"
+    "havenamp/internal/drivers"
     "havenamp/internal/setup"
     "havenamp/internal/sys"
 )
@@ -182,19 +183,25 @@ func (a *App) applyConfigUpdateLocked(nextCfg config.AppConfig, forceStartChange
         }
     }
 
+    var nextMailpit drivers.ServiceDriver
+    if mailpitChanged || prevMailpit == nil {
+        nextMailpit = newMailpitDriver(s.pm, paths, nextCfg)
+    }
+
+    prepared, err := a.preparePHPState(nextCfg, nextMailpit)
+    if err != nil {
+        return SettingsResult{}, err
+    }
+
     cfgPath := filepath.Join(paths.Root, "config", "app.json")
-    if err := config.Save(cfgPath, nextCfg); err != nil {
+    if err := config.Save(cfgPath, prepared.cfg); err != nil {
         return SettingsResult{}, err
     }
 
     a.stateMu.Lock()
-    a.cfg = nextCfg
-    if err := a.refreshPHPStateLocked(); err != nil {
-        a.stateMu.Unlock()
-        return SettingsResult{}, err
-    }
-    if mailpitChanged || a.mailpit == nil {
-        a.mailpit = a.newMailpitDriverLocked()
+    a.applyPreparedPHPStateLocked(prepared)
+    if nextMailpit != nil {
+        a.mailpit = nextMailpit
     }
     nginx := a.nginx
     php := a.php
@@ -202,6 +209,11 @@ func (a *App) applyConfigUpdateLocked(nextCfg config.AppConfig, forceStartChange
     mailpit := a.mailpit
     vhostGen := a.vhostGen
     a.stateMu.Unlock()
+    if a.versionCache != nil {
+        a.versionCache.Reset()
+    }
+    a.invalidateLANFirewallCache()
+    a.invalidateDiagnosticsCache()
 
     if nginxChanged {
         if nginx.IsInstalled() || pathExists(paths.NginxConfFile()) {

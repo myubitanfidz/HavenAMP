@@ -116,6 +116,42 @@ func SelectDescendantPIDsByName(entries []ProcessSnapshotEntry, rootPID int, all
 	return selected
 }
 
+// ExpandProcessTreePIDsByName mengembalikan daftar PID unik yang mencakup rootPIDs
+// beserta seluruh proses keturunan yang nama executable-nya cocok dengan allowedChildNames
+// (misalnya worker anak nginx.exe di Windows). Bila snapshot proses gagal dibaca,
+// fungsi mengembalikan rootPIDs apa adanya agar telemetri tidak hilang.
+func ExpandProcessTreePIDsByName(rootPIDs []int, allowedChildNames []string) []int {
+	if len(rootPIDs) == 0 {
+		return nil
+	}
+	entries, err := snapshotProcessTree()
+	if err != nil || len(entries) == 0 {
+		return rootPIDs
+	}
+
+	seen := make(map[int]struct{}, len(rootPIDs)+2)
+	expanded := make([]int, 0, len(rootPIDs)+2)
+	for _, rootPID := range rootPIDs {
+		if rootPID <= 0 {
+			continue
+		}
+		for _, pid := range SelectDescendantPIDsByName(entries, rootPID, allowedChildNames) {
+			if pid <= 0 {
+				continue
+			}
+			if _, dup := seen[pid]; dup {
+				continue
+			}
+			seen[pid] = struct{}{}
+			expanded = append(expanded, pid)
+		}
+	}
+	if len(expanded) == 0 {
+		return rootPIDs
+	}
+	return expanded
+}
+
 // TrimUIProcessTreeWorkingSet memangkas working set proses rootPID beserta seluruh
 // keturunan WebView2 (msedgewebview2.exe) tanpa menyentuh proses server.
 func TrimUIProcessTreeWorkingSet(rootPID int) int {

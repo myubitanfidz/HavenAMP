@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,7 +22,21 @@ const (
 	devServerMaxOutputLines = 20
 	devServerStopTimeout    = 5 * time.Second
 	devServerEarlyExitGrace = 80 * time.Millisecond
+	devServerPresetCacheTTL = 12 * time.Second
 )
+
+type devServerPresetCacheKey struct {
+	rootPath  string
+	proxyPort int
+}
+
+type devServerPresetCacheEntry struct {
+	preset    drivers.ProjectDevServerPreset
+	pkgExists bool
+	pkgModNs  int64
+	pkgSize   int64
+	checkedAt time.Time
+}
 
 // ProjectDevServerStatus merangkum deteksi preset dan status runtime Dev Server milik proyek reverse proxy.
 type ProjectDevServerStatus struct {
@@ -146,10 +161,88 @@ type devServerManager struct {
 	active      map[string]*managedDevServer
 	lastErrors  map[string]string
 	lastOutputs map[string]string
+	presetMu    sync.Mutex
+	presetCache map[devServerPresetCacheKey]devServerPresetCacheEntry
 }
 
 func newDevServerManager() *devServerManager {
-	return &devServerManager{}
+	return &devServerManager{
+		presetCache: make(map[devServerPresetCacheKey]devServerPresetCacheEntry),
+	}
+}
+
+func statPackageJSONMeta(rootPath string) (exists bool, modNs int64, size int64) {
+	if rootPath == "" {
+		return false, 0, 0
+	}
+	info, err := os.Stat(filepath.Join(rootPath, "package.json"))
+	if err != nil || info.IsDir() {
+		return false, 0, 0
+	}
+	return true, info.ModTime().UnixNano(), info.Size()
+}
+
+func (m *devServerManager) DetectPresetCached(rootPath string, proxyPort int) drivers.ProjectDevServerPreset {
+	if m == nil {
+		return drivers.DetectDevServerPreset(rootPath, proxyPort)
+	}
+	cleanRoot := filepath.Clean(strings.TrimSpace(rootPath))
+	key := devServerPresetCacheKey{
+		rootPath:  strings.ToLower(cleanRoot),
+		proxyPort: proxyPort,
+	}
+	pkgExists, pkgModNs, pkgSize := statPackageJSONMeta(cleanRoot)
+	now := time.Now()
+
+	m.presetMu.Lock()
+	if entry, ok := m.presetCache[key]; ok &&
+		now.Sub(entry.checkedAt) < devServerPresetCacheTTL &&
+		entry.pkgExists == pkgExists &&
+		entry.pkgModNs == pkgModNs &&
+		entry.pkgSize == pkgSize {
+		preset := entry.preset
+		m.presetMu.Unlock()
+		return preset
+	}
+	m.presetMu.Unlock()
+
+	preset := drivers.DetectDevServerPreset(rootPath, proxyPort)
+
+	m.presetMu.Lock()
+	if m.presetCache == nil {
+		m.presetCache = make(map[devServerPresetCacheKey]devServerPresetCacheEntry)
+	}
+	m.presetCache[key] = devServerPresetCacheEntry{
+		preset:    preset,
+		pkgExists: pkgExists,
+		pkgModNs:  pkgModNs,
+		pkgSize:   pkgSize,
+		checkedAt: now,
+	}
+	m.presetMu.Unlock()
+	return preset
+}
+
+func (m *devServerManager) InvalidatePresetCache(rootPath string) {
+	if m == nil {
+		return
+	}
+	m.presetMu.Lock()
+	defer m.presetMu.Unlock()
+	if len(m.presetCache) == 0 {
+		return
+	}
+	trimmed := strings.TrimSpace(rootPath)
+	if trimmed == "" {
+		clear(m.presetCache)
+		return
+	}
+	normRoot := strings.ToLower(filepath.Clean(trimmed))
+	for key := range m.presetCache {
+		if key.rootPath == normRoot {
+			delete(m.presetCache, key)
+		}
+	}
 }
 
 func (m *devServerManager) Statuses() map[string]ProjectDevServerStatus {
@@ -451,7 +544,7 @@ func (a *App) GetProjectDevServerStatuses() map[string]ProjectDevServerStatus {
 		if !p.IsProxy() {
 			continue
 		}
-		preset := drivers.DetectDevServerPreset(p.RootPath, p.ProxyPort)
+		preset := mgr.DetectPresetCached(p.RootPath, p.ProxyPort)
 		rt := runtimeStatuses[p.ID]
 		runtimeName := preset.Runtime
 		if runtimeName == "" {
@@ -485,6 +578,8 @@ func (a *App) ToggleProjectDevServer(projectID string, enabled bool) ActionResul
 
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
+
+	a.invalidateDevServerPresetCache("")
 
 	if !enabled {
 		stopped, err := a.stopProjectDevServer(trimmedID)
@@ -607,6 +702,15 @@ func (a *App) stopProjectDevServer(projectID string) (bool, error) {
 		return false, nil
 	}
 	return mgr.Stop(projectID, devServerStopTimeout)
+}
+
+func (a *App) invalidateDevServerPresetCache(rootPath string) {
+	a.stateMu.RLock()
+	mgr := a.devServerMgr
+	a.stateMu.RUnlock()
+	if mgr != nil {
+		mgr.InvalidatePresetCache(rootPath)
+	}
 }
 
 func (a *App) stopAllProjectDevServers() {

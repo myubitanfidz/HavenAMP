@@ -11,8 +11,11 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"havenamp/internal/config"
+	"havenamp/internal/db"
+	"havenamp/internal/dbbackup"
 	"havenamp/internal/drivers"
 	"havenamp/internal/runtimecontrol"
 	"havenamp/internal/sys"
@@ -95,28 +98,29 @@ func (a *App) SetGlobalPHPVersion(versionID string) (PHPVersionSwitchResult, err
 	}
 	prevRunning := isAnyPHPActive(s)
 
-	nextCfg := prevCfg
+	nextCfg := prevCfg.Clone()
 	nextCfg.ActivePHPVersion = target.ID
 	nextCfg.PHPVersionPorts = portMap
 	if err := config.Validate(nextCfg); err != nil {
 		return PHPVersionSwitchResult{}, err
 	}
 
+	prepared, prepErr := a.preparePHPState(nextCfg, nil)
+	if prepErr != nil {
+		return PHPVersionSwitchResult{}, prepErr
+	}
+
 	cfgPath := filepath.Join(s.paths.Root, "config", "app.json")
-	if err := config.Save(cfgPath, nextCfg); err != nil {
+	if err := config.Save(cfgPath, prepared.cfg); err != nil {
 		return PHPVersionSwitchResult{}, err
 	}
 
 	a.stateMu.Lock()
-	a.cfg = nextCfg
-	if refreshErr := a.refreshPHPStateLocked(); refreshErr != nil {
-		a.cfg = prevCfg
-		_ = a.refreshPHPStateLocked()
-		a.stateMu.Unlock()
-		_ = config.Save(cfgPath, prevCfg)
-		return PHPVersionSwitchResult{}, refreshErr
-	}
+	a.applyPreparedPHPStateLocked(prepared)
 	a.stateMu.Unlock()
+	if a.versionCache != nil {
+		a.versionCache.Reset()
+	}
 
 	nextSnap, err := a.snapshot()
 	if err != nil {
@@ -135,10 +139,17 @@ func (a *App) SetGlobalPHPVersion(versionID string) (PHPVersionSwitchResult, err
 		}
 		_ = config.Save(cfgPath, prevCfg)
 
+		prevPrepared, rbPrepErr := a.preparePHPState(prevCfg, nil)
 		a.stateMu.Lock()
-		a.cfg = prevCfg
-		_ = a.refreshPHPStateLocked()
+		if rbPrepErr == nil {
+			a.applyPreparedPHPStateLocked(prevPrepared)
+		} else {
+			a.cfg = prevCfg.Clone()
+		}
 		a.stateMu.Unlock()
+		if a.versionCache != nil {
+			a.versionCache.Reset()
+		}
 		a.refreshTrayTooltip()
 		if len(warnings) > 0 {
 			return PHPVersionSwitchResult{}, fmt.Errorf("%w (%s)", cause, strings.Join(warnings, " | "))
@@ -258,24 +269,24 @@ func (a *App) SetDomainPHPVersion(projectID string, versionID string) (DomainPHP
 	cfgPath := filepath.Join(s.paths.Root, "config", "app.json")
 	cfgUpdated := false
 	if len(portMap) > 0 && !intMapsEqual(prevCfg.PHPVersionPorts, portMap) {
-		nextCfg := prevCfg
+		nextCfg := prevCfg.Clone()
 		nextCfg.PHPVersionPorts = portMap
 		if err := config.Validate(nextCfg); err != nil {
 			return DomainPHPVersionResult{}, err
 		}
-		if err := config.Save(cfgPath, nextCfg); err != nil {
+		prepared, prepErr := a.preparePHPState(nextCfg, nil)
+		if prepErr != nil {
+			return DomainPHPVersionResult{}, prepErr
+		}
+		if err := config.Save(cfgPath, prepared.cfg); err != nil {
 			return DomainPHPVersionResult{}, err
 		}
 		a.stateMu.Lock()
-		a.cfg = nextCfg
-		if refreshErr := a.refreshPHPStateLocked(); refreshErr != nil {
-			a.cfg = prevCfg
-			_ = a.refreshPHPStateLocked()
-			a.stateMu.Unlock()
-			_ = config.Save(cfgPath, prevCfg)
-			return DomainPHPVersionResult{}, refreshErr
-		}
+		a.applyPreparedPHPStateLocked(prepared)
 		a.stateMu.Unlock()
+		if a.versionCache != nil {
+			a.versionCache.Reset()
+		}
 		cfgUpdated = true
 	}
 
@@ -296,10 +307,17 @@ func (a *App) SetDomainPHPVersion(projectID string, versionID string) (DomainPHP
 		}
 		if cfgUpdated {
 			_ = config.Save(cfgPath, prevCfg)
+			prevPrepared, rbPrepErr := a.preparePHPState(prevCfg, nil)
 			a.stateMu.Lock()
-			a.cfg = prevCfg
-			_ = a.refreshPHPStateLocked()
+			if rbPrepErr == nil {
+				a.applyPreparedPHPStateLocked(prevPrepared)
+			} else {
+				a.cfg = prevCfg.Clone()
+			}
 			a.stateMu.Unlock()
+			if a.versionCache != nil {
+				a.versionCache.Reset()
+			}
 		}
 		a.refreshTrayTooltip()
 		return DomainPHPVersionResult{}, cause
@@ -369,43 +387,105 @@ func (a *App) SetDomainPHPVersion(projectID string, versionID string) (DomainPHP
 	}, nil
 }
 
-func (a *App) refreshPHPStateLocked() error {
-	var running map[string]bool
-	if a.phpPools != nil {
-		running = a.phpPools.RunningVersions()
+type preparedPHPState struct {
+	cfg           config.AppConfig
+	globalVersion string
+	globalPort    int
+	vhostGen      *vhost.NginxGenerator
+	php           *drivers.PHPDriver
+	nginx         *drivers.NginxDriver
+	mysql         *drivers.MySQLDriver
+	dbMgr         *db.MySQLManager
+	dbBackupMgr   *dbbackup.Manager
+}
+
+// preparePHPState computes PHP version discovery, vhost generator, and service drivers
+// outside a.stateMu.Lock() so callers only hold stateMu for a nanosecond pointer swap.
+func (a *App) preparePHPState(cfg config.AppConfig, mailpitOverride drivers.ServiceDriver) (preparedPHPState, error) {
+	a.stateMu.RLock()
+	paths := a.paths
+	pm := a.pm
+	prevPHP := a.php
+	phpPools := a.phpPools
+	mailpit := a.mailpit
+	sslMgr := a.sslMgr
+	versionCache := a.versionCache
+	a.stateMu.RUnlock()
+
+	if mailpitOverride != nil {
+		mailpit = mailpitOverride
 	}
 
-	versions, portMap := discoverPHPVersions(a.paths.Root, a.cfg, running, a.versionCache)
+	nextCfg := cfg.Clone()
+	var running map[string]bool
+	if phpPools != nil {
+		running = phpPools.RunningVersions()
+	}
+
+	versions, portMap := discoverPHPVersions(paths.Root, nextCfg, running, versionCache)
 
 	var globalID string
 	var globalVersion string
 	var globalPort int
 	if len(versions) > 0 {
 		if len(portMap) > 0 {
-			a.cfg.PHPVersionPorts = portMap
+			nextCfg.PHPVersionPorts = portMap
 		}
 		globalVer, err := runtimecontrol.ResolvePHPVersion(versions, "")
 		if err == nil {
 			globalID = globalVer.ID
 			globalVersion = globalVer.Version
 			globalPort = globalVer.Port
-			if a.cfg.ActivePHPVersion == "" {
-				a.cfg.ActivePHPVersion = globalID
+			if nextCfg.ActivePHPVersion == "" {
+				nextCfg.ActivePHPVersion = globalID
 			}
 		}
 	}
-	a.globalPHPVersion = globalVersion
-	a.globalPHPPort = globalPort
 
 	var versionPorts map[string]int
 	if len(versions) > 0 {
 		versionPorts = portMap
 	}
-	if err := a.rebuildVHostGeneratorWithPortsLocked(globalPort, versionPorts); err != nil {
-		return err
+	vhostGen, err := buildVHostGeneratorWithPorts(paths, nextCfg, mailpit, sslMgr, globalPort, versionPorts)
+	if err != nil {
+		return preparedPHPState{}, err
 	}
-	a.rebuildDriversWithVersionsLocked(versions, globalID)
-	return nil
+
+	phpDrv, nginxDrv, mysqlDrv, dbMgr, dbBackupMgr := buildDriversForPHPState(
+		pm,
+		paths,
+		nextCfg,
+		prevPHP,
+		phpPools,
+		versions,
+		globalID,
+	)
+
+	return preparedPHPState{
+		cfg:           nextCfg,
+		globalVersion: globalVersion,
+		globalPort:    globalPort,
+		vhostGen:      vhostGen,
+		php:           phpDrv,
+		nginx:         nginxDrv,
+		mysql:         mysqlDrv,
+		dbMgr:         dbMgr,
+		dbBackupMgr:   dbBackupMgr,
+	}, nil
+}
+
+// applyPreparedPHPStateLocked swaps precomputed PHP/driver state in-memory while holding a.stateMu.Lock().
+func (a *App) applyPreparedPHPStateLocked(st preparedPHPState) {
+	a.cfg = st.cfg.Clone()
+	a.globalPHPVersion = st.globalVersion
+	a.globalPHPPort = st.globalPort
+	a.phpDiscoveryCheckedAt = time.Time{}
+	a.vhostGen = st.vhostGen
+	a.php = st.php
+	a.nginx = st.nginx
+	a.mysql = st.mysql
+	a.dbMgr = st.dbMgr
+	a.dbBackupMgr = st.dbBackupMgr
 }
 
 func (a *App) validateNginxBeforeReload(ctx context.Context, s appSnapshot) (bool, error) {

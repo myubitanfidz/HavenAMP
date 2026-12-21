@@ -17,19 +17,86 @@ import (
 
 const diagnosticSelfHealTimeout = 45 * time.Second
 
-// RunDiagnostics menjalankan empat pemeriksaan kesehatan sistem secara paralel dan read-only (tanpa memicu UAC).
+type diagFlightCall struct {
+	done   chan struct{}
+	report diagnostics.Report
+	gen    uint64
+}
+
+func cloneDiagnosticsReport(r diagnostics.Report) diagnostics.Report {
+	out := r
+	if len(r.Items) > 0 {
+		out.Items = make([]diagnostics.CheckItem, len(r.Items))
+		for i, item := range r.Items {
+			clonedItem := item
+			if len(item.Details) > 0 {
+				clonedItem.Details = append([]string(nil), item.Details...)
+			}
+			if len(item.Conflicts) > 0 {
+				clonedItem.Conflicts = append([]diagnostics.PortConflictProcess(nil), item.Conflicts...)
+			}
+			out.Items[i] = clonedItem
+		}
+	}
+	return out
+}
+
+func (a *App) invalidateDiagnosticsCache() {
+	a.diagCacheMu.Lock()
+	a.diagCacheValid = false
+	a.diagCacheReport = diagnostics.Report{}
+	a.diagCacheAt = time.Time{}
+	a.diagCacheGen++
+	a.diagCacheMu.Unlock()
+}
+
+// RunDiagnostics menjalankan empat pemeriksaan kesehatan sistem secara paralel dan read-only (tanpa memicu UAC),
+// dengan single-flight dan memoization TTL singkat agar panggilan berdekatan tidak memicu netsh.exe ganda.
 func (a *App) RunDiagnostics() (diagnostics.Report, error) {
 	s, err := a.snapshot()
 	if err != nil {
 		return diagnostics.Report{}, err
 	}
 
+	a.diagCacheMu.Lock()
+	if a.diagCacheValid && time.Since(a.diagCacheAt) < diagnosticsCacheTTL {
+		cached := cloneDiagnosticsReport(a.diagCacheReport)
+		a.diagCacheMu.Unlock()
+		return cached, nil
+	}
+	if call := a.diagInFlight; call != nil && call.gen == a.diagCacheGen {
+		a.diagCacheMu.Unlock()
+		<-call.done
+		return cloneDiagnosticsReport(call.report), nil
+	}
+	call := &diagFlightCall{
+		done: make(chan struct{}),
+		gen:  a.diagCacheGen,
+	}
+	a.diagInFlight = call
+	a.diagCacheMu.Unlock()
+
 	ctx := s.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	return a.diagnosticsEngine(s).RunAll(ctx), nil
+	report := a.diagnosticsEngine(s).RunAll(ctx)
+
+	a.diagCacheMu.Lock()
+	call.report = report
+	if a.diagInFlight == call {
+		a.diagInFlight = nil
+	}
+	if a.diagCacheGen == call.gen {
+		a.diagCacheValid = true
+		a.diagCacheReport = cloneDiagnosticsReport(report)
+		a.diagCacheAt = time.Now()
+	}
+	a.diagCacheMu.Unlock()
+	close(call.done)
+
+	return cloneDiagnosticsReport(report), nil
 }
 
 // RunDiagnosticSelfHeal menjalankan perbaikan terkendali untuk satu checkID yang sah dan mengembalikan hasil recheck.
@@ -43,6 +110,7 @@ func (a *App) RunDiagnosticSelfHeal(checkID string) (diagnostics.HealResult, err
 		return diagnostics.HealResult{}, errors.New("diagnostics: perbaikan diagnostik sedang berjalan; tunggu hingga selesai")
 	}
 	defer a.diagHealMu.Unlock()
+	defer a.invalidateDiagnosticsCache()
 
 	s, err := a.snapshot()
 	if err != nil {

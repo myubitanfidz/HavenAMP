@@ -4,12 +4,15 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"havenamp/internal/config"
+	"havenamp/internal/core"
 	"havenamp/internal/runtimecontrol"
 )
 
@@ -242,11 +245,69 @@ func BenchmarkGetDashboardStateMultiPHP(b *testing.B) {
 	runtimeRoot := createStubMultiPHPRuntime(b)
 	app := newAppWithRuntimeRoot(runtimeRoot)
 
+	// Warm negative/installed caches so steady-state polling hot-path is measured.
+	if _, err := app.GetDashboardState(); err != nil {
+		b.Fatalf("warmup GetDashboardState: %v", err)
+	}
+
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if _, err := app.GetDashboardState(); err != nil {
 			b.Fatalf("GetDashboardState: %v", err)
+		}
+	}
+}
+
+func BenchmarkGetDashboardStateRunningAndJSON(b *testing.B) {
+	runtimeRoot := createStubMultiPHPRuntime(b)
+	for _, rel := range []string{
+		filepath.Join("bin", "nginx", "nginx.exe"),
+		filepath.Join("bin", "mysql", "bin", "mysqld.exe"),
+	} {
+		p := filepath.Join(runtimeRoot, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			b.Fatalf("MkdirAll %s: %v", p, err)
+		}
+		if err := os.WriteFile(p, []byte("stub"), 0o644); err != nil {
+			b.Fatalf("WriteFile %s: %v", p, err)
+		}
+	}
+
+	app := newAppWithRuntimeRoot(runtimeRoot)
+	pingBin := core.System32Exe("ping.exe")
+	logsDir := filepath.Join(runtimeRoot, "logs")
+	_ = os.MkdirAll(logsDir, 0o755)
+	for _, id := range []string{"nginx", "php-cgi-php-8.3-1", "mysql"} {
+		if _, err := app.pm.Start(core.ProcessSpec{
+			ID:         id,
+			BinaryPath: pingBin,
+			Args:       []string{"-n", "60", "127.0.0.1"},
+			LogPath:    filepath.Join(logsDir, id+".log"),
+		}); err != nil {
+			b.Fatalf("start simulated %s: %v", id, err)
+		}
+	}
+	b.Cleanup(func() {
+		_ = app.pm.StopAll(3 * time.Second)
+	})
+
+	// Warm version & negative caches before measuring steady-state polling + JSON serialization.
+	_ = app.versionCache.Resolve(app.paths.NginxBinary(), "-v")
+	_ = app.versionCache.Resolve(app.paths.MySQLBinary(), "--version")
+	if _, err := app.GetDashboardState(); err != nil {
+		b.Fatalf("warmup GetDashboardState: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		st, err := app.GetDashboardState()
+		if err != nil {
+			b.Fatalf("GetDashboardState: %v", err)
+		}
+		if _, err := json.Marshal(st); err != nil {
+			b.Fatalf("json.Marshal(DashboardState): %v", err)
 		}
 	}
 }

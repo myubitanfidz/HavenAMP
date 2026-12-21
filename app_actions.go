@@ -334,6 +334,7 @@ func (a *App) TrustLocalRootCA() (ssl.Status, error) {
     }
 
     sslMgr.InvalidateTrustCache()
+    a.invalidateDiagnosticsCache()
     if s.mailpit != nil && s.mailpit.IsInstalled() {
         if _, err := sslMgr.EnsureDomainCert(vhost.DefaultMailpitDomain); err != nil {
             return ssl.Status{}, err
@@ -476,6 +477,7 @@ func (a *App) ToggleProjectSSL(id string, enabled bool) (ProjectSyncResult, erro
     if enabled && !sslMgr.Status().RootTrusted {
         result.Warning = "HTTPS aktif pada Nginx, tetapi Root CA belum dipasang ke Windows (klik Pasang Root CA agar browser tidak menampilkan peringatan)"
     }
+    a.invalidateDiagnosticsCache()
 
     return result, nil
 }
@@ -709,6 +711,8 @@ func (a *App) UpdateProjectProxyPort(projectID string, proxyPort int) ActionResu
     }
 
     stoppedDev, stopDevErr := a.stopProjectDevServer(proj.ID)
+    a.invalidateDevServerPresetCache(proj.RootPath)
+    a.invalidateDiagnosticsCache()
     target := fmt.Sprintf("127.0.0.1:%d", updated.ProxyPort)
     msg := fmt.Sprintf("Upstream reverse proxy %s diperbarui ke %s", updated.Domain, target)
     var warnings []string
@@ -742,6 +746,7 @@ func (a *App) RelocateProject(id string, newRootPath string) (ProjectSyncResult,
 
     _, _ = a.stopProjectQueueWorker(id)
     _, stopDevErr := a.stopProjectDevServer(id)
+    a.invalidateDevServerPresetCache("")
 
     result := a.syncVHostsAndHosts(s.registry, s.vhostGen, s.nginx, s.paths, s.runHosts, s.mailpit)
     if stopDevErr != nil {
@@ -772,6 +777,7 @@ func (a *App) RemoveProject(id string) (ProjectSyncResult, error) {
     }
     _, _ = a.stopProjectQueueWorker(id)
     _, stopDevErr := a.stopProjectDevServer(id)
+    a.invalidateDevServerPresetCache("")
 
     removed, err := s.registry.Remove(id)
     if err != nil {
@@ -1485,6 +1491,7 @@ func (a *App) syncVHostsAndHosts(
     }
 
     result.Warning = strings.Join(warnings, " | ")
+    a.invalidateDiagnosticsCache()
     return result
 }
 

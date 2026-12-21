@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -171,8 +172,68 @@ func (a *App) GetMailpitReleaseURL() string {
 }
 
 // InstallMailpit mengunduh dan memasang rilis terbaru Mailpit secara on-demand ke runtime/bin/mailpit/mailpit.exe.
-// Jika Mailpit sedang berjalan, layanan dihentikan sementara agar Windows melepas kunci berkas lalu dinyalakan ulang.
+// Unduhan dan verifikasi SHA-256 dieksekusi ke direktori staging di luar opMu; opMu hanya dikunci pada fase
+// kritis stop-swap-restart biner agar layanan lain tidak terblokir selama unduhan.
 func (a *App) InstallMailpit() (ActionResult, error) {
+	a.mailpitInstallMu.Lock()
+	defer a.mailpitInstallMu.Unlock()
+
+	if a.quitting.Load() {
+		return ActionResult{Success: false, Message: "Aplikasi sedang ditutup"}, errors.New("aplikasi sedang ditutup")
+	}
+
+	initialSnap, err := a.snapshot()
+	if err != nil {
+		return ActionResult{}, err
+	}
+
+	baseCtx := a.lifecycleContext()
+	if initialSnap.ctx != nil {
+		baseCtx = initialSnap.ctx
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, mailpitInstallTimeout)
+	defer cancel()
+
+	// Jalur stub kustom untuk unit test legacy yang memverifikasi stop->install->start langsung.
+	if initialSnap.installMailpitFn != nil {
+		a.opMu.Lock()
+		defer a.opMu.Unlock()
+
+		if a.quitting.Load() {
+			return ActionResult{Success: false, Message: "Aplikasi sedang ditutup"}, errors.New("aplikasi sedang ditutup")
+		}
+		s, snapErr := a.snapshot()
+		if snapErr != nil {
+			return ActionResult{}, snapErr
+		}
+		wasRunning := s.mailpit != nil && s.mailpit.Status().Running
+		if wasRunning {
+			if err := s.mailpit.Stop(); err != nil {
+				return ActionResult{}, fmt.Errorf("gagal menghentikan Mailpit sebelum instalasi: %w", err)
+			}
+		}
+		res, installErr := s.installMailpitFn(ctx, s.paths.MailpitBinary(), installer.MailpitInstallOptions{})
+		if installErr != nil {
+			if wasRunning {
+				_ = s.mailpit.Start()
+			}
+			a.refreshTrayTooltip()
+			return ActionResult{}, installErr
+		}
+		return a.finalizeMailpitBinaryInstallLocked(s, wasRunning, res, "dipasang")
+	}
+
+	// Jalur produksi: unduh dan verifikasi SHA-256 ke staging DI LUAR opMu.Lock().
+	stageFn := initialSnap.stageMailpitFn
+	if stageFn == nil {
+		stageFn = installer.StageLatestMailpit
+	}
+	staged, stageErr := stageFn(ctx, filepath.Dir(initialSnap.paths.MailpitBinary()), installer.MailpitInstallOptions{})
+	if stageErr != nil {
+		return ActionResult{}, stageErr
+	}
+	defer staged.Cleanup()
+
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
 
@@ -192,19 +253,7 @@ func (a *App) InstallMailpit() (ActionResult, error) {
 		}
 	}
 
-	baseCtx := s.ctx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
-	ctx, cancel := context.WithTimeout(baseCtx, mailpitInstallTimeout)
-	defer cancel()
-
-	installFn := s.installMailpitFn
-	if installFn == nil {
-		installFn = installer.InstallLatestMailpit
-	}
-
-	res, installErr := installFn(ctx, s.paths.MailpitBinary(), installer.MailpitInstallOptions{})
+	res, installErr := installer.ApplyStagedMailpit(staged, s.paths.MailpitBinary())
 	if installErr != nil {
 		if wasRunning {
 			_ = s.mailpit.Start()
@@ -218,23 +267,25 @@ func (a *App) InstallMailpit() (ActionResult, error) {
 
 // ImportMailpitBinary membuka dialog pilih berkas lokal (.zip atau .exe) untuk memasang atau mengganti
 // biner Mailpit secara offline dengan validasi Zip-Slip/PE header dan restart aman bila sedang aktif.
+// Dialog pemilih berkas dijalankan di luar opMu dengan guard anti-double-open agar tidak memblokir layanan lain.
 func (a *App) ImportMailpitBinary() ActionResult {
-	a.opMu.Lock()
-	defer a.opMu.Unlock()
-
 	if a.quitting.Load() {
 		return ActionResult{Success: false, Message: "Aplikasi sedang ditutup"}
 	}
+	if !a.mailpitDialogOpen.CompareAndSwap(false, true) {
+		return ActionResult{Success: false, Message: "Dialog pemilihan berkas Mailpit sudah terbuka"}
+	}
+	defer a.mailpitDialogOpen.Store(false)
 
-	s, err := a.snapshot()
+	dialogSnap, err := a.snapshot()
 	if err != nil {
 		return ActionResult{Success: false, Message: err.Error()}
 	}
 
 	const dialogTitle = "Pilih Arsip ZIP atau Biner Mailpit"
 	var selectedPath string
-	if s.selectMailpitFileFn != nil {
-		selectedPath, err = s.selectMailpitFileFn(dialogTitle)
+	if dialogSnap.selectMailpitFileFn != nil {
+		selectedPath, err = dialogSnap.selectMailpitFileFn(dialogTitle)
 	} else {
 		var ctx context.Context
 		ctx, err = a.wailsContext()
@@ -263,6 +314,18 @@ func (a *App) ImportMailpitBinary() ActionResult {
 			Success: false,
 			Message: "Import Mailpit dibatalkan",
 		}
+	}
+
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+
+	if a.quitting.Load() {
+		return ActionResult{Success: false, Message: "Aplikasi sedang ditutup"}
+	}
+
+	s, err := a.snapshot()
+	if err != nil {
+		return ActionResult{Success: false, Message: err.Error()}
 	}
 
 	wasRunning := s.mailpit != nil && s.mailpit.Status().Running
@@ -301,6 +364,7 @@ func (a *App) finalizeMailpitBinaryInstallLocked(
 	actionVerb string,
 ) (ActionResult, error) {
 	setup.InvalidateRuntimeSizeCache()
+	drivers.InvalidateInstalledCache(s.paths.MailpitBinary())
 	if s.versionCache != nil {
 		s.versionCache.Invalidate(s.paths.MailpitBinary())
 	}

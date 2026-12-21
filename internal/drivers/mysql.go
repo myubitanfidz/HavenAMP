@@ -86,7 +86,7 @@ func NewMySQLDriver(pm *core.ProcessManager, cfg MySQLConfig) *MySQLDriver {
 
 func (d *MySQLDriver) ID() string          { return mysqlProcessID }
 func (d *MySQLDriver) DisplayName() string { return "MySQL" }
-func (d *MySQLDriver) IsInstalled() bool   { return fileExists(d.cfg.Paths.MySQLBinary()) }
+func (d *MySQLDriver) IsInstalled() bool   { return cachedFileExists(d.cfg.Paths.MySQLBinary()) }
 
 func (d *MySQLDriver) LogFiles() []string {
     return []string{
@@ -134,7 +134,7 @@ func (d *MySQLDriver) WriteConfig() error {
     }
 
     content := d.renderConfig()
-    if err := os.WriteFile(d.cfg.Paths.MySQLConfFile(), []byte(content), 0o644); err != nil {
+    if err := core.WriteFileAtomic(d.cfg.Paths.MySQLConfFile(), []byte(content), 0o644); err != nil {
         return fmt.Errorf("gagal menulis konfigurasi MySQL %s: %w", d.cfg.Paths.MySQLConfFile(), err)
     }
     return nil
@@ -271,9 +271,9 @@ func (d *MySQLDriver) Reload() error {
 
 func (d *MySQLDriver) Status() ServiceStatus {
     info := d.pm.Status(mysqlProcessID)
-    pids := make([]int, 0, 1)
+    pids := emptyPIDs
     if info.Running && info.PID > 0 {
-        pids = append(pids, info.PID)
+        pids = []int{info.PID}
     }
 
     return ServiceStatus{

@@ -91,8 +91,8 @@ func (a *App) SetActiveMobileTarget(targetID string) ActionResult {
 
 // StartAndroidAVD launches an Android Virtual Device as a detached process.
 func (a *App) StartAndroidAVD(avdName string, coldBoot bool) ActionResult {
-	a.opMu.Lock()
-	defer a.opMu.Unlock()
+	a.mobileOpMu.Lock()
+	defer a.mobileOpMu.Unlock()
 
 	s, err := a.snapshot()
 	if err != nil {
@@ -108,8 +108,8 @@ func (a *App) StartAndroidAVD(avdName string, coldBoot bool) ActionResult {
 
 // MirrorAndroidDevice launches scrcpy for the specified ADB device serial.
 func (a *App) MirrorAndroidDevice(serial string, screenOff bool) ActionResult {
-	a.opMu.Lock()
-	defer a.opMu.Unlock()
+	a.mobileOpMu.Lock()
+	defer a.mobileOpMu.Unlock()
 
 	s, err := a.snapshot()
 	if err != nil {
@@ -125,8 +125,8 @@ func (a *App) MirrorAndroidDevice(serial string, screenOff bool) ActionResult {
 
 // SwitchAndroidDeviceToWiFi switches a USB-connected Android device to wireless ADB on port 5555.
 func (a *App) SwitchAndroidDeviceToWiFi(serial string) ActionResult {
-	a.opMu.Lock()
-	defer a.opMu.Unlock()
+	a.mobileOpMu.Lock()
+	defer a.mobileOpMu.Unlock()
 
 	s, err := a.snapshot()
 	if err != nil {
@@ -143,8 +143,8 @@ func (a *App) SwitchAndroidDeviceToWiFi(serial string) ActionResult {
 
 // ConnectWirelessAndroidDevice connects ADB to a wireless host:port endpoint.
 func (a *App) ConnectWirelessAndroidDevice(address string) ActionResult {
-	a.opMu.Lock()
-	defer a.opMu.Unlock()
+	a.mobileOpMu.Lock()
+	defer a.mobileOpMu.Unlock()
 
 	s, err := a.snapshot()
 	if err != nil {
@@ -164,8 +164,8 @@ func (a *App) ConnectWirelessAndroidDevice(address string) ActionResult {
 
 // PairWirelessAndroidDevice pairs ADB with a wireless debugging endpoint using a 6-digit code.
 func (a *App) PairWirelessAndroidDevice(address string, code string) ActionResult {
-	a.opMu.Lock()
-	defer a.opMu.Unlock()
+	a.mobileOpMu.Lock()
+	defer a.mobileOpMu.Unlock()
 
 	s, err := a.snapshot()
 	if err != nil {
@@ -185,8 +185,8 @@ func (a *App) PairWirelessAndroidDevice(address string, code string) ActionResul
 
 // DisconnectWirelessAndroidDevice disconnects a wireless ADB endpoint.
 func (a *App) DisconnectWirelessAndroidDevice(address string) ActionResult {
-	a.opMu.Lock()
-	defer a.opMu.Unlock()
+	a.mobileOpMu.Lock()
+	defer a.mobileOpMu.Unlock()
 
 	s, err := a.snapshot()
 	if err != nil {

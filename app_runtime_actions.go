@@ -94,6 +94,8 @@ func (a *App) InstallBinaryZip(zipPath string, activateAfterInstall bool) (insta
 	}
 
 	setup.InvalidateRuntimeSizeCache()
+	a.invalidateDiscoveryCaches()
+	a.invalidateDiagnosticsCache()
 
 	if a.versionCache != nil {
 		switch info.Kind {
@@ -109,6 +111,7 @@ func (a *App) InstallBinaryZip(zipPath string, activateAfterInstall bool) (insta
 	}
 
 	if info.Kind == installer.KindPHP {
+		nextCfg := cfg.Clone()
 		if shouldActivatePHP {
 			targetDir, err := sys.SwitchPHPVersion(paths.PHPDir(), res.VersionName)
 			if err != nil {
@@ -121,24 +124,29 @@ func (a *App) InstallBinaryZip(zipPath string, activateAfterInstall bool) (insta
 			if _, statErr := os.Stat(iniPath); statErr == nil {
 				_, _ = sys.EnableAvailableExtensions(iniPath, targetDir, setup.DefaultPHPExtensions)
 			}
+			nextCfg.ActivePHPVersion = res.VersionName
+		}
 
-			cfg.ActivePHPVersion = res.VersionName
-			cfgPath := filepath.Join(paths.Root, "config", "app.json")
-			if err := config.Save(cfgPath, cfg); err != nil {
-				return res, fmt.Errorf("paket PHP terpasang, tetapi gagal menyimpan app.json: %w", err)
-			}
+		prepared, prepErr := a.preparePHPState(nextCfg, nil)
+		if prepErr != nil {
+			return res, fmt.Errorf("paket PHP terpasang, tetapi gagal menyegarkan state PHP: %w", prepErr)
+		}
+		cfgPath := filepath.Join(paths.Root, "config", "app.json")
+		if err := config.Save(cfgPath, prepared.cfg); err != nil {
+			return res, fmt.Errorf("paket PHP terpasang, tetapi gagal menyimpan app.json: %w", err)
+		}
 
-			a.stateMu.Lock()
-			a.cfg.ActivePHPVersion = res.VersionName
-			_ = a.refreshPHPStateLocked()
-			_ = config.Save(cfgPath, a.cfg)
-			a.stateMu.Unlock()
+		a.stateMu.Lock()
+		a.applyPreparedPHPStateLocked(prepared)
+		a.stateMu.Unlock()
+		if a.versionCache != nil {
+			a.versionCache.Reset()
+		}
+		if shouldActivatePHP {
 			res.Activated = true
-		} else {
-			a.stateMu.Lock()
-			_ = a.refreshPHPStateLocked()
-			_ = config.Save(filepath.Join(paths.Root, "config", "app.json"), a.cfg)
-			a.stateMu.Unlock()
+		}
+		if restartDriver != nil && prepared.php != nil {
+			restartDriver = prepared.php
 		}
 	}
 
@@ -215,30 +223,40 @@ func (a *App) DuplicateDatabase(sourceName string, targetName string) ActionResu
 		}
 	}
 
-	a.opMu.Lock()
-	defer a.opMu.Unlock()
+	a.dbOpMu.Lock()
+	defer a.dbOpMu.Unlock()
 
+	// Kunci opMu hanya sejenak untuk memeriksa status MySQL/quitting dan mendaftarkan kloning aktif
+	// sehingga StopService("mysql") ditolak selama kloning berjalan tanpa memblokir layanan non-MySQL.
+	a.opMu.Lock()
+	if a.quitting.Load() {
+		a.opMu.Unlock()
+		return ActionResult{Success: false, Message: "Aplikasi sedang ditutup"}
+	}
 	s, err := a.snapshot()
 	if err != nil {
+		a.opMu.Unlock()
 		return ActionResult{Success: false, Message: err.Error()}
 	}
 	if s.mysql == nil || !s.mysql.Status().Running {
+		a.opMu.Unlock()
 		return ActionResult{
 			Success: false,
 			Message: "MySQL sedang berhenti; nyalakan layanan MySQL terlebih dahulu",
 		}
 	}
 	if s.dbMgr == nil {
+		a.opMu.Unlock()
 		return ActionResult{
 			Success: false,
 			Message: "Manajer database MySQL belum siap",
 		}
 	}
+	a.dbCloneActive.Add(1)
+	a.opMu.Unlock()
+	defer a.dbCloneActive.Add(-1)
 
-	baseCtx := s.ctx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
+	baseCtx := a.lifecycleContext()
 	if err := s.dbMgr.CloneDatabaseStreaming(baseCtx, source, target); err != nil {
 		return ActionResult{
 			Success: false,

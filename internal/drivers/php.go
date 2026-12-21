@@ -87,7 +87,7 @@ func NewPHPDriver(pm *core.ProcessManager, cfg PHPConfig) *PHPDriver {
 
 func (d *PHPDriver) ID() string          { return phpDriverID }
 func (d *PHPDriver) DisplayName() string { return "PHP FastCGI Pool" }
-func (d *PHPDriver) IsInstalled() bool   { return fileExists(d.cgiBinaryPath()) }
+func (d *PHPDriver) IsInstalled() bool   { return cachedFileExists(d.cgiBinaryPath()) }
 
 func (d *PHPDriver) LogFiles() []string {
     return []string{
@@ -245,27 +245,40 @@ func (d *PHPDriver) Reload() error {
     return d.Start()
 }
 
-func (d *PHPDriver) Status() ServiceStatus {
-    pids := make([]int, 0, d.cfg.WorkerCount)
+func (d *PHPDriver) appendRunningPIDs(dst []int) ([]int, bool) {
+    running := false
     for i := 0; i < d.cfg.WorkerCount; i++ {
         info := d.pm.Status(d.workerID(i))
         if info.Running && info.PID > 0 {
-            pids = append(pids, info.PID)
+            running = true
+            dst = append(dst, info.PID)
         }
     }
+    return dst, running
+}
 
+func (d *PHPDriver) lastErrorValue() string {
     d.mu.Lock()
     lastErr := d.lastError
     d.mu.Unlock()
+    return lastErr
+}
+
+func (d *PHPDriver) Status() ServiceStatus {
+    var pids []int
+    pids, running := d.appendRunningPIDs(pids)
+    if len(pids) == 0 {
+        pids = emptyPIDs
+    }
 
     return ServiceStatus{
         ID:        d.ID(),
         Name:      d.DisplayName(),
         Installed: d.IsInstalled(),
-        Running:   len(pids) > 0,
+        Running:   running,
         Port:      d.cfg.BasePort,
         PIDs:      pids,
-        LastError: lastErr,
+        LastError: d.lastErrorValue(),
     }
 }
 

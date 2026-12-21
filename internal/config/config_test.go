@@ -512,3 +512,99 @@ func TestEffectiveProjectTypeAndValidateProxyPort(t *testing.T) {
         }
     }
 }
+
+func TestAppConfigCloneIsolatesMaps(t *testing.T) {
+    orig := DefaultAppConfig()
+    orig.SetNgrokAuthToken("secret-token")
+    orig.PHPVersionPorts = map[string]int{"php-8.2": 9082, "php-8.3": 9083}
+    orig.PHPVersionDirs = map[string]string{"php-8.3": `D:\php-8.3`}
+
+    cloned := orig.Clone()
+    cloned.PHPVersionPorts["php-8.2"] = 9999
+    cloned.PHPVersionPorts["php-8.4"] = 9084
+    cloned.PHPVersionDirs["php-8.3"] = `E:\mutated`
+    cloned.PHPVersionDirs["php-8.4"] = `E:\php-8.4`
+
+    if orig.PHPVersionPorts["php-8.2"] != 9082 || len(orig.PHPVersionPorts) != 2 {
+        t.Fatalf("mutating clone PHPVersionPorts leaked into original: %+v", orig.PHPVersionPorts)
+    }
+    if orig.PHPVersionDirs["php-8.3"] != `D:\php-8.3` || len(orig.PHPVersionDirs) != 1 {
+        t.Fatalf("mutating clone PHPVersionDirs leaked into original: %+v", orig.PHPVersionDirs)
+    }
+    if cloned.NgrokAuthToken() != "secret-token" {
+        t.Fatalf("Clone dropped ngrokAuthToken: got %q", cloned.NgrokAuthToken())
+    }
+
+    nilMaps := DefaultAppConfig().Clone()
+    if nilMaps.PHPVersionPorts != nil || nilMaps.PHPVersionDirs != nil {
+        t.Fatalf("Clone should preserve nil maps for omitempty JSON: %+v %+v", nilMaps.PHPVersionPorts, nilMaps.PHPVersionDirs)
+    }
+}
+
+func TestConfigValidateMultiPHPWorkerRangeConflicts(t *testing.T) {
+    cases := []struct {
+        name  string
+        build func() AppConfig
+    }{
+        {
+            name: "single php worker range hits Mailpit HTTP port",
+            build: func() AppConfig {
+                c := DefaultAppConfig()
+                c.PHPPoolWorkers = 4
+                c.MailpitHTTPPort = 8025
+                c.PHPVersionPorts = map[string]int{"php-8.3": 8023}
+                return c
+            },
+        },
+        {
+            name: "active multi-php worker range hits Mailpit SMTP port",
+            build: func() AppConfig {
+                c := DefaultAppConfig()
+                c.PHPPoolWorkers = 4
+                c.MailpitSMTPPort = 1025
+                c.ActivePHPVersion = "php-8.3"
+                c.PHPVersionPorts = map[string]int{"php-8.2": 9082, "php-8.3": 1023}
+                return c
+            },
+        },
+        {
+            name: "non-global php base port hits Mailpit HTTP port",
+            build: func() AppConfig {
+                c := DefaultAppConfig()
+                c.ActivePHPVersion = "php-8.3"
+                c.MailpitHTTPPort = 8025
+                c.PHPVersionPorts = map[string]int{"php-8.2": 8025, "php-8.3": 9083}
+                return c
+            },
+        },
+        {
+            name: "primary PHPCGIBase multi-worker range overlaps second php version",
+            build: func() AppConfig {
+                c := DefaultAppConfig()
+                c.Ports.PHPCGIBase = 9001
+                c.PHPPoolWorkers = 4 // 9001..9004
+                c.ActivePHPVersion = "php-8.2"
+                c.PHPVersionPorts = map[string]int{"php-8.2": 9001, "php-8.3": 9003}
+                return c
+            },
+        },
+        {
+            name: "worker range exceeds 65535",
+            build: func() AppConfig {
+                c := DefaultAppConfig()
+                c.PHPPoolWorkers = 4
+                c.ActivePHPVersion = "php-8.3"
+                c.PHPVersionPorts = map[string]int{"php-8.2": 9082, "php-8.3": 65534}
+                return c
+            },
+        },
+    }
+
+    for _, tc := range cases {
+        t.Run(tc.name, func(t *testing.T) {
+            if err := Validate(tc.build()); err == nil {
+                t.Fatalf("%s: expected Validate to reject conflict, got nil", tc.name)
+            }
+        })
+    }
+}

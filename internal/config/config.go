@@ -4,11 +4,13 @@ import (
     "encoding/json"
     "errors"
     "fmt"
+    "maps"
     "os"
     "path/filepath"
     "sort"
     "strings"
 
+    "havenamp/internal/core"
     "havenamp/internal/sys"
 )
 
@@ -94,6 +96,14 @@ func (c *AppConfig) SetNgrokAuthToken(token string) {
 // HasNgrokAuthToken memeriksa apakah authtoken ngrok sudah tersimpan pada konfigurasi.
 func (c AppConfig) HasNgrokAuthToken() bool {
     return strings.TrimSpace(c.ngrokAuthToken) != ""
+}
+
+// Clone mengembalikan salinan AppConfig dengan map PHPVersionPorts dan PHPVersionDirs yang terisolasi.
+func (c AppConfig) Clone() AppConfig {
+    out := c
+    out.PHPVersionPorts = maps.Clone(c.PHPVersionPorts)
+    out.PHPVersionDirs = maps.Clone(c.PHPVersionDirs)
+    return out
 }
 
 type diskAppConfig struct {
@@ -220,19 +230,80 @@ func Validate(cfg AppConfig) error {
         }
         sort.Strings(verKeys)
 
-        seenPHPPorts := make(map[int]string, len(verKeys))
+        activeVer := strings.TrimSpace(cfg.ActivePHPVersion)
+        effectiveWorkers := EffectivePHPWorkers(cfg)
+
+        seenBasePorts := make(map[int]string, len(verKeys))
+        primaryOwner := ""
         for _, verID := range verKeys {
             port := cfg.PHPVersionPorts[verID]
             if err := validatePortRange("PHP "+verID, port); err != nil {
                 return err
             }
-            if port == cfg.Ports.HTTP || port == cfg.Ports.HTTPS || port == cfg.Ports.MySQL {
-                return fmt.Errorf("port PHP %s (%d) bentrok dengan port layanan inti", verID, port)
-            }
-            if prevVer, clash := seenPHPPorts[port]; clash {
+            if prevVer, clash := seenBasePorts[port]; clash {
                 return fmt.Errorf("port PHP %d bentrok antara versi %s dan %s", port, prevVer, verID)
             }
-            seenPHPPorts[port] = verID
+            seenBasePorts[port] = verID
+            if port == cfg.Ports.PHPCGIBase {
+                primaryOwner = verID
+            }
+        }
+
+        checkCorePortConflict := func(verID string, port int) error {
+            switch port {
+            case cfg.Ports.HTTP:
+                return fmt.Errorf("port PHP %s (%d) bentrok dengan port HTTP (%d)", verID, port, cfg.Ports.HTTP)
+            case cfg.Ports.HTTPS:
+                return fmt.Errorf("port PHP %s (%d) bentrok dengan port HTTPS (%d)", verID, port, cfg.Ports.HTTPS)
+            case cfg.Ports.MySQL:
+                return fmt.Errorf("port PHP %s (%d) bentrok dengan port MySQL (%d)", verID, port, cfg.Ports.MySQL)
+            case cfg.MailpitSMTPPort:
+                return fmt.Errorf("port PHP %s (%d) bentrok dengan port Mailpit SMTP (%d)", verID, port, cfg.MailpitSMTPPort)
+            case cfg.MailpitHTTPPort:
+                return fmt.Errorf("port PHP %s (%d) bentrok dengan port Mailpit HTTP (%d)", verID, port, cfg.MailpitHTTPPort)
+            }
+            return nil
+        }
+
+        primaryRangeEnd := cfg.Ports.PHPCGIBase + effectiveWorkers - 1
+        for _, verID := range verKeys {
+            port := cfg.PHPVersionPorts[verID]
+
+            // Konsisten dengan alokasi worker di internal/drivers/php_pool.go:
+            // - Versi tunggal atau versi utama/aktif memakai rentang multi-worker (effectiveWorkers).
+            // - Versi non-global pada layout multi-PHP memakai 1 worker dan tidak boleh masuk ke
+            //   rentang worker pool utama (PHPCGIBase .. PHPCGIBase+effectiveWorkers-1).
+            workerCount := 1
+            isPrimaryRangeOwner := len(verKeys) == 1 || port == cfg.Ports.PHPCGIBase
+            isActiveMulti := len(verKeys) > 1 && activeVer != "" && strings.EqualFold(strings.TrimSpace(verID), activeVer)
+            if isPrimaryRangeOwner || isActiveMulti {
+                workerCount = effectiveWorkers
+            }
+
+            lastPort := port + workerCount - 1
+            if lastPort > MaxValidPort {
+                return fmt.Errorf("rentang port PHP %s (%d-%d) melebihi batas port %d", verID, port, lastPort, MaxValidPort)
+            }
+
+            if !isPrimaryRangeOwner && port > cfg.Ports.PHPCGIBase && port <= primaryRangeEnd {
+                owner := primaryOwner
+                if owner == "" {
+                    owner = fmt.Sprintf("PHP-CGI utama (%d-%d)", cfg.Ports.PHPCGIBase, primaryRangeEnd)
+                }
+                return fmt.Errorf("port PHP %d bentrok antara versi %s dan %s", port, owner, verID)
+            }
+
+            for i := 0; i < workerCount; i++ {
+                p := port + i
+                if err := checkCorePortConflict(verID, p); err != nil {
+                    return err
+                }
+                if isPrimaryRangeOwner && i > 0 {
+                    if otherVer, clash := seenBasePorts[p]; clash && otherVer != verID {
+                        return fmt.Errorf("port PHP %d bentrok antara versi %s dan %s", p, verID, otherVer)
+                    }
+                }
+            }
         }
     }
 
@@ -293,17 +364,8 @@ func Save(filePath string, cfg AppConfig) error {
     }
     payload = append(payload, '\n')
 
-    tmpPath := filePath + ".tmp"
-    if err := os.WriteFile(tmpPath, payload, 0o600); err != nil {
-        return fmt.Errorf("gagal menulis file sementara konfigurasi: %w", err)
-    }
-    if err := sys.RestrictPathACL(tmpPath); err != nil {
-        _ = os.Remove(tmpPath)
-        return fmt.Errorf("gagal mengunci ACL file konfigurasi: %w", err)
-    }
-    if err := os.Rename(tmpPath, filePath); err != nil {
-        _ = os.Remove(tmpPath)
-        return fmt.Errorf("gagal mengganti file konfigurasi secara atomik: %w", err)
+    if err := core.WriteFileAtomic(filePath, payload, 0o600, core.WithRestrictACL(sys.RestrictPathACL)); err != nil {
+        return fmt.Errorf("gagal menyimpan file konfigurasi secara atomik: %w", err)
     }
     return nil
 }
