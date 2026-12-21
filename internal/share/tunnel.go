@@ -94,6 +94,11 @@ type DownloadProgress struct {
     Percent    int    `json:"percent"`
 }
 
+type startingTunnel struct {
+    cancel context.CancelFunc
+    done   chan struct{}
+}
+
 type activeTunnel struct {
     info      TunnelInfo
     proc      *core.JobProcess
@@ -119,7 +124,7 @@ type Manager struct {
     minBinaryBytes     int64
     mu                 sync.Mutex
     tunnels            map[string]*activeTunnel
-    starting           map[string]struct{}
+    starting           map[string]*startingTunnel
     ngrokToken         string
     ngrokTokenMasked   string
     buildCmd           func(binary string, opts StartOptions) *exec.Cmd
@@ -149,7 +154,7 @@ func NewManager(binDir string, logsDir string) *Manager {
         httpClient:               &http.Client{Timeout: downloadTimeout},
         minBinaryBytes:   minValidBinaryBytes,
         tunnels:          make(map[string]*activeTunnel),
-        starting:         make(map[string]struct{}),
+        starting:         make(map[string]*startingTunnel),
     }
     m.buildCmd = m.defaultCommand
     return m
@@ -686,31 +691,52 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (TunnelInfo, err
     }
     opts.Provider = provider
 
+    baseCtx := ctx
+    if baseCtx == nil {
+        baseCtx = context.Background()
+    }
+    if err := baseCtx.Err(); err != nil {
+        return TunnelInfo{}, fmt.Errorf("memulai tunnel dibatalkan: %w", err)
+    }
+    startCtx, startCancel := context.WithCancel(baseCtx)
+    st := &startingTunnel{
+        cancel: startCancel,
+        done:   make(chan struct{}),
+    }
+
     m.mu.Lock()
     if existing, exists := m.tunnels[opts.ProjectID]; exists && existing.info.Running {
         info := existing.info
         m.mu.Unlock()
+        startCancel()
+        close(st.done)
         return info, nil
     }
     if _, busy := m.starting[opts.ProjectID]; busy {
         m.mu.Unlock()
+        startCancel()
+        close(st.done)
         return TunnelInfo{}, fmt.Errorf("tunnel untuk proyek %q sedang dalam proses dinyalakan", opts.ProjectID)
     }
     if m.starting == nil {
-        m.starting = make(map[string]struct{})
+        m.starting = make(map[string]*startingTunnel)
     }
-    m.starting[opts.ProjectID] = struct{}{}
+    m.starting[opts.ProjectID] = st
     m.mu.Unlock()
 
-    released := false
     defer func() {
-        if released {
-            return
-        }
         m.mu.Lock()
-        delete(m.starting, opts.ProjectID)
+        if cur, ok := m.starting[opts.ProjectID]; ok && cur == st {
+            delete(m.starting, opts.ProjectID)
+        }
         m.mu.Unlock()
+        startCancel()
+        close(st.done)
     }()
+
+    if err := startCtx.Err(); err != nil {
+        return TunnelInfo{}, fmt.Errorf("memulai tunnel dibatalkan: %w", err)
+    }
 
     var (
         binPath       string
@@ -738,6 +764,11 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (TunnelInfo, err
     logFile, err := openProviderTunnelLog(m.logsDir, provider)
     if err != nil {
         return TunnelInfo{}, err
+    }
+
+    if err := startCtx.Err(); err != nil {
+        closeQuietly(logFile)
+        return TunnelInfo{}, fmt.Errorf("memulai tunnel dibatalkan: %w", err)
     }
 
     pr, pw := io.Pipe()
@@ -790,16 +821,24 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (TunnelInfo, err
     go m.waitExit(opts.ProjectID, entry, pw, logFile, readerDone)
 
     m.mu.Lock()
+    if err := startCtx.Err(); err != nil {
+        m.mu.Unlock()
+        _ = proc.Close()
+        <-entry.done
+        return TunnelInfo{}, fmt.Errorf("memulai tunnel %s dibatalkan: %w", providerLabel, err)
+    }
     m.tunnels[opts.ProjectID] = entry
-    delete(m.starting, opts.ProjectID)
-    released = true
     m.mu.Unlock()
 
-    waitCtx, cancel := ensureTimeout(ctx, m.startTimeout)
+    waitCtx, cancel := ensureTimeout(startCtx, m.startTimeout)
     defer cancel()
 
     select {
     case publicURL := <-urlCh:
+        if err := startCtx.Err(); err != nil {
+            _ = m.stopActiveTunnel(opts.ProjectID)
+            return TunnelInfo{}, fmt.Errorf("memulai tunnel %s dibatalkan: %w", providerLabel, err)
+        }
         m.mu.Lock()
         entry.info.PublicURL = publicURL
         result := entry.info
@@ -811,7 +850,10 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (TunnelInfo, err
         return TunnelInfo{}, fmt.Errorf("%s berhenti sebelum URL publik terbentuk (%s)", providerLabel, entry.tailSummary())
 
     case <-waitCtx.Done():
-        _ = m.Stop(opts.ProjectID)
+        _ = m.stopActiveTunnel(opts.ProjectID)
+        if startCtx.Err() != nil {
+            return TunnelInfo{}, fmt.Errorf("memulai tunnel %s dibatalkan: %w", providerLabel, startCtx.Err())
+        }
         if provider == ProviderNgrok {
             return TunnelInfo{}, fmt.Errorf("batas waktu menunggu URL publik ngrok habis (%s)", entry.tailSummary())
         }
@@ -819,8 +861,7 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (TunnelInfo, err
     }
 }
 
-// Stop menghentikan pohon proses cloudflared milik satu proyek.
-func (m *Manager) Stop(projectID string) error {
+func (m *Manager) stopActiveTunnel(projectID string) error {
     m.mu.Lock()
     entry, exists := m.tunnels[projectID]
     if !exists {
@@ -852,32 +893,92 @@ func (m *Manager) Stop(projectID string) error {
     }
 }
 
-// StopAll menghentikan seluruh sesi Quick Tunnel yang sedang berjalan secara paralel.
+// Stop menghentikan pohon proses tunnel milik satu proyek (termasuk yang masih booting di m.starting).
+func (m *Manager) Stop(projectID string) error {
+    m.mu.Lock()
+    st := m.starting[projectID]
+    m.mu.Unlock()
+
+    if st != nil {
+        st.cancel()
+    }
+
+    stopErr := m.stopActiveTunnel(projectID)
+
+    if st != nil {
+        timer := time.NewTimer(defaultStopTimeout)
+        select {
+        case <-st.done:
+        case <-timer.C:
+            if stopErr == nil {
+                stopErr = fmt.Errorf("tunnel proyek %q melewati batas waktu pembatalan saat booting", projectID)
+            }
+        }
+        timer.Stop()
+        if extraErr := m.stopActiveTunnel(projectID); extraErr != nil && stopErr == nil {
+            stopErr = extraErr
+        }
+    }
+    return stopErr
+}
+
+// StopAll menghentikan seluruh sesi Quick Tunnel yang sedang berjalan maupun yang masih booting secara paralel.
 func (m *Manager) StopAll() error {
     m.mu.Lock()
     ids := make([]string, 0, len(m.tunnels))
     for id := range m.tunnels {
         ids = append(ids, id)
     }
+    booting := make([]*startingTunnel, 0, len(m.starting))
+    for _, st := range m.starting {
+        booting = append(booting, st)
+    }
     m.mu.Unlock()
 
-    if len(ids) == 0 {
-        return nil
-    }
-    if len(ids) == 1 {
-        return m.Stop(ids[0])
+    for _, st := range booting {
+        st.cancel()
     }
 
-    errs := make([]error, len(ids))
-    var wg sync.WaitGroup
-    for i, id := range ids {
-        wg.Add(1)
-        go func(idx int, projectID string) {
-            defer wg.Done()
-            errs[idx] = m.Stop(projectID)
-        }(i, id)
+    var errs []error
+    if len(ids) > 0 {
+        stopErrs := make([]error, len(ids))
+        var wg sync.WaitGroup
+        for i, id := range ids {
+            wg.Add(1)
+            go func(idx int, projectID string) {
+                defer wg.Done()
+                stopErrs[idx] = m.stopActiveTunnel(projectID)
+            }(i, id)
+        }
+        wg.Wait()
+        errs = append(errs, stopErrs...)
     }
-    wg.Wait()
+
+    if len(booting) > 0 {
+        deadline := time.NewTimer(defaultStopTimeout)
+        defer deadline.Stop()
+        for _, st := range booting {
+            select {
+            case <-st.done:
+            case <-deadline.C:
+                errs = append(errs, errors.New("batas waktu menunggu pembatalan tunnel yang sedang booting habis"))
+            }
+        }
+    }
+
+    // Sapu ulang jika ada tunnel yang sempat mendaftar tepat sebelum pembatalan selesai.
+    m.mu.Lock()
+    remaining := make([]string, 0, len(m.tunnels))
+    for id := range m.tunnels {
+        remaining = append(remaining, id)
+    }
+    m.mu.Unlock()
+    for _, id := range remaining {
+        if err := m.stopActiveTunnel(id); err != nil {
+            errs = append(errs, err)
+        }
+    }
+
     return errors.Join(errs...)
 }
 

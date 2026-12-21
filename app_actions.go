@@ -194,6 +194,18 @@ func (a *App) StartProjectShare(projectID string) (share.TunnelInfo, error) {
 
 // StartProjectShareWithProvider membuka tunnel publik sementara ke vhost lokal proyek memakai penyedia pilihan.
 func (a *App) StartProjectShareWithProvider(projectID string, provider string) (share.TunnelInfo, error) {
+    a.opMu.Lock()
+    if a.quitting.Load() {
+        a.opMu.Unlock()
+        return share.TunnelInfo{}, errors.New("aplikasi sedang ditutup")
+    }
+    lifeCtx := a.lifecycleContext()
+    if err := lifeCtx.Err(); err != nil {
+        a.opMu.Unlock()
+        return share.TunnelInfo{}, errors.New("aplikasi sedang ditutup")
+    }
+    a.opMu.Unlock()
+
     s, err := a.snapshot()
     if err != nil {
         return share.TunnelInfo{}, err
@@ -229,7 +241,7 @@ func (a *App) StartProjectShareWithProvider(projectID string, provider string) (
         targetURL = fmt.Sprintf("https://127.0.0.1:%d", httpsPort)
     }
 
-    return mgr.Start(context.Background(), share.StartOptions{
+    return mgr.Start(lifeCtx, share.StartOptions{
         Provider:   normProvider,
         ProjectID:  project.ID,
         Domain:     project.Domain,

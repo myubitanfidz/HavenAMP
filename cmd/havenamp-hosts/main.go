@@ -29,11 +29,12 @@ import (
 )
 
 const (
-    createNoWindowFlag  uint32 = 0x08000000
-    dnsFlushTimeout            = 5 * time.Second
-    maxDomainsFileBytes        = 512 * 1024
-    maxDomainsLines            = 2000
-    maxTrustCertBytes          = 64 * 1024
+    createNoWindowFlag   uint32 = 0x08000000
+    dnsFlushTimeout             = 5 * time.Second
+    defaultHelperTimeout        = 20 * time.Second
+    maxDomainsFileBytes         = 512 * 1024
+    maxDomainsLines             = 2000
+    maxTrustCertBytes           = 64 * 1024
 )
 
 var (
@@ -52,15 +53,49 @@ func main() {
     caName := flag.String("ca-name", ssl.RootCACommonName, "CommonName Root CA untuk penghapusan dari Windows Root Store")
     runtimeRoot := flag.String("runtime-root", "", "path direktori runtime HavenAMP untuk hardening ACL")
     skipFlush := flag.Bool("skip-flush", false, "lewati pembersihan cache DNS (untuk pengujian)")
+    timeout := flag.Duration("timeout", defaultHelperTimeout, "batas waktu eksekusi internal helper (mis. 20s)")
     flag.Parse()
 
-    if err := run(*action, *domainsFile, *hostsFile, *certFile, *caName, *runtimeRoot, *skipFlush); err != nil {
+    if err := runWithTimeout(*timeout, func(ctx context.Context) error {
+        return runWithContext(ctx, *action, *domainsFile, *hostsFile, *certFile, *caName, *runtimeRoot, *skipFlush)
+    }); err != nil {
         fmt.Fprintf(os.Stderr, "havenamp-hosts error: %v\n", err)
         os.Exit(1)
     }
 }
 
+func runWithTimeout(timeout time.Duration, fn func(ctx context.Context) error) error {
+    if timeout <= 0 {
+        timeout = defaultHelperTimeout
+    }
+    ctx, cancel := context.WithTimeout(context.Background(), timeout)
+    defer cancel()
+
+    errCh := make(chan error, 1)
+    go func() {
+        errCh <- fn(ctx)
+    }()
+
+    select {
+    case err := <-errCh:
+        return err
+    case <-ctx.Done():
+        return fmt.Errorf("havenamp-hosts melewati batas waktu internal (%s): %w", timeout, ctx.Err())
+    }
+}
+
 func run(action, domainsFile, hostsFile, certFile, caName, runtimeRoot string, skipFlush bool) error {
+    return runWithContext(context.Background(), action, domainsFile, hostsFile, certFile, caName, runtimeRoot, skipFlush)
+}
+
+func runWithContext(ctx context.Context, action, domainsFile, hostsFile, certFile, caName, runtimeRoot string, skipFlush bool) error {
+    if ctx == nil {
+        ctx = context.Background()
+    }
+    if err := ctx.Err(); err != nil {
+        return err
+    }
+
     switch action {
     case "sync":
         if strings.TrimSpace(domainsFile) == "" {
@@ -77,7 +112,7 @@ func run(action, domainsFile, hostsFile, certFile, caName, runtimeRoot string, s
             return err
         }
         if !skipFlush {
-            if err := flushWindowsDNS(); err != nil {
+            if err := flushWindowsDNSWithContext(ctx); err != nil {
                 return fmt.Errorf("file hosts diperbarui tetapi flush DNS gagal: %w", err)
             }
         }
@@ -383,7 +418,14 @@ func readDomainsFile(path string) ([]string, error) {
     return domains, nil
 }
 
-func flushWindowsDNS() error {
+func flushWindowsDNSWithContext(parent context.Context) error {
+    if parent == nil {
+        parent = context.Background()
+    }
+    if err := parent.Err(); err != nil {
+        return err
+    }
+
     dnsapi := windows.NewLazySystemDLL("dnsapi.dll")
     proc := dnsapi.NewProc("DnsFlushResolverCache")
     if err := proc.Find(); err == nil {
@@ -393,7 +435,7 @@ func flushWindowsDNS() error {
         }
     }
 
-    ctx, cancel := context.WithTimeout(context.Background(), dnsFlushTimeout)
+    ctx, cancel := context.WithTimeout(parent, dnsFlushTimeout)
     defer cancel()
 
     cmd := exec.CommandContext(ctx, system32ExePath("ipconfig.exe"), "/flushdns")

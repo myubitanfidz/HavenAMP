@@ -741,6 +741,9 @@ func waitCmdWithTimeout(cmd *exec.Cmd, timeout time.Duration) {
     if cmd == nil || cmd.Process == nil {
         return
     }
+    if timeout <= 0 {
+        timeout = defaultStopTimeout
+    }
     done := make(chan struct{})
     go func() {
         _ = cmd.Wait()
@@ -750,6 +753,20 @@ func waitCmdWithTimeout(cmd *exec.Cmd, timeout time.Duration) {
     defer timer.Stop()
     select {
     case <-done:
+        return
     case <-timer.C:
+    }
+
+    pid := cmd.Process.Pid
+    if pid >= minKillablePID {
+        _ = killProcessTreeWithTimeout(pid, 2*time.Second)
+    }
+    _ = cmd.Process.Kill()
+
+    reapTimer := time.NewTimer(2 * time.Second)
+    defer reapTimer.Stop()
+    select {
+    case <-done:
+    case <-reapTimer.C:
     }
 }

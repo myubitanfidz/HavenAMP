@@ -63,6 +63,8 @@ type ActionResult struct {
 // App adalah objek utama yang metode publiknya diekspos oleh Wails ke frontend React.
 type App struct {
     ctx             context.Context
+    shutdownCtx     context.Context
+    shutdownCancel  context.CancelFunc
     stateMu         sync.RWMutex // melindungi baca/tulis singkat state in-memory (cfg, ctx, tray, pointer driver/manager, initErr)
     opMu            sync.Mutex   // menserialisasi operasi mutasi berat (lifecycle layanan, konfigurasi, ZIP, PHP switch, vhost/hosts)
     updateMu        sync.Mutex   // mencegah dua proses unduh/staging pembaruan berjalan bersamaan tanpa memblokir opMu
@@ -257,17 +259,39 @@ func (a *App) snapshot() (appSnapshot, error) {
 }
 
 func newAppWithRuntimeRoot(runtimeRoot string) *App {
+    shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
     app := &App{
-        runtimeRoot:  runtimeRoot,
-        versionCache: drivers.NewBinaryVersionCache(),
+        runtimeRoot:    runtimeRoot,
+        shutdownCtx:    shutdownCtx,
+        shutdownCancel: shutdownCancel,
+        versionCache:   drivers.NewBinaryVersionCache(),
     }
     app.initErr = app.initializeLocked()
     return app
 }
 
+func (a *App) lifecycleContext() context.Context {
+    a.stateMu.RLock()
+    ctx := a.shutdownCtx
+    a.stateMu.RUnlock()
+    if ctx == nil {
+        return context.Background()
+    }
+    return ctx
+}
+
 func (a *App) startup(ctx context.Context) {
     a.stateMu.Lock()
     a.ctx = ctx
+    if a.shutdownCancel != nil {
+        a.shutdownCancel()
+    }
+    baseCtx := ctx
+    if baseCtx == nil {
+        baseCtx = context.Background()
+    }
+    a.shutdownCtx, a.shutdownCancel = context.WithCancel(baseCtx)
+    lifeCtx := a.shutdownCtx
     pm := a.pm
     paths := a.paths
     shareMgr := a.shareMgr
@@ -294,9 +318,9 @@ func (a *App) startup(ctx context.Context) {
         wailsRuntime.EventsEmit(ctx, "havenamp:file-drop", droppedPaths)
     })
 
-    go a.runPostStartupTasks(ctx, pm, paths)
-    go a.runUpdaterTempCleanup(ctx, paths.LogsDir, defaultUpdaterCleanupDelay)
-    go a.runAppearanceOrphanSweep(ctx)
+    go a.runPostStartupTasks(lifeCtx, pm, paths)
+    go a.runUpdaterTempCleanup(lifeCtx, paths.LogsDir, defaultUpdaterCleanupDelay)
+    go a.runAppearanceOrphanSweep(lifeCtx)
 }
 
 func (a *App) runUpdaterTempCleanup(ctx context.Context, logsDir string, delay time.Duration) {
@@ -431,23 +455,37 @@ func (a *App) trimUIWorkingSetAsync() bool {
 
 func (a *App) shutdown(ctx context.Context) {
     a.quitting.Store(true)
-    a.CancelProjectCreate()
-    a.cancelDatabaseImport()
-    a.cancelAllMobileBuilds()
 
     a.stateMu.Lock()
+    cancel := a.shutdownCancel
     tray := a.tray
     a.tray = nil
     a.stateMu.Unlock()
+
+    if cancel != nil {
+        cancel()
+    }
+
+    a.CancelProjectCreate()
+    a.cancelDatabaseImport()
+    a.cancelAllMobileBuilds()
 
     if tray != nil {
         tray.Close()
     }
 
+    // Set closed=true dan hentikan worker aktif terlebih dahulu agar tidak deadlock
+    // bila ToggleProjectQueueWorker/ToggleProjectDevServer sedang menahan opMu,
+    // lalu sapu ulang di bawah opMu setelah StopAllServices.
     a.stopAllProjectQueueWorkers()
     a.stopAllProjectDevServers()
     a.stopAppLogcatSession()
     _, _ = a.StopAllServices()
+
+    a.opMu.Lock()
+    a.stopAllProjectQueueWorkers()
+    a.stopAllProjectDevServers()
+    a.opMu.Unlock()
 }
 
 // ShowWindow memunculkan kembali jendela utama HavenAMP dari System Tray atau kondisi minimize.
@@ -1007,6 +1045,10 @@ func (a *App) StartAllServices() (ActionResult, error) {
     a.opMu.Lock()
     defer a.opMu.Unlock()
 
+    if a.quitting.Load() {
+        return ActionResult{Success: false, Message: "Aplikasi sedang ditutup"}, errors.New("aplikasi sedang ditutup")
+    }
+
     s, err := a.snapshot()
     if err != nil {
         return ActionResult{}, err
@@ -1182,6 +1224,10 @@ func (a *App) StartService(serviceID string) error {
     a.opMu.Lock()
     defer a.opMu.Unlock()
 
+    if a.quitting.Load() {
+        return errors.New("aplikasi sedang ditutup")
+    }
+
     s, err := a.snapshot()
     if err != nil {
         return err
@@ -1242,6 +1288,10 @@ func (a *App) StopService(serviceID string) error {
 func (a *App) ReloadService(serviceID string) error {
     a.opMu.Lock()
     defer a.opMu.Unlock()
+
+    if a.quitting.Load() {
+        return errors.New("aplikasi sedang ditutup")
+    }
 
     s, err := a.snapshot()
     if err != nil {

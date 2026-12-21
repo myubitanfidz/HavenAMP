@@ -3,6 +3,7 @@
 package main
 
 import (
+    "context"
     "crypto"
     "crypto/ecdsa"
     "crypto/elliptic"
@@ -11,6 +12,7 @@ import (
     "crypto/x509"
     "crypto/x509/pkix"
     "encoding/pem"
+    "errors"
     "math/big"
     "os"
     "os/exec"
@@ -292,6 +294,28 @@ func TestReadDomainsFileLimitsAndSymlink(t *testing.T) {
             t.Fatal("expected symlink domains file rejected")
         }
     })
+}
+
+func TestHostsHelperInternalTimeout(t *testing.T) {
+    if err := runWithTimeout(200*time.Millisecond, func(ctx context.Context) error {
+        return nil
+    }); err != nil {
+        t.Fatalf("fast helper run should succeed, got: %v", err)
+    }
+
+    start := time.Now()
+    err := runWithTimeout(60*time.Millisecond, func(ctx context.Context) error {
+        <-ctx.Done()
+        time.Sleep(500 * time.Millisecond)
+        return ctx.Err()
+    })
+    elapsed := time.Since(start)
+    if !errors.Is(err, context.DeadlineExceeded) {
+        t.Fatalf("expected context.DeadlineExceeded, got: %v", err)
+    }
+    if elapsed > 400*time.Millisecond {
+        t.Fatalf("runWithTimeout did not abort promptly: %s", elapsed)
+    }
 }
 
 func TestRunRejectsCustomHostsFileWhenElevated(t *testing.T) {

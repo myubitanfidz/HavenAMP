@@ -8,6 +8,7 @@ import (
     "os"
     "path/filepath"
     "reflect"
+    "runtime"
     "sync"
     "testing"
     "time"
@@ -577,5 +578,47 @@ func TestKillOnCloseJobTerminatesAssignedProcess(t *testing.T) {
     case <-waitCh:
     case <-timer.C:
         t.Fatalf("assigned process PID %d did not exit after job.Close", cmd.Process.Pid)
+    }
+}
+
+func TestWaitCmdWithTimeoutNoGoroutineLeak(t *testing.T) {
+    // Stabilize baseline goroutines before measurement.
+    runtime.GC()
+    time.Sleep(30 * time.Millisecond)
+    before := runtime.NumGoroutine()
+
+    cmd := newHiddenCommand(context.Background(), "ping.exe", "-n", "30", "127.0.0.1")
+    if err := cmd.Start(); err != nil {
+        t.Fatalf("start ping.exe: %v", err)
+    }
+    pid := cmd.Process.Pid
+    t.Cleanup(func() {
+        _ = KillProcessTree(pid)
+    })
+
+    start := time.Now()
+    waitCmdWithTimeout(cmd, 80*time.Millisecond)
+    elapsed := time.Since(start)
+    if elapsed > 4*time.Second {
+        t.Fatalf("waitCmdWithTimeout blocked too long: %s", elapsed)
+    }
+
+    if _, alive, err := LookupProcessName(pid); err == nil && alive {
+        t.Fatalf("timed-out process PID %d should have been terminated", pid)
+    }
+
+    // Wait briefly for the internal cmd.Wait goroutine to exit cleanly.
+    deadline := time.Now().Add(2 * time.Second)
+    var after int
+    for time.Now().Before(deadline) {
+        runtime.GC()
+        after = runtime.NumGoroutine()
+        if after <= before+2 {
+            break
+        }
+        time.Sleep(25 * time.Millisecond)
+    }
+    if after > before+2 {
+        t.Fatalf("goroutine leak in waitCmdWithTimeout: before=%d after=%d", before, after)
     }
 }

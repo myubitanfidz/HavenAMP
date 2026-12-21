@@ -3285,3 +3285,81 @@ func TestUpgradeV110PreservesRuntimeState(t *testing.T) {
 		}
 	}
 }
+
+func TestShutdownPreventsLateServiceAndTunnelStart(t *testing.T) {
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	app := newAppWithRuntimeRoot(runtimeRoot)
+	if app.initErr != nil {
+		t.Fatalf("newAppWithRuntimeRoot: %v", app.initErr)
+	}
+
+	// Register a dummy Laravel project and proxy project to exercise queue/devserver/share guards.
+	laravelDir := filepath.Join(t.TempDir(), "laravel-app")
+	if err := os.MkdirAll(laravelDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(laravelDir, "artisan"), []byte("<?php"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	proj, err := app.registry.Add(laravelDir, "laravel-app")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Race shutdown against concurrent service/worker/share start attempts under -race.
+	var wg sync.WaitGroup
+	gate := make(chan struct{})
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-gate
+			_, _ = app.StartAllServices()
+			_ = app.StartService("nginx")
+			_ = app.ReloadService("nginx")
+			_ = app.ToggleProjectQueueWorker(proj.ID, true)
+			_ = app.ToggleProjectDevServer(proj.ID, true)
+			_, _ = app.StartProjectShareWithProvider(proj.ID, "cloudflare")
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-gate
+		app.shutdown(context.Background())
+	}()
+
+	close(gate)
+	wg.Wait()
+
+	if !app.quitting.Load() {
+		t.Fatal("expected quitting flag true after shutdown")
+	}
+	if err := app.lifecycleContext().Err(); err == nil {
+		t.Fatal("expected shutdownCtx canceled after shutdown")
+	}
+
+	// Post-shutdown starts must all be rejected cleanly.
+	if _, err := app.StartAllServices(); err == nil || !strings.Contains(strings.ToLower(err.Error()), "ditutup") {
+		t.Fatalf("StartAllServices after shutdown should fail with closing error, got: %v", err)
+	}
+	if err := app.StartService("nginx"); err == nil || !strings.Contains(strings.ToLower(err.Error()), "ditutup") {
+		t.Fatalf("StartService after shutdown should fail with closing error, got: %v", err)
+	}
+	if err := app.ReloadService("nginx"); err == nil || !strings.Contains(strings.ToLower(err.Error()), "ditutup") {
+		t.Fatalf("ReloadService after shutdown should fail with closing error, got: %v", err)
+	}
+	if res := app.ToggleProjectQueueWorker(proj.ID, true); res.Success || !strings.Contains(strings.ToLower(res.Message), "ditutup") {
+		t.Fatalf("ToggleProjectQueueWorker after shutdown should fail, got: %+v", res)
+	}
+	if res := app.ToggleProjectDevServer(proj.ID, true); res.Success || !strings.Contains(strings.ToLower(res.Message), "ditutup") {
+		t.Fatalf("ToggleProjectDevServer after shutdown should fail, got: %+v", res)
+	}
+	if _, err := app.StartProjectShareWithProvider(proj.ID, "cloudflare"); err == nil || !strings.Contains(strings.ToLower(err.Error()), "ditutup") {
+		t.Fatalf("StartProjectShareWithProvider after shutdown should fail, got: %v", err)
+	}
+	if st := app.shareMgr.Status(); st.ActiveCount != 0 {
+		t.Fatalf("expected 0 active tunnels after shutdown, got %+v", st)
+	}
+}

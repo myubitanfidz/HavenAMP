@@ -20,6 +20,8 @@ import (
     "syscall"
     "testing"
     "time"
+
+    "havenamp/internal/core"
 )
 
 func TestExtractTryCloudflareURL(t *testing.T) {
@@ -895,6 +897,90 @@ func TestManagerRejectsInvalidOriginHostAndHidesPendingTunnelURL(t *testing.T) {
 
     if st := mgr.Status(); st.ActiveCount != 0 || len(st.Tunnels) != 0 {
         t.Fatalf("Status() tidak boleh mengekspos tunnel sebelum PublicURL terbentuk, dapat: %+v", st)
+    }
+}
+
+func TestManagerStopAllCancelsStartingTunnel(t *testing.T) {
+    tmp := t.TempDir()
+    binDir := filepath.Join(tmp, "bin")
+    stubBin := filepath.Join(binDir, "cloudflared", "cloudflared.exe")
+    if err := os.MkdirAll(filepath.Dir(stubBin), 0o755); err != nil {
+        t.Fatal(err)
+    }
+    if err := os.WriteFile(stubBin, []byte("MZ-stub"), 0o644); err != nil {
+        t.Fatal(err)
+    }
+
+    mgr := NewManager(binDir, filepath.Join(tmp, "logs"))
+    mgr.startTimeout = 15 * time.Second
+
+    startedCh := make(chan struct{})
+    var once sync.Once
+    mgr.buildCmd = func(_ string, _ StartOptions) *exec.Cmd {
+        once.Do(func() { close(startedCh) })
+        // Sleep without emitting a URL so tunnel remains in m.starting waiting on urlCh.
+        cmd := exec.Command("cmd.exe", "/C", "ping -n 30 127.0.0.1 >nul")
+        cmd.SysProcAttr = &syscall.SysProcAttr{
+            HideWindow:    true,
+            CreationFlags: createNoWindowFlag,
+        }
+        return cmd
+    }
+    t.Cleanup(func() { _ = mgr.StopAll() })
+
+    startErrCh := make(chan error, 1)
+    go func() {
+        _, err := mgr.Start(context.Background(), StartOptions{
+            ProjectID:  "prj_booting",
+            Domain:     "booting.test",
+            TargetURL:  "http://127.0.0.1:80",
+            OriginHost: "booting.test",
+        })
+        startErrCh <- err
+    }()
+
+    select {
+    case <-startedCh:
+    case <-time.After(3 * time.Second):
+        t.Fatal("buildCmd was not invoked in time")
+    }
+
+    // Wait briefly until process is registered in m.tunnels while still waiting in m.starting.
+    deadline := time.Now().Add(3 * time.Second)
+    var spawnedPID int
+    for time.Now().Before(deadline) {
+        mgr.mu.Lock()
+        if entry, ok := mgr.tunnels["prj_booting"]; ok && entry.info.PID > 0 {
+            spawnedPID = entry.info.PID
+        }
+        mgr.mu.Unlock()
+        if spawnedPID > 0 {
+            break
+        }
+        time.Sleep(15 * time.Millisecond)
+    }
+    if spawnedPID <= 0 {
+        t.Fatal("expected booting tunnel PID to be registered")
+    }
+
+    if err := mgr.StopAll(); err != nil {
+        t.Fatalf("StopAll failed: %v", err)
+    }
+
+    select {
+    case startErr := <-startErrCh:
+        if startErr == nil {
+            t.Fatal("expected Manager.Start to fail when canceled by StopAll")
+        }
+    case <-time.After(5 * time.Second):
+        t.Fatal("Manager.Start did not return after StopAll")
+    }
+
+    if st := mgr.Status(); st.ActiveCount != 0 {
+        t.Fatalf("expected 0 active tunnels after StopAll, got %+v", st)
+    }
+    if _, alive, err := core.LookupProcessName(spawnedPID); err == nil && alive {
+        t.Fatalf("booting tunnel PID %d survived StopAll", spawnedPID)
     }
 }
 

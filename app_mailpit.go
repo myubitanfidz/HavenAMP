@@ -176,6 +176,10 @@ func (a *App) InstallMailpit() (ActionResult, error) {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
 
+	if a.quitting.Load() {
+		return ActionResult{Success: false, Message: "Aplikasi sedang ditutup"}, errors.New("aplikasi sedang ditutup")
+	}
+
 	s, err := a.snapshot()
 	if err != nil {
 		return ActionResult{}, err
@@ -217,6 +221,10 @@ func (a *App) InstallMailpit() (ActionResult, error) {
 func (a *App) ImportMailpitBinary() ActionResult {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
+
+	if a.quitting.Load() {
+		return ActionResult{Success: false, Message: "Aplikasi sedang ditutup"}
+	}
 
 	s, err := a.snapshot()
 	if err != nil {
@@ -590,6 +598,10 @@ func (a *App) OpenMailpit(recipientFilter string) ActionResult {
 
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
+
+	if a.quitting.Load() {
+		return ActionResult{Success: false, Message: "Aplikasi sedang ditutup"}
+	}
 
 	s, err := a.snapshot()
 	if err != nil {

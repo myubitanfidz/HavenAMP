@@ -57,6 +57,9 @@ var ErrUACCancelled = errors.New("elevasi UAC dibatalkan oleh pengguna")
 
 // RunElevatedProcess menjalankan executable dengan elevasi UAC melalui ShellExecuteExW("runas")
 // dan menunggu hingga proses selesai atau konteks berakhir.
+// Catatan UIPI Windows: proses pemanggil non-elevasi (Medium Integrity) ditolak
+// ERROR_ACCESS_DENIED bila mencoba TerminateProcess terhadap proses berelevasi (High Integrity),
+// sehingga biner helper seperti havenamp-hosts.exe wajib menegakkan batas waktu internal (-timeout).
 func RunElevatedProcess(ctx context.Context, exePath, rawParams, workDir, label string) error {
 	if strings.TrimSpace(label) == "" {
 		label = "proses elevasi"
