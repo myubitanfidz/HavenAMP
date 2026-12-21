@@ -26,6 +26,7 @@ type LogCategoryRoot struct {
 	Category      string
 	Label         string
 	Dir           string
+	RuntimeRoot   string
 	NonRecursive  bool
 	IncludePrefix []string
 	ExcludePrefix []string
@@ -277,11 +278,11 @@ func ScanLogDiskUsage(roots []LogCategoryRoot) LogDiskUsageReport {
 		if label := strings.TrimSpace(root.Label); label != "" && usage.Label == defaultLogCategoryLabels[cat] {
 			usage.Label = label
 		}
-		walkSafeLogRoot(root, seen, func(_ string, size int64, _ bool) {
+		walkSafeLogRoot(root, seen, func(_ string, info os.FileInfo, _ bool) {
 			usage.FileCount++
-			usage.SizeBytes += size
+			usage.SizeBytes += info.Size()
 			totalFiles++
-			totalBytes += size
+			totalBytes += info.Size()
 		})
 	}
 
@@ -322,7 +323,8 @@ func CleanLogs(roots []LogCategoryRoot, selectedCategories []string) LogCleanRes
 		if _, ok := selected[cat]; !ok {
 			continue
 		}
-		walkSafeLogRoot(root, seen, func(cleanPath string, size int64, rotated bool) {
+		walkSafeLogRoot(root, seen, func(cleanPath string, info os.FileInfo, rotated bool) {
+			size := info.Size()
 			if rotated {
 				if err := os.Remove(cleanPath); err == nil {
 					cleanedFiles++
@@ -331,7 +333,7 @@ func CleanLogs(roots []LogCategoryRoot, selectedCategories []string) LogCleanRes
 					return
 				}
 				if size > 0 {
-					if err := os.Truncate(cleanPath, 0); err == nil {
+					if err := safeTruncateVerifiedFile(cleanPath, info); err == nil {
 						cleanedFiles++
 						freedBytes += size
 						invalidateLogTailCache(cleanPath)
@@ -346,7 +348,7 @@ func CleanLogs(roots []LogCategoryRoot, selectedCategories []string) LogCleanRes
 			if size == 0 {
 				return
 			}
-			if err := os.Truncate(cleanPath, 0); err != nil {
+			if err := safeTruncateVerifiedFile(cleanPath, info); err != nil {
 				skippedFiles++
 				warnings = append(warnings, fmt.Sprintf("%s dilewati karena sedang digunakan atau akses ditolak", filepath.Base(cleanPath)))
 				return
@@ -394,36 +396,102 @@ func FormatByteSize(n int64) string {
 	}
 }
 
-func validateSafeLogRoot(dir string) (string, bool) {
+func safeTruncateVerifiedFile(cleanPath string, lstatInfo os.FileInfo) error {
+	f, err := os.OpenFile(cleanPath, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+
+	fdInfo, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !fdInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fdInfo) {
+		return fmt.Errorf("berkas log %s berubah sebelum truncate", filepath.Base(cleanPath))
+	}
+	return f.Truncate(0)
+}
+
+func canonicalLongPath(path string) string {
+	ptr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return filepath.Clean(path)
+	}
+	buf := make([]uint16, len(path)+128)
+	for {
+		n, err := windows.GetLongPathName(ptr, &buf[0], uint32(len(buf)))
+		if err != nil {
+			return filepath.Clean(path)
+		}
+		if n == 0 {
+			return filepath.Clean(path)
+		}
+		if int(n) <= len(buf) {
+			return filepath.Clean(windows.UTF16ToString(buf[:n]))
+		}
+		buf = make([]uint16, n)
+	}
+}
+
+func resolveAndVerifyNoSymlinkPath(dir string) (string, string, bool) {
 	trimmed := strings.TrimSpace(dir)
 	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
-		return "", false
+		return "", "", false
 	}
 	if strings.HasPrefix(trimmed, `\\`) || strings.HasPrefix(trimmed, `//`) {
-		return "", false
+		return "", "", false
 	}
 	if hasRawDotDotSegment(trimmed) {
-		return "", false
+		return "", "", false
 	}
 
-	absRoot, err := filepath.Abs(trimmed)
+	absDir, err := filepath.Abs(trimmed)
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
-	if strings.HasPrefix(absRoot, `\\`) || strings.HasPrefix(absRoot, `//`) {
-		return "", false
+	if strings.HasPrefix(absDir, `\\`) || strings.HasPrefix(absDir, `//`) {
+		return "", "", false
 	}
-	cleanRoot := filepath.Clean(absRoot)
+	cleanDir := filepath.Clean(absDir)
 
-	info, err := os.Lstat(cleanRoot)
+	info, err := os.Lstat(cleanDir)
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
-	if info.Mode()&os.ModeSymlink != 0 || IsReparsePoint(cleanRoot, info) {
-		return "", false
+	if info.Mode()&os.ModeSymlink != 0 || IsReparsePoint(cleanDir, info) {
+		return "", "", false
 	}
 	if !info.IsDir() {
+		return "", "", false
+	}
+
+	evalDir, err := filepath.EvalSymlinks(cleanDir)
+	if err != nil {
+		return "", "", false
+	}
+	cleanEval := filepath.Clean(evalDir)
+	if !strings.EqualFold(cleanEval, canonicalLongPath(cleanDir)) {
+		return "", "", false
+	}
+	return cleanDir, cleanEval, true
+}
+
+func validateSafeLogRoot(dir string, runtimeRoot string) (string, bool) {
+	cleanRoot, evalRoot, ok := resolveAndVerifyNoSymlinkPath(dir)
+	if !ok {
 		return "", false
+	}
+	if strings.TrimSpace(runtimeRoot) != "" {
+		_, evalRT, rtOK := resolveAndVerifyNoSymlinkPath(runtimeRoot)
+		if !rtOK {
+			return "", false
+		}
+		if !strings.EqualFold(evalRoot, evalRT) && !isLogPathContained(evalRT, evalRoot) {
+			return "", false
+		}
 	}
 	return cleanRoot, true
 }
@@ -491,9 +559,9 @@ func matchesLogPrefixFilters(name string, include []string, exclude []string) bo
 func walkSafeLogRoot(
 	root LogCategoryRoot,
 	seen map[string]struct{},
-	visit func(cleanPath string, size int64, rotated bool),
+	visit func(cleanPath string, info os.FileInfo, rotated bool),
 ) {
-	cleanRoot, ok := validateSafeLogRoot(root.Dir)
+	cleanRoot, ok := validateSafeLogRoot(root.Dir, root.RuntimeRoot)
 	if !ok {
 		return
 	}
@@ -548,7 +616,7 @@ func walkSafeLogRoot(
 		}
 		seen[key] = struct{}{}
 
-		visit(cleanPath, info.Size(), rotated)
+		visit(cleanPath, info, rotated)
 		return nil
 	})
 }

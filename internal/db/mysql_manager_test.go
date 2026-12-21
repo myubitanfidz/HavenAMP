@@ -393,3 +393,66 @@ func TestCloneDatabaseStreamingRollbackOnMySQLFailure(t *testing.T) {
         t.Fatalf("rollback DROP DATABASE IF EXISTS tidak dijalankan saat mysql gagal, log:\n%s", string(logBytes))
     }
 }
+
+func TestMySQLBaseClientArgsNoPasswordFlag(t *testing.T) {
+    secret := "SuperSecret!Pass#123"
+    tmpDir := filepath.Join(t.TempDir(), "tmp")
+    mgr := NewMySQLManager(MySQLManagerConfig{
+        MySQLBinDir: t.TempDir(),
+        TempDir:     tmpDir,
+        Host:        "127.0.0.1",
+        Port:        3307,
+        User:        "admin",
+        Password:    secret,
+    })
+
+    baseArgs := mgr.baseClientArgs()
+    for _, arg := range baseArgs {
+        if strings.HasPrefix(arg, "-p") || strings.HasPrefix(arg, "--password") || strings.Contains(arg, secret) {
+            t.Fatalf("baseClientArgs must never expose password flag or secret, got: %v", baseArgs)
+        }
+    }
+
+    cnfPath, cleanup, err := mgr.writeTempDefaultsFile()
+    if err != nil {
+        t.Fatalf("writeTempDefaultsFile failed: %v", err)
+    }
+    if !strings.HasPrefix(strings.ToLower(filepath.Clean(cnfPath)), strings.ToLower(filepath.Clean(tmpDir))+string(os.PathSeparator)) {
+        cleanup()
+        t.Fatalf("defaults-extra-file %q should live inside TempDir %q", cnfPath, tmpDir)
+    }
+    rawCnf, err := os.ReadFile(cnfPath)
+    if err != nil {
+        cleanup()
+        t.Fatalf("ReadFile defaults-extra-file: %v", err)
+    }
+    cnfText := string(rawCnf)
+    if !strings.Contains(cnfText, "[client]") || !strings.Contains(cnfText, `password="`+secret+`"`) {
+        cleanup()
+        t.Fatalf("unexpected defaults-extra-file content: %q", cnfText)
+    }
+
+    fullArgs := mgr.clientArgs(cnfPath, "-e", "SELECT 1;")
+    if len(fullArgs) == 0 || fullArgs[0] != "--defaults-extra-file="+cnfPath {
+        cleanup()
+        t.Fatalf("clientArgs must place --defaults-extra-file first, got: %v", fullArgs)
+    }
+    for _, arg := range fullArgs {
+        if strings.HasPrefix(arg, "-p") || strings.HasPrefix(arg, "--password") || strings.Contains(arg, secret) {
+            cleanup()
+            t.Fatalf("clientArgs must never expose password flag or secret, got: %v", fullArgs)
+        }
+    }
+
+    cleanup()
+    if _, err := os.Stat(cnfPath); !os.IsNotExist(err) {
+        t.Fatalf("cleanup must remove temp defaults-extra-file %s (err=%v)", cnfPath, err)
+    }
+
+    for _, bad := range []string{"bad\npass", "bad\rpass", "bad\x00pass"} {
+        badMgr := NewMySQLManager(MySQLManagerConfig{TempDir: tmpDir, Password: bad})
+        if _, _, err := badMgr.writeTempDefaultsFile(); err == nil {
+            t.Fatalf("writeTempDefaultsFile must reject control char password %q", bad)
+        }
+    }
+}

@@ -662,3 +662,101 @@ func TestNginxGeneratorLANAccessIsolationAndRollback(t *testing.T) {
 		t.Fatalf("expected %s to be removed when no LAN projects remain", AutoLANDefaultConfigFilename)
 	}
 }
+
+func TestNginxGeneratorRejectsDollarAndBraces(t *testing.T) {
+	base := t.TempDir()
+	badChars := []string{"$", "{", "}", "\r", "\n", "\x00", `"`, ";"}
+
+	for _, ch := range badChars {
+		badPath := filepath.Join(base, "dir"+ch+"x")
+		gen, err := NewNginxGenerator(NginxGeneratorConfig{
+			SitesEnabledDir: filepath.Join(base, "sites"),
+			NginxConfDir:    filepath.Join(base, "conf"),
+			SSLDir:          filepath.Join(base, "ssl"),
+			AdminerDir:      filepath.Join(base, "adminer"),
+			HTTPPort:        8080,
+			HTTPSPort:       8443,
+		})
+		if err != nil {
+			t.Fatalf("NewNginxGenerator: %v", err)
+		}
+
+		// 1. docRoot
+		if _, err := gen.RenderProjectConfig(Project{
+			Name:         "bad-doc",
+			Domain:       "bad-doc.test",
+			DocumentRoot: badPath,
+			Framework:    FrameworkPHP,
+			AutoManaged:  true,
+		}); err == nil {
+			t.Fatalf("expected RenderProjectConfig to reject docRoot char %q", ch)
+		}
+
+		// 2. NginxConfDir (fastcgi_params)
+		badConfGen, _ := NewNginxGenerator(NginxGeneratorConfig{
+			SitesEnabledDir: filepath.Join(base, "sites"),
+			NginxConfDir:    badPath,
+			SSLDir:          filepath.Join(base, "ssl"),
+			AdminerDir:      filepath.Join(base, "adminer"),
+			HTTPPort:        8080,
+			HTTPSPort:       8443,
+		})
+		if _, err := badConfGen.RenderProjectConfig(Project{
+			Name:         "bad-conf",
+			Domain:       "bad-conf.test",
+			DocumentRoot: filepath.Join(base, "ok"),
+			Framework:    FrameworkPHP,
+			AutoManaged:  true,
+		}); err == nil {
+			t.Fatalf("expected RenderProjectConfig to reject fastcgi_params char %q", ch)
+		}
+
+		// 3. AdminerDir
+		badAdminerGen, _ := NewNginxGenerator(NginxGeneratorConfig{
+			SitesEnabledDir: filepath.Join(base, "sites"),
+			NginxConfDir:    filepath.Join(base, "conf"),
+			SSLDir:          filepath.Join(base, "ssl"),
+			AdminerDir:      badPath,
+			HTTPPort:        8080,
+			HTTPSPort:       8443,
+		})
+		if _, err := badAdminerGen.RenderAdminerConfig(); err == nil {
+			t.Fatalf("expected RenderAdminerConfig to reject AdminerDir char %q", ch)
+		}
+
+		// 4. SSLDir (certPath / keyPath)
+		badSSLGen, _ := NewNginxGenerator(NginxGeneratorConfig{
+			SitesEnabledDir:   filepath.Join(base, "sites"),
+			NginxConfDir:      filepath.Join(base, "conf"),
+			SSLDir:            badPath,
+			AdminerDir:        filepath.Join(base, "adminer"),
+			MailpitSSLEnabled: true,
+			HTTPPort:          8080,
+			HTTPSPort:         8443,
+		})
+		if _, err := badSSLGen.RenderProjectConfig(Project{
+			Name:         "bad-ssl",
+			Domain:       "bad-ssl.test",
+			DocumentRoot: filepath.Join(base, "ok"),
+			Framework:    FrameworkPHP,
+			SSLEnabled:   true,
+			AutoManaged:  true,
+		}); err == nil {
+			t.Fatalf("expected RenderProjectConfig(SSL) to reject SSLDir char %q", ch)
+		}
+		if _, err := badSSLGen.RenderProjectConfig(Project{
+			Name:        "bad-proxy-ssl",
+			Domain:      "bad-proxy-ssl.test",
+			Type:        ProjectTypeProxy,
+			Framework:   FrameworkProxy,
+			ProxyPort:   5173,
+			SSLEnabled:  true,
+			AutoManaged: true,
+		}); err == nil {
+			t.Fatalf("expected renderProxyProjectConfig(SSL) to reject SSLDir char %q", ch)
+		}
+		if _, err := badSSLGen.RenderMailpitConfig(); err == nil {
+			t.Fatalf("expected RenderMailpitConfig(SSL) to reject SSLDir char %q", ch)
+		}
+	}
+}

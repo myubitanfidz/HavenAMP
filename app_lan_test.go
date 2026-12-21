@@ -465,3 +465,58 @@ func TestDiagnosticsSSLHealPreservesLANSSLSAN(t *testing.T) {
 		t.Fatalf("diagnostics SSL heal DNSNames = %v, want %v", gotDNS, wantSANs)
 	}
 }
+
+func TestUpdateSettingsWarnsLANFirewallOnPortChange(t *testing.T) {
+	app, _ := newTestLANApp(t)
+	cfg := app.cfg
+	payload := SettingsPayload{
+		HTTPPort:       cfg.Ports.HTTP,
+		HTTPSPort:      cfg.Ports.HTTPS,
+		MySQLPort:      cfg.Ports.MySQL,
+		PHPCGIBasePort: cfg.Ports.PHPCGIBase,
+		PHPPoolWorkers: cfg.PHPPoolWorkers,
+		SyncUserPath:   false,
+		MinimizeToTray: cfg.MinimizeToTray,
+	}
+
+	// Without LAN projects, changing HTTP port emits no Firewall LAN warning.
+	payload.HTTPPort = 8081
+	resNoLAN, err := app.UpdateSettings(payload)
+	if err != nil {
+		t.Fatalf("UpdateSettings(no LAN) failed: %v", err)
+	}
+	for _, w := range resNoLAN.Warnings {
+		if strings.Contains(strings.ToLower(w), "firewall lan") {
+			t.Fatalf("unexpected LAN firewall warning without LAN projects: %v", resNoLAN.Warnings)
+		}
+	}
+
+	// With a LAN project active, changing HTTPS port emits explicit Firewall LAN warning.
+	projDir := filepath.Join(t.TempDir(), "lan-warn")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	proj, err := app.registry.Add(projDir, "lan-warn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.registry.SetLANAccess(proj.ID, true, "192.168.1.42"); err != nil {
+		t.Fatal(err)
+	}
+
+	payload.HTTPSPort = 8444
+	resLAN, err := app.UpdateSettings(payload)
+	if err != nil {
+		t.Fatalf("UpdateSettings(with LAN) failed: %v", err)
+	}
+	found := false
+	for _, w := range resLAN.Warnings {
+		if strings.Contains(strings.ToLower(w), "firewall lan") && strings.Contains(w, "8081/8444") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected LAN firewall sync warning in SettingsResult.Warnings, got: %v", resLAN.Warnings)
+	}
+}

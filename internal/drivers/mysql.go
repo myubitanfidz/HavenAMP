@@ -113,6 +113,22 @@ func (d *MySQLDriver) ValidateBinary() error {
 // WriteConfig menulis file my.ini portabel dengan jalur absolut forward-slash
 // dan mengikat alamat ke 127.0.0.1 agar tidak memicu dialog Windows Firewall.
 func (d *MySQLDriver) WriteConfig() error {
+    checks := []struct {
+        label string
+        path  string
+    }{
+        {"mysqlDir", d.cfg.Paths.MySQLDir()},
+        {"dataDir", d.cfg.Paths.MySQLDataDir()},
+        {"tmpDir", d.cfg.Paths.MySQLTmpDir()},
+        {"logsDir", d.cfg.Paths.LogsDir},
+        {"mysqlConfFile", d.cfg.Paths.MySQLConfFile()},
+    }
+    for _, item := range checks {
+        if err := validateConfigPath(item.path); err != nil {
+            return fmt.Errorf("path konfigurasi MySQL (%s) tidak aman: %w", item.label, err)
+        }
+    }
+
     if err := ensureDirs(d.cfg.Paths.MySQLConfDir(), d.cfg.Paths.MySQLDataDir(), d.cfg.Paths.MySQLTmpDir(), d.cfg.Paths.LogsDir); err != nil {
         return err
     }

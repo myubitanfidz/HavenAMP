@@ -88,9 +88,15 @@ func TestGetLogDiskUsageAndClearHavenAMPLogs(t *testing.T) {
 		t.Fatalf("expected quitting guard rejection: %+v", quitRes)
 	}
 
-	// Empty / nil slice clears all remaining categories (PHP + app).
+	// ClearHavenAMPLogs must not block on opMu.
 	app.quitting.Store(false)
-	allRes := app.ClearHavenAMPLogs([]string{})
+	app.opMu.Lock()
+	done := make(chan core.LogCleanResult, 1)
+	go func() {
+		done <- app.ClearHavenAMPLogs([]string{})
+	}()
+	allRes := <-done
+	app.opMu.Unlock()
 	if !allRes.Success || allRes.CleanedFiles != 3 || allRes.FreedBytes != 11 {
 		t.Fatalf("expected empty slice to clear remaining php+app logs, got %+v", allRes)
 	}

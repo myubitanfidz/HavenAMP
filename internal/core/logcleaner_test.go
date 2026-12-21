@@ -4,6 +4,7 @@ package core
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -304,6 +305,46 @@ func TestCleanLogsLockedFileAndTraversalAndSymlink(t *testing.T) {
 		_ = CleanLogs([]LogCategoryRoot{{Category: LogCategoryApp, Dir: logsDir}}, []string{LogCategoryApp})
 		if info, err := os.Stat(outsideLog); err != nil || info.Size() != int64(len("do-not-touch")) {
 			t.Fatalf("outside symlink target was modified: info=%v err=%v", info, err)
+		}
+	})
+
+	t.Run("parent junction and runtimeRoot containment", func(t *testing.T) {
+		rtRoot := filepath.Join(base, "runtime")
+		realLogs := filepath.Join(outsideDir, "real-logs")
+		if err := os.MkdirAll(rtRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(realLogs, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		targetFile := filepath.Join(realLogs, "via-junc.log")
+		if err := os.WriteFile(targetFile, []byte("keep-me-safe"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		parentJunc := filepath.Join(base, "junc-parent")
+		if out, err := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", parentJunc, outsideDir).CombinedOutput(); err != nil {
+			t.Fatalf("mklink /J failed: %v (%s)", err, string(out))
+		}
+		// Child directory under a junction parent must be rejected by EvalSymlinks check.
+		res := CleanLogs([]LogCategoryRoot{{
+			Category:    LogCategoryApp,
+			Dir:         filepath.Join(parentJunc, "real-logs"),
+			RuntimeRoot: rtRoot,
+		}}, []string{LogCategoryApp})
+		if res.CleanedFiles != 0 {
+			t.Fatalf("expected junction parent root rejected, got: %+v", res)
+		}
+		// Direct real folder outside RuntimeRoot must also be rejected.
+		resOutside := CleanLogs([]LogCategoryRoot{{
+			Category:    LogCategoryApp,
+			Dir:         realLogs,
+			RuntimeRoot: rtRoot,
+		}}, []string{LogCategoryApp})
+		if resOutside.CleanedFiles != 0 {
+			t.Fatalf("expected root outside RuntimeRoot rejected, got: %+v", resOutside)
+		}
+		if info, err := os.Stat(targetFile); err != nil || info.Size() != int64(len("keep-me-safe")) {
+			t.Fatalf("protected file was modified: info=%v err=%v", info, err)
 		}
 	})
 }

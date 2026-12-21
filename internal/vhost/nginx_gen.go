@@ -206,8 +206,14 @@ func (g *NginxGenerator) RenderAdminerConfig() (string, error) {
         return "", fmt.Errorf("domain Adminer %q tidak valid: %w", g.cfg.AdminerDomain, err)
     }
 
-    adminerRoot := filepath.ToSlash(filepath.Clean(g.cfg.AdminerDir))
-    fastCGIParams := filepath.ToSlash(filepath.Join(g.cfg.NginxConfDir, "fastcgi_params"))
+    adminerRoot, err := validateNginxQuotedPath("adminerDir", g.cfg.AdminerDir)
+    if err != nil {
+        return "", err
+    }
+    fastCGIParams, err := validateNginxQuotedPath("fastcgi_params", filepath.Join(g.cfg.NginxConfDir, "fastcgi_params"))
+    if err != nil {
+        return "", err
+    }
     fastCGIPass := g.cfg.UpstreamName
     if g.cfg.GlobalFastCGIPort > 0 {
         fastCGIPass = fmt.Sprintf("127.0.0.1:%d", g.cfg.GlobalFastCGIPort)
@@ -283,8 +289,14 @@ server {
         if strings.TrimSpace(g.cfg.SSLDir) == "" {
             return "", errors.New("SSLDir belum dikonfigurasi pada NginxGenerator")
         }
-        certPath := filepath.ToSlash(filepath.Join(g.cfg.SSLDir, g.cfg.MailpitDomain+".crt"))
-        keyPath := filepath.ToSlash(filepath.Join(g.cfg.SSLDir, g.cfg.MailpitDomain+".key"))
+        certPath, err := validateNginxQuotedPath("mailpit ssl_certificate", filepath.Join(g.cfg.SSLDir, g.cfg.MailpitDomain+".crt"))
+        if err != nil {
+            return "", err
+        }
+        keyPath, err := validateNginxQuotedPath("mailpit ssl_certificate_key", filepath.Join(g.cfg.SSLDir, g.cfg.MailpitDomain+".key"))
+        if err != nil {
+            return "", err
+        }
 
         fmt.Fprintf(&out, `
 server {
@@ -354,6 +366,17 @@ func resolveProjectServerNames(project Project) (string, error) {
     return base + " " + lanDomain, nil
 }
 
+func validateNginxQuotedPath(label, raw string) (string, error) {
+    if strings.TrimSpace(raw) == "" || strings.ContainsAny(raw, "\r\n\x00\";{}$") {
+        return "", fmt.Errorf("%s %q mengandung karakter tidak aman untuk Nginx", label, raw)
+    }
+    cleaned := filepath.ToSlash(filepath.Clean(raw))
+    if strings.TrimSpace(cleaned) == "" || cleaned == "." || strings.ContainsAny(cleaned, "\r\n\x00\";{}$") {
+        return "", fmt.Errorf("%s %q mengandung karakter tidak aman untuk Nginx", label, raw)
+    }
+    return cleaned, nil
+}
+
 // RenderProjectConfig menyusun isi file virtual host Nginx (HTTP atau HTTPS) untuk satu proyek.
 func (g *NginxGenerator) RenderProjectConfig(project Project) (string, error) {
     if err := ValidateDomain(project.Domain); err != nil {
@@ -368,12 +391,15 @@ func (g *NginxGenerator) RenderProjectConfig(project Project) (string, error) {
         return "", err
     }
 
-    docRoot := filepath.ToSlash(filepath.Clean(project.DocumentRoot))
-    if strings.TrimSpace(docRoot) == "" || strings.ContainsAny(docRoot, "\r\n\";") {
-        return "", fmt.Errorf("documentRoot %q mengandung karakter tidak aman untuk Nginx", project.DocumentRoot)
+    docRoot, err := validateNginxQuotedPath("documentRoot", project.DocumentRoot)
+    if err != nil {
+        return "", err
     }
 
-    fastCGIParams := filepath.ToSlash(filepath.Join(g.cfg.NginxConfDir, "fastcgi_params"))
+    fastCGIParams, err := validateNginxQuotedPath("fastcgi_params", filepath.Join(g.cfg.NginxConfDir, "fastcgi_params"))
+    if err != nil {
+        return "", err
+    }
     fastCGIPass, err := g.resolveFastCGIPass(project)
     if err != nil {
         return "", err
@@ -428,8 +454,14 @@ func (g *NginxGenerator) renderHTTPSConfig(project Project, serverNames, docRoot
         return "", errors.New("SSLDir belum dikonfigurasi pada NginxGenerator")
     }
 
-    certPath := filepath.ToSlash(filepath.Join(g.cfg.SSLDir, project.Domain+".crt"))
-    keyPath := filepath.ToSlash(filepath.Join(g.cfg.SSLDir, project.Domain+".key"))
+    certPath, err := validateNginxQuotedPath("ssl_certificate", filepath.Join(g.cfg.SSLDir, project.Domain+".crt"))
+    if err != nil {
+        return "", err
+    }
+    keyPath, err := validateNginxQuotedPath("ssl_certificate_key", filepath.Join(g.cfg.SSLDir, project.Domain+".key"))
+    if err != nil {
+        return "", err
+    }
 
     redirectTarget := "https://$host$request_uri"
     if g.cfg.HTTPSPort != defaultHTTPSVHost {
@@ -535,8 +567,14 @@ server {
         return "", errors.New("SSLDir belum dikonfigurasi pada NginxGenerator")
     }
 
-    certPath := filepath.ToSlash(filepath.Join(g.cfg.SSLDir, project.Domain+".crt"))
-    keyPath := filepath.ToSlash(filepath.Join(g.cfg.SSLDir, project.Domain+".key"))
+    certPath, err := validateNginxQuotedPath("ssl_certificate", filepath.Join(g.cfg.SSLDir, project.Domain+".crt"))
+    if err != nil {
+        return "", err
+    }
+    keyPath, err := validateNginxQuotedPath("ssl_certificate_key", filepath.Join(g.cfg.SSLDir, project.Domain+".key"))
+    if err != nil {
+        return "", err
+    }
 
     redirectTarget := "https://$host$request_uri"
     if g.cfg.HTTPSPort != defaultHTTPSVHost {

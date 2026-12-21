@@ -14,46 +14,55 @@ func defaultLogCategoryRoots(paths drivers.RuntimePaths) []core.LogCategoryRoot 
 		{
 			Category:      core.LogCategoryNginx,
 			Dir:           paths.LogsDir,
+			RuntimeRoot:   paths.Root,
 			NonRecursive:  true,
 			IncludePrefix: []string{"nginx"},
 		},
 		{
 			Category:      core.LogCategoryPHP,
 			Dir:           paths.LogsDir,
+			RuntimeRoot:   paths.Root,
 			NonRecursive:  true,
 			IncludePrefix: []string{"php"},
 		},
 		{
 			Category:      core.LogCategoryMySQL,
 			Dir:           paths.LogsDir,
+			RuntimeRoot:   paths.Root,
 			NonRecursive:  true,
 			IncludePrefix: []string{"mysql", "mariadb"},
 		},
 		{
 			Category:      core.LogCategoryApp,
 			Dir:           paths.LogsDir,
+			RuntimeRoot:   paths.Root,
 			NonRecursive:  true,
 			ExcludePrefix: []string{"nginx", "php", "mysql", "mariadb"},
 		},
 		{
-			Category: core.LogCategoryNginx,
-			Dir:      filepath.Join(paths.LogsDir, "nginx"),
+			Category:    core.LogCategoryNginx,
+			Dir:         filepath.Join(paths.LogsDir, "nginx"),
+			RuntimeRoot: paths.Root,
 		},
 		{
-			Category: core.LogCategoryPHP,
-			Dir:      filepath.Join(paths.LogsDir, "php"),
+			Category:    core.LogCategoryPHP,
+			Dir:         filepath.Join(paths.LogsDir, "php"),
+			RuntimeRoot: paths.Root,
 		},
 		{
-			Category: core.LogCategoryMySQL,
-			Dir:      filepath.Join(paths.LogsDir, "mysql"),
+			Category:    core.LogCategoryMySQL,
+			Dir:         filepath.Join(paths.LogsDir, "mysql"),
+			RuntimeRoot: paths.Root,
 		},
 		{
-			Category: core.LogCategoryApp,
-			Dir:      filepath.Join(paths.LogsDir, "app"),
+			Category:    core.LogCategoryApp,
+			Dir:         filepath.Join(paths.LogsDir, "app"),
+			RuntimeRoot: paths.Root,
 		},
 		{
-			Category: core.LogCategoryNginx,
-			Dir:      filepath.Join(paths.NginxDir(), "logs"),
+			Category:    core.LogCategoryNginx,
+			Dir:         filepath.Join(paths.NginxDir(), "logs"),
+			RuntimeRoot: paths.Root,
 		},
 	}
 }
@@ -92,8 +101,8 @@ func (a *App) ClearHavenAMPLogs(categories []string) core.LogCleanResult {
 		return quittingLogCleanResult()
 	}
 
-	a.opMu.Lock()
-	defer a.opMu.Unlock()
+	a.logCleanMu.Lock()
+	defer a.logCleanMu.Unlock()
 
 	if a.quitting.Load() {
 		return quittingLogCleanResult()

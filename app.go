@@ -68,6 +68,7 @@ type App struct {
     updateMu        sync.Mutex   // mencegah dua proses unduh/staging pembaruan berjalan bersamaan tanpa memblokir opMu
     diagHealMu      sync.Mutex   // menolak klik ganda atau perbaikan diagnostik serentak
     phpExtMu        sync.Mutex   // menolak mutasi ekstensi php.ini serentak
+    logCleanMu      sync.Mutex   // menserialisasi pembersihan log tanpa memblokir opMu
     appearanceMu        sync.Mutex   // menserialisasi mutasi berkas latar dan settings tampilan
     bgDialogOpen        atomic.Bool
     dbRestoreDialogOpen atomic.Bool
@@ -734,6 +735,7 @@ func (a *App) rebuildDriversWithVersionsLocked(versions []runtimecontrol.PHPVers
     })
     a.dbMgr = db.NewMySQLManager(db.MySQLManagerConfig{
         MySQLBinDir: filepath.Join(a.paths.MySQLDir(), "bin"),
+        TempDir:     a.paths.TmpDir,
         Host:        "127.0.0.1",
         Port:        a.cfg.Ports.MySQL,
         User:        "root",

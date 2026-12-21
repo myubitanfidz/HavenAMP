@@ -991,3 +991,23 @@ func TestMailpitDriverPathsSpecPersistentAndEphemeralCleanup(t *testing.T) {
         t.Fatalf("mode ephemeral tidak boleh menghapus mailpit.db milik mode persistent")
     }
 }
+
+func TestConfigWritersRejectUnsafeChars(t *testing.T) {
+    pm, err := core.NewProcessManager(filepath.Join(t.TempDir(), "pids.json"))
+    if err != nil {
+        t.Fatalf("NewProcessManager: %v", err)
+    }
+
+    for _, bad := range []string{";", `"`, "{", "}", "\r", "\n", "\x00"} {
+        root := filepath.Join(t.TempDir(), "bad"+bad+"dir")
+        paths := NewRuntimePaths(root)
+        ng := NewNginxDriver(pm, NginxConfig{Paths: paths})
+        if err := ng.WriteConfig(); err == nil {
+            t.Fatalf("NginxDriver.WriteConfig should reject path containing %q", bad)
+        }
+        my := NewMySQLDriver(pm, MySQLConfig{Paths: paths})
+        if err := my.WriteConfig(); err == nil {
+            t.Fatalf("MySQLDriver.WriteConfig should reject path containing %q", bad)
+        }
+    }
+}

@@ -182,6 +182,26 @@ func (d *NginxDriver) EnsureWebSocketMap() error {
 
 // WriteConfig mencetak ulang file nginx.conf sesuai port aktif dan pool PHP-CGI terbaru.
 func (d *NginxDriver) WriteConfig() error {
+    checks := []struct {
+        label string
+        path  string
+    }{
+        {"root", d.cfg.Paths.Root},
+        {"confDir", d.cfg.Paths.NginxConfDir()},
+        {"logsDir", d.cfg.Paths.LogsDir},
+        {"tmpDir", d.cfg.Paths.NginxTmpDir()},
+        {"sitesEnabledDir", d.cfg.Paths.NginxSitesEnabledDir()},
+        {"nginxConfFile", d.cfg.Paths.NginxConfFile()},
+    }
+    for _, item := range checks {
+        if item.label == "root" && strings.TrimSpace(item.path) == "" {
+            continue
+        }
+        if err := validateConfigPath(item.path); err != nil {
+            return fmt.Errorf("path konfigurasi Nginx (%s) tidak aman: %w", item.label, err)
+        }
+    }
+
     if err := ensureDirs(d.cfg.Paths.NginxConfDir(), d.cfg.Paths.NginxSitesEnabledDir()); err != nil {
         return err
     }
@@ -189,6 +209,16 @@ func (d *NginxDriver) WriteConfig() error {
     content := d.renderConfig()
     if err := os.WriteFile(d.cfg.Paths.NginxConfFile(), []byte(content), 0o644); err != nil {
         return fmt.Errorf("gagal menulis konfigurasi Nginx %s: %w", d.cfg.Paths.NginxConfFile(), err)
+    }
+    return nil
+}
+
+func validateConfigPath(path string) error {
+    if strings.TrimSpace(path) == "" {
+        return fmt.Errorf("path kosong")
+    }
+    if strings.ContainsAny(path, "\r\n\x00\";{}") {
+        return fmt.Errorf("path %q mengandung karakter terlarang", path)
     }
     return nil
 }

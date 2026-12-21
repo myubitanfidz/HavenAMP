@@ -199,7 +199,7 @@ func ValidateSafeCmdScriptPath(path string) error {
 	if hasControlChar(path) {
 		return errors.New("script path contains invalid control characters")
 	}
-	if strings.ContainsAny(path, "\"%") {
+	if strings.ContainsAny(path, "\"%!") {
 		return fmt.Errorf("script path %q contains disallowed cmd.exe metacharacters", path)
 	}
 	return nil
@@ -365,7 +365,7 @@ func BuildDevServerCommand(
 			return nil, fmt.Errorf("validate cmd script path: %w", err)
 		}
 		for _, arg := range args {
-			if hasControlChar(arg) || strings.ContainsAny(arg, "\"%") {
+			if hasControlChar(arg) || strings.ContainsAny(arg, "\"%!") {
 				return nil, fmt.Errorf("argument %q contains disallowed cmd.exe characters", arg)
 			}
 		}
@@ -376,11 +376,15 @@ func BuildDevServerCommand(
 		if err := ValidateSafeCmdScriptPath(cmdExe); err != nil {
 			return nil, fmt.Errorf("validate cmd.exe path: %w", err)
 		}
+		cmdLine, err := buildCmdExeCmdLine(cmdExe, cleanBinary, args...)
+		if err != nil {
+			return nil, fmt.Errorf("build cmd.exe command line: %w", err)
+		}
 		cmd = exec.CommandContext(ctx, cmdExe)
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			HideWindow:    true,
 			CreationFlags: createNoWindowFlag,
-			CmdLine:       buildCmdExeCmdLine(cmdExe, cleanBinary, args...),
+			CmdLine:       cmdLine,
 		}
 	} else {
 		cmd = exec.CommandContext(ctx, cleanBinary, args...)

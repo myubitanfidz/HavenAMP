@@ -124,9 +124,9 @@ func (a *App) applyConfigUpdateLocked(nextCfg config.AppConfig, forceStartChange
     phpChanged := prevCfg.Ports.PHPCGIBase != nextCfg.Ports.PHPCGIBase ||
         prevCfg.PHPPoolWorkers != nextCfg.PHPPoolWorkers ||
         profileChanged
-    nginxChanged := prevCfg.Ports.HTTP != nextCfg.Ports.HTTP ||
-        prevCfg.Ports.HTTPS != nextCfg.Ports.HTTPS ||
-        phpChanged
+    httpOrHTTPSChanged := prevCfg.Ports.HTTP != nextCfg.Ports.HTTP ||
+        prevCfg.Ports.HTTPS != nextCfg.Ports.HTTPS
+    nginxChanged := httpOrHTTPSChanged || phpChanged
     mysqlChanged := prevCfg.Ports.MySQL != nextCfg.Ports.MySQL ||
         profileChanged
     mailpitChanged := prevCfg.MailpitSMTPPort != nextCfg.MailpitSMTPPort ||
@@ -146,6 +146,14 @@ func (a *App) applyConfigUpdateLocked(nextCfg config.AppConfig, forceStartChange
     restartMailpit := mailpitChanged && mailpitWasRunning
 
     warnings := make([]string, 0)
+    if httpOrHTTPSChanged && registry != nil {
+        for _, p := range registry.List() {
+            if p.LANAccess {
+                warnings = append(warnings, fmt.Sprintf("Port HTTP/HTTPS berubah ke %d/%d: sinkronkan ulang aturan Windows Firewall LAN agar akses LAN tetap berjalan.", nextCfg.Ports.HTTP, nextCfg.Ports.HTTPS))
+                break
+            }
+        }
+    }
     if nginxChanged && nginxWasRunning {
         if err := prevNginx.Stop(); err != nil {
             warnings = append(warnings, fmt.Sprintf("Stop Nginx: %v", err))

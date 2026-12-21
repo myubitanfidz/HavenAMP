@@ -462,7 +462,10 @@ func TestBuildProjectDebugAPKAndTailBuffer(t *testing.T) {
 	}
 
 	// buildCmdExeCmdLine quotes script path with spaces, parentheses, and '&' safely.
-	gotCmdLine := buildCmdExeCmdLine(wantCmdExe, `C:\Program Files (x86)\A & B\flutter.bat`, "build", "apk", "--debug")
+	gotCmdLine, err := buildCmdExeCmdLine(wantCmdExe, `C:\Program Files (x86)\A & B\flutter.bat`, "build", "apk", "--debug")
+	if err != nil {
+		t.Fatalf("buildCmdExeCmdLine unexpected error: %v", err)
+	}
 	wantCmdLine := `"C:\Windows\System32\cmd.exe" /d /v:off /s /c ""C:\Program Files (x86)\A & B\flutter.bat" build apk --debug"`
 	if gotCmdLine != wantCmdLine {
 		t.Fatalf("buildCmdExeCmdLine = %q, want %q", gotCmdLine, wantCmdLine)
@@ -520,5 +523,31 @@ func TestRunJobBoundedCommandSuccessAndCancel(t *testing.T) {
 	_, err = runJobBoundedCommand(ctx, t.TempDir(), "cmd.exe", "/d", "/c", "ping -n 10 127.0.0.1 >nul")
 	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected DeadlineExceeded on cancel, got %v", err)
+	}
+}
+
+func TestBuildCmdExeCmdLineQuotesEqualsSemicolonComma(t *testing.T) {
+	cmdExe := `C:\Windows\System32\cmd.exe`
+	script := `C:\tools\npm.cmd`
+
+	got, err := buildCmdExeCmdLine(cmdExe, script, "--host=127.0.0.1", "a;b", "x,y", "plain")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := `"C:\Windows\System32\cmd.exe" /d /v:off /s /c ""C:\tools\npm.cmd" "--host=127.0.0.1" "a;b" "x,y" plain"`
+	if got != want {
+		t.Fatalf("buildCmdExeCmdLine = %q, want %q", got, want)
+	}
+
+	for _, bad := range []string{"foo!bar", "line\nbreak", "cr\rval", "nul\x00byte", "esc\x1bseq", "tab\tchar", `has"quote`, "has%env%"} {
+		if _, err := buildCmdExeCmdLine(cmdExe, script, bad); err == nil {
+			t.Fatalf("expected buildCmdExeCmdLine to reject arg %q", bad)
+		}
+	}
+	if _, err := buildCmdExeCmdLine(cmdExe, `C:\bad!dir\npm.cmd`, "run"); err == nil {
+		t.Fatal("expected buildCmdExeCmdLine to reject '!' in scriptPath")
+	}
+	if _, err := buildCmdExeCmdLine("C:\\bad\x01\\cmd.exe", script, "run"); err == nil {
+		t.Fatal("expected buildCmdExeCmdLine to reject control char in cmdExe")
 	}
 }

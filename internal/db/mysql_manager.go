@@ -15,6 +15,8 @@ import (
     "strings"
     "syscall"
     "time"
+
+    "havenamp/internal/sys"
 )
 
 const (
@@ -50,6 +52,7 @@ type DatabaseInfo struct {
 // MySQLManagerConfig mengatur lokasi binary CLI MySQL serta kredensial koneksi lokal.
 type MySQLManagerConfig struct {
     MySQLBinDir string
+    TempDir     string
     Host        string
     Port        int
     User        string
@@ -114,8 +117,18 @@ func (m *MySQLManager) ListDatabases(ctx context.Context) ([]DatabaseInfo, error
     runCtx, cancel := ensureTimeout(ctx, dbQueryTimeout)
     defer cancel()
 
-    args := append(m.baseClientArgs(), "--batch", "--skip-column-names", "-e", query)
-    stdout, stderr, err := m.runCLI(runCtx, m.mysqlExe(), args...)
+    mysqlBin := m.mysqlExe()
+    if !fileExists(mysqlBin) {
+        return nil, fmt.Errorf("binary %s tidak ditemukan", mysqlBin)
+    }
+    cnfPath, cleanup, err := m.writeTempDefaultsFile()
+    if err != nil {
+        return nil, err
+    }
+    defer cleanup()
+
+    args := m.clientArgs(cnfPath, "--batch", "--skip-column-names", "-e", query)
+    stdout, stderr, err := m.runCLI(runCtx, mysqlBin, args...)
     if err != nil {
         return nil, fmt.Errorf("gagal membaca daftar database (%s): %w", friendlyMySQLError(stderr), err)
     }
@@ -141,13 +154,23 @@ func (m *MySQLManager) createDatabase(ctx context.Context, name string, ifNotExi
     runCtx, cancel := ensureTimeout(ctx, dbQueryTimeout)
     defer cancel()
 
+    mysqlBin := m.mysqlExe()
+    if !fileExists(mysqlBin) {
+        return fmt.Errorf("binary %s tidak ditemukan", mysqlBin)
+    }
+    cnfPath, cleanup, err := m.writeTempDefaultsFile()
+    if err != nil {
+        return err
+    }
+    defer cleanup()
+
     clause := ""
     if ifNotExists {
         clause = "IF NOT EXISTS "
     }
     sqlStmt := fmt.Sprintf("CREATE DATABASE %s`%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;", clause, strings.TrimSpace(name))
-    args := append(m.baseClientArgs(), "-e", sqlStmt)
-    _, stderr, err := m.runCLI(runCtx, m.mysqlExe(), args...)
+    args := m.clientArgs(cnfPath, "-e", sqlStmt)
+    _, stderr, err := m.runCLI(runCtx, mysqlBin, args...)
     if err != nil {
         return fmt.Errorf("gagal membuat database %q (%s): %w", name, friendlyMySQLError(stderr), err)
     }
@@ -163,9 +186,19 @@ func (m *MySQLManager) DropDatabase(ctx context.Context, name string) error {
     runCtx, cancel := ensureTimeout(ctx, dbQueryTimeout)
     defer cancel()
 
+    mysqlBin := m.mysqlExe()
+    if !fileExists(mysqlBin) {
+        return fmt.Errorf("binary %s tidak ditemukan", mysqlBin)
+    }
+    cnfPath, cleanup, err := m.writeTempDefaultsFile()
+    if err != nil {
+        return err
+    }
+    defer cleanup()
+
     sqlStmt := fmt.Sprintf("DROP DATABASE `%s`;", strings.TrimSpace(name))
-    args := append(m.baseClientArgs(), "-e", sqlStmt)
-    _, stderr, err := m.runCLI(runCtx, m.mysqlExe(), args...)
+    args := m.clientArgs(cnfPath, "-e", sqlStmt)
+    _, stderr, err := m.runCLI(runCtx, mysqlBin, args...)
     if err != nil {
         return fmt.Errorf("gagal menghapus database %q (%s): %w", name, friendlyMySQLError(stderr), err)
     }
@@ -206,7 +239,13 @@ func (m *MySQLManager) ImportSQL(ctx context.Context, dbName string, sqlFilePath
     runCtx, cancel := ensureTimeout(ctx, sqlImportTimeout)
     defer cancel()
 
-    args := append(m.baseClientArgs(), "--default-character-set=utf8mb4", strings.TrimSpace(dbName))
+    cnfPath, cleanup, err := m.writeTempDefaultsFile()
+    if err != nil {
+        return err
+    }
+    defer cleanup()
+
+    args := m.clientArgs(cnfPath, "--default-character-set=utf8mb4", strings.TrimSpace(dbName))
     cmd := m.commandContext(runCtx, mysqlBin, args...)
     cmd.SysProcAttr = &syscall.SysProcAttr{
         HideWindow:    true,
@@ -254,8 +293,16 @@ func (m *MySQLManager) ExportSQL(ctx context.Context, dbName string, outFilePath
     runCtx, cancel := ensureTimeout(ctx, sqlExportTimeout)
     defer cancel()
 
-    args := append(
-        m.baseClientArgs(),
+    cnfPath, cleanup, err := m.writeTempDefaultsFile()
+    if err != nil {
+        _ = outFile.Close()
+        _ = os.Remove(tmpPath)
+        return err
+    }
+    defer cleanup()
+
+    args := m.clientArgs(
+        cnfPath,
         "--single-transaction",
         "--routines",
         "--triggers",
@@ -316,14 +363,20 @@ func (m *MySQLManager) CloneDatabaseStreaming(ctx context.Context, sourceDB stri
         return fmt.Errorf("binary mysqldump.exe tidak ditemukan di %s", dumpBin)
     }
 
-    charset, collation, err := m.inspectCloneSourceAndTarget(ctx, source, target)
+    cnfPath, cleanup, err := m.writeTempDefaultsFile()
+    if err != nil {
+        return err
+    }
+    defer cleanup()
+
+    charset, collation, err := m.inspectCloneSourceAndTarget(ctx, cnfPath, source, target)
     if err != nil {
         return err
     }
 
     createCtx, cancelCreate := ensureTimeout(ctx, dbQueryTimeout)
     createSQL := fmt.Sprintf("CREATE DATABASE `%s` CHARACTER SET %s COLLATE %s;", target, charset, collation)
-    createArgs := append(m.baseClientArgs(), "-e", createSQL)
+    createArgs := m.clientArgs(cnfPath, "-e", createSQL)
     _, createStderr, createErr := m.runCLI(createCtx, mysqlBin, createArgs...)
     cancelCreate()
     if createErr != nil {
@@ -334,7 +387,7 @@ func (m *MySQLManager) CloneDatabaseStreaming(ctx context.Context, sourceDB stri
         rbCtx, cancelRB := context.WithTimeout(context.Background(), dbQueryTimeout)
         defer cancelRB()
         dropSQL := fmt.Sprintf("DROP DATABASE IF EXISTS `%s`;", target)
-        dropArgs := append(m.baseClientArgs(), "-e", dropSQL)
+        dropArgs := m.clientArgs(cnfPath, "-e", dropSQL)
         _, dropStderr, dropErr := m.runCLI(rbCtx, mysqlBin, dropArgs...)
         if dropErr != nil {
             return fmt.Errorf("%s: %w", friendlyMySQLError(dropStderr), dropErr)
@@ -347,8 +400,8 @@ func (m *MySQLManager) CloneDatabaseStreaming(ctx context.Context, sourceDB stri
     pipeCtx, cancelPipe := context.WithCancel(runCtx)
     defer cancelPipe()
 
-    dumpArgs := append(
-        m.baseClientArgs(),
+    dumpArgs := m.clientArgs(
+        cnfPath,
         "--single-transaction",
         "--routines",
         "--triggers",
@@ -357,7 +410,7 @@ func (m *MySQLManager) CloneDatabaseStreaming(ctx context.Context, sourceDB stri
         "--default-character-set=utf8mb4",
         source,
     )
-    mysqlArgs := append(m.baseClientArgs(), "--default-character-set=utf8mb4", target)
+    mysqlArgs := m.clientArgs(cnfPath, "--default-character-set=utf8mb4", target)
 
     dumpCmd := m.commandContext(pipeCtx, dumpBin, dumpArgs...)
     dumpCmd.SysProcAttr = &syscall.SysProcAttr{
@@ -430,7 +483,7 @@ func (m *MySQLManager) CloneDatabaseStreaming(ctx context.Context, sourceDB stri
     return nil
 }
 
-func (m *MySQLManager) inspectCloneSourceAndTarget(ctx context.Context, source string, target string) (string, string, error) {
+func (m *MySQLManager) inspectCloneSourceAndTarget(ctx context.Context, cnfPath string, source string, target string) (string, string, error) {
     queryCtx, cancel := ensureTimeout(ctx, dbQueryTimeout)
     defer cancel()
 
@@ -441,7 +494,7 @@ func (m *MySQLManager) inspectCloneSourceAndTarget(ctx context.Context, source s
         strings.ToLower(source),
         strings.ToLower(target),
     )
-    args := append(m.baseClientArgs(), "--batch", "--skip-column-names", "-e", query)
+    args := m.clientArgs(cnfPath, "--batch", "--skip-column-names", "-e", query)
     stdout, stderr, err := m.runCLI(queryCtx, m.mysqlExe(), args...)
     if err != nil {
         return "", "", fmt.Errorf("gagal memeriksa skema database (%s): %w", friendlyMySQLError(stderr), err)
@@ -523,17 +576,84 @@ func (m *MySQLManager) mysqldumpExe() string {
 }
 
 func (m *MySQLManager) baseClientArgs() []string {
-    args := []string{
+    return []string{
         "--protocol=tcp",
         "--ssl-mode=DISABLED",
         "-h", m.cfg.Host,
         "-P", strconv.Itoa(m.cfg.Port),
         "-u", m.cfg.User,
     }
-    if m.cfg.Password != "" {
-        args = append(args, "-p"+m.cfg.Password)
-    }
+}
+
+func (m *MySQLManager) clientArgs(defaultsExtraFile string, extra ...string) []string {
+    base := m.baseClientArgs()
+    args := make([]string, 0, 1+len(base)+len(extra))
+    args = append(args, "--defaults-extra-file="+defaultsExtraFile)
+    args = append(args, base...)
+    args = append(args, extra...)
     return args
+}
+
+func (m *MySQLManager) writeTempDefaultsFile() (string, func(), error) {
+    if containsControlChars(m.cfg.Host) || containsControlChars(m.cfg.User) || containsControlChars(m.cfg.Password) {
+        return "", nil, errors.New("kredensial koneksi MySQL mengandung karakter kontrol terlarang")
+    }
+
+    tempDir := strings.TrimSpace(m.cfg.TempDir)
+    if tempDir == "" {
+        tempDir = os.TempDir()
+    }
+    if err := os.MkdirAll(tempDir, 0o700); err != nil {
+        return "", nil, fmt.Errorf("gagal membuat direktori sementara kredensial MySQL: %w", err)
+    }
+
+    f, err := os.CreateTemp(tempDir, "havenamp-mysql-*.cnf")
+    if err != nil {
+        return "", nil, fmt.Errorf("gagal membuat file sementara kredensial MySQL: %w", err)
+    }
+    cnfPath := f.Name()
+    cleanup := func() {
+        _ = os.Remove(cnfPath)
+    }
+
+    content := fmt.Sprintf(
+        "[client]\nhost=\"%s\"\nport=%s\nuser=\"%s\"\npassword=\"%s\"\nprotocol=tcp\n",
+        escapeINIValue(m.cfg.Host),
+        strconv.Itoa(m.cfg.Port),
+        escapeINIValue(m.cfg.User),
+        escapeINIValue(m.cfg.Password),
+    )
+
+    _, writeErr := f.WriteString(content)
+    closeErr := f.Close()
+    if writeErr != nil {
+        cleanup()
+        return "", nil, fmt.Errorf("gagal menulis kredensial sementara MySQL: %w", writeErr)
+    }
+    if closeErr != nil {
+        cleanup()
+        return "", nil, fmt.Errorf("gagal menutup file kredensial sementara MySQL: %w", closeErr)
+    }
+    if err := os.Chmod(cnfPath, 0o600); err != nil {
+        cleanup()
+        return "", nil, fmt.Errorf("gagal mengatur izin file kredensial sementara MySQL: %w", err)
+    }
+    if err := sys.RestrictPathACL(cnfPath); err != nil {
+        cleanup()
+        return "", nil, fmt.Errorf("gagal mengunci ACL file kredensial sementara MySQL: %w", err)
+    }
+
+    return cnfPath, cleanup, nil
+}
+
+func containsControlChars(s string) bool {
+    return strings.ContainsAny(s, "\r\n\x00")
+}
+
+func escapeINIValue(s string) string {
+    s = strings.ReplaceAll(s, `\`, `\\`)
+    s = strings.ReplaceAll(s, `"`, `\"`)
+    return s
 }
 
 func (m *MySQLManager) runCLI(ctx context.Context, binary string, args ...string) (string, string, error) {

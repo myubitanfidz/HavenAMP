@@ -563,7 +563,14 @@ func resolveCmdExe(getenv func(string) string) string {
 	return filepath.Join(filepath.Clean(systemRoot), "System32", "cmd.exe")
 }
 
-func buildCmdExeCmdLine(cmdExe, scriptPath string, scriptArgs ...string) string {
+func buildCmdExeCmdLine(cmdExe, scriptPath string, scriptArgs ...string) (string, error) {
+	if err := validateCmdExeToken("cmd.exe", cmdExe); err != nil {
+		return "", err
+	}
+	if err := validateCmdExeToken("script path", scriptPath); err != nil {
+		return "", err
+	}
+
 	var b strings.Builder
 	b.WriteByte('"')
 	b.WriteString(cmdExe)
@@ -571,8 +578,11 @@ func buildCmdExeCmdLine(cmdExe, scriptPath string, scriptArgs ...string) string 
 	b.WriteString(scriptPath)
 	b.WriteByte('"')
 	for _, arg := range scriptArgs {
+		if err := validateCmdExeToken("argument", arg); err != nil {
+			return "", err
+		}
 		b.WriteByte(' ')
-		if strings.ContainsAny(arg, " \t&()<>^|") {
+		if strings.ContainsAny(arg, " \t&()<>^|;,=") {
 			b.WriteByte('"')
 			b.WriteString(arg)
 			b.WriteByte('"')
@@ -581,7 +591,17 @@ func buildCmdExeCmdLine(cmdExe, scriptPath string, scriptArgs ...string) string 
 		}
 	}
 	b.WriteByte('"')
-	return b.String()
+	return b.String(), nil
+}
+
+func validateCmdExeToken(label, val string) error {
+	if hasControlChar(val) {
+		return fmt.Errorf("%s %q contains invalid control characters", label, val)
+	}
+	if strings.ContainsAny(val, "\"%!") {
+		return fmt.Errorf("%s %q contains disallowed cmd.exe characters", label, val)
+	}
+	return nil
 }
 
 func isProcessAlreadyExited(pid int) bool {
@@ -632,7 +652,11 @@ func runJobBoundedCommand(ctx context.Context, workDir, binary string, args ...s
 		CreationFlags: createNoWindowFlag,
 	}
 	if isCmdExeBatch {
-		cmd.SysProcAttr.CmdLine = buildCmdExeCmdLine(binary, args[4], args[5:]...)
+		cmdLine, err := buildCmdExeCmdLine(binary, args[4], args[5:]...)
+		if err != nil {
+			return "", fmt.Errorf("build cmd.exe command line: %w", err)
+		}
+		cmd.SysProcAttr.CmdLine = cmdLine
 	}
 
 	if err := cmd.Start(); err != nil {
