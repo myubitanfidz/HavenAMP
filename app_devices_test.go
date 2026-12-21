@@ -415,11 +415,14 @@ func TestAppMobileProjectBindingsAndLifecycle(t *testing.T) {
 	}
 	app.quitting.Store(false)
 
-	// SetupDevicePortBridge & ClearDevicePortBridge.
-	if res := app.SetupDevicePortBridge("USB123", []int{80, 443}); !res.Success {
+	// SetupDevicePortBridge & ClearDevicePortBridge (non-privileged ports >= 1024 only, scoped clear).
+	if res := app.SetupDevicePortBridge("USB123", []int{80, 443}); res.Success {
+		t.Fatalf("expected privileged ports 80/443 rejected on non-root Android: %+v", res)
+	}
+	if res := app.SetupDevicePortBridge("USB123", []int{8000, 5173}); !res.Success {
 		t.Fatalf("SetupDevicePortBridge failed: %+v", res)
 	}
-	if res := app.SetupDevicePortBridge("USB123", []int{80, 80}); res.Success {
+	if res := app.SetupDevicePortBridge("USB123", []int{8000, 8000}); res.Success {
 		t.Fatalf("expected duplicate bridge ports rejected: %+v", res)
 	}
 	if res := app.ClearDevicePortBridge("USB123"); !res.Success {
@@ -442,13 +445,85 @@ func TestAppMobileProjectBindingsAndLifecycle(t *testing.T) {
 	gotReverse := append([]string(nil), reverseCalls...)
 	gotPush := pushCall
 	mu.Unlock()
-	if len(gotReverse) != 3 ||
-		gotReverse[0] != "-s USB123 reverse tcp:80 tcp:80" ||
-		gotReverse[1] != "-s USB123 reverse tcp:443 tcp:443" ||
-		gotReverse[2] != "-s USB123 reverse --remove-all" {
+	if len(gotReverse) != 4 ||
+		gotReverse[0] != "-s USB123 reverse tcp:8000 tcp:8000" ||
+		gotReverse[1] != "-s USB123 reverse tcp:5173 tcp:5173" ||
+		gotReverse[2] != "-s USB123 reverse --remove tcp:5173" ||
+		gotReverse[3] != "-s USB123 reverse --remove tcp:8000" {
 		t.Fatalf("unexpected reverse calls: %+v", gotReverse)
 	}
 	if !strings.HasSuffix(gotPush, " "+drivers.AndroidRootCADevicePath) {
 		t.Fatalf("unexpected push call: %q", gotPush)
+	}
+}
+
+func TestAppInitializesAndroidMgrAndReusesToolsInActions(t *testing.T) {
+	app := newAppWithRuntimeRoot(filepath.Join(t.TempDir(), "runtime"))
+	if app.androidMgr == nil {
+		t.Fatal("expected initializeLocked to initialize a.androidMgr")
+	}
+
+	var mu sync.Mutex
+	lookPathCalls := 0
+	app.androidMgr.Runner = &testAndroidRunner{
+		runFn: func(ctx context.Context, binary string, args ...string) (string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.HasSuffix(binary, "adb.exe") && joined == "devices -l":
+				return "List of devices attached\nUSB123 device model:Pixel_7\n", nil
+			case strings.HasSuffix(binary, "emulator.exe") && joined == "-list-avds":
+				return "", nil
+			case strings.HasSuffix(binary, "adb.exe") && strings.HasPrefix(joined, "-s USB123 reverse "):
+				return "ok", nil
+			}
+			return "", nil
+		},
+	}
+	app.androidMgr.Getenv = func(string) string { return "" }
+	app.androidMgr.Stat = func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
+	app.androidMgr.Glob = func(string) ([]string, error) { return nil, nil }
+	app.androidMgr.LookPath = func(file string) (string, error) {
+		mu.Lock()
+		lookPathCalls++
+		mu.Unlock()
+		switch file {
+		case "adb.exe":
+			return `C:\Sdk\platform-tools\adb.exe`, nil
+		case "emulator.exe":
+			return `C:\Sdk\emulator\emulator.exe`, nil
+		case "scrcpy.exe":
+			return `C:\Tools\scrcpy.exe`, nil
+		}
+		return "", os.ErrNotExist
+	}
+
+	if res := app.SetupDevicePortBridge("USB123", []int{8000}); !res.Success {
+		t.Fatalf("SetupDevicePortBridge failed: %+v", res)
+	}
+	mu.Lock()
+	afterFirst := lookPathCalls
+	mu.Unlock()
+	if afterFirst != 3 {
+		t.Fatalf("expected exactly 1 DetectTools pass (3 LookPath calls), got %d", afterFirst)
+	}
+
+	// Second action within TTL must hit tools cache (0 additional LookPath calls).
+	if res := app.ClearDevicePortBridge("USB123"); !res.Success {
+		t.Fatalf("ClearDevicePortBridge failed: %+v", res)
+	}
+	mu.Lock()
+	afterSecond := lookPathCalls
+	mu.Unlock()
+	if afterSecond != afterFirst {
+		t.Fatalf("expected cached tools reused across actions, LookPath grew from %d to %d", afterFirst, afterSecond)
+	}
+
+	// Explicit refresh (GetMobileDevicesState) invalidates cache and re-detects.
+	_ = app.GetMobileDevicesState()
+	mu.Lock()
+	afterRefresh := lookPathCalls
+	mu.Unlock()
+	if afterRefresh <= afterSecond {
+		t.Fatalf("expected GetMobileDevicesState explicit refresh to invalidate tools cache (before=%d after=%d)", afterSecond, afterRefresh)
 	}
 }

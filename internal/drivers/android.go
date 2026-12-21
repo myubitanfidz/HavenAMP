@@ -18,15 +18,28 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
+
+	"golang.org/x/sys/windows"
 
 	"havenamp/internal/core"
 )
 
 const (
 	androidCmdTimeout                = 8 * time.Second
+	androidToolsCacheTTL             = 30 * time.Second
+	androidScanBudget                = 10 * time.Second
+	androidEmuAVDQueryTimeout        = 2500 * time.Millisecond
+	androidEmuQueryMaxParallel       = 4
+	wifiConnectMaxAttempts           = 3
+	wifiConnectDefaultRetryDelay     = 600 * time.Millisecond
+	detachedEarlyExitProbeTimeout    = 250 * time.Millisecond
+	detachedMaxStderrBytes           = 4096
+	androidLaunchCooldownDefault     = 2 * time.Second
 	createNewProcessGroupFlag uint32 = 0x00000200
 	maxMobileIdentifierLen           = 128
 	maxWirelessAddrLen               = 259
@@ -114,19 +127,111 @@ func (defaultAndroidRunner) Run(ctx context.Context, binary string, args ...stri
 	return runHiddenCommand(runCtx, "", binary, args...)
 }
 
-func (defaultAndroidRunner) StartDetached(binary string, args ...string) error {
+var detachedTempLogSeq atomic.Uint64
+
+func openDeleteOnCloseTempLog(prefix string) (*os.File, error) {
+	seq := detachedTempLogSeq.Add(1)
+	name := fmt.Sprintf("%s-%d-%d-%d.log", prefix, os.Getpid(), time.Now().UnixNano(), seq)
+	fullPath := filepath.Join(os.TempDir(), name)
+	ptr, err := windows.UTF16PtrFromString(fullPath)
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.CreateFile(
+		ptr,
+		windows.GENERIC_READ|windows.GENERIC_WRITE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.CREATE_ALWAYS,
+		windows.FILE_ATTRIBUTE_TEMPORARY|windows.FILE_FLAG_DELETE_ON_CLOSE,
+		0,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(h), fullPath), nil
+}
+
+func readBoundedTempLog(f *os.File, maxBytes int64) string {
+	if f == nil || maxBytes <= 0 {
+		return ""
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return ""
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func startDetachedWithProbe(binary string, args []string, probeTimeout time.Duration) error {
+	stderrFile, _ := openDeleteOnCloseTempLog("havenamp-detached")
+	closeStderr := func() {
+		if stderrFile != nil {
+			_ = stderrFile.Close()
+			stderrFile = nil
+		}
+	}
+
 	cmd := exec.Command(binary, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CreationFlags: createNoWindowFlag | createNewProcessGroupFlag,
 	}
 	cmd.Dir = filepath.Dir(binary)
+	if stderrFile != nil {
+		cmd.Stderr = stderrFile
+	}
 	if err := cmd.Start(); err != nil {
+		closeStderr()
 		return fmt.Errorf("start %s: %w", filepath.Base(binary), err)
 	}
+
+	if cmd.Process != nil && probeTimeout > 0 {
+		if procHandle, openErr := windows.OpenProcess(
+			windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION,
+			false,
+			uint32(cmd.Process.Pid),
+		); openErr == nil {
+			waitMs := uint32(probeTimeout.Milliseconds())
+			if waitMs == 0 {
+				waitMs = 1
+			}
+			waitRes, waitErr := windows.WaitForSingleObject(procHandle, waitMs)
+			if waitErr == nil && waitRes == windows.WAIT_OBJECT_0 {
+				var exitCode uint32
+				_ = windows.GetExitCodeProcess(procHandle, &exitCode)
+				_ = windows.CloseHandle(procHandle)
+				_ = cmd.Wait()
+				stderrMsg := readBoundedTempLog(stderrFile, detachedMaxStderrBytes)
+				closeStderr()
+				if exitCode != 0 {
+					if stderrMsg != "" {
+						return fmt.Errorf("%s exited immediately (exit code %d): %s", filepath.Base(binary), exitCode, stderrMsg)
+					}
+					return fmt.Errorf("%s exited immediately (exit code %d)", filepath.Base(binary), exitCode)
+				}
+				return nil
+			}
+			_ = windows.CloseHandle(procHandle)
+		}
+	}
+
+	closeStderr()
 	if cmd.Process != nil {
 		_ = cmd.Process.Release()
 	}
 	return nil
+}
+
+func (defaultAndroidRunner) StartDetached(binary string, args ...string) error {
+	return startDetachedWithProbe(binary, args, detachedEarlyExitProbeTimeout)
+}
+
+type toolsCacheKey struct {
+	customSDK    string
+	customScrcpy string
 }
 
 // AndroidManager coordinates Android SDK tool discovery, ADB commands, AVDs, and scrcpy.
@@ -138,6 +243,103 @@ type AndroidManager struct {
 	Stat           func(string) (os.FileInfo, error)
 	Glob           func(string) ([]string, error)
 	Now            func() time.Time
+
+	toolsMu         sync.Mutex
+	toolsCacheValid bool
+	toolsCacheKey   toolsCacheKey
+	toolsCacheVal   MobileToolStatus
+	toolsCacheAt    time.Time
+
+	reverseMu           sync.Mutex
+	managedReversePorts map[string]map[int]struct{}
+
+	launchCooldownMu sync.Mutex
+	lastLaunchAt     map[string]time.Time
+	launchCooldown   time.Duration
+
+	scanBudget            time.Duration
+	emuAVDTimeout         time.Duration
+	wifiConnectRetryDelay time.Duration
+}
+
+func (m *AndroidManager) effectiveLaunchCooldown() time.Duration {
+	if m.launchCooldown > 0 {
+		return m.launchCooldown
+	}
+	return androidLaunchCooldownDefault
+}
+
+func (m *AndroidManager) reserveLaunchCooldown(key, label string) (func(), error) {
+	now := m.now()
+	cooldown := m.effectiveLaunchCooldown()
+
+	m.launchCooldownMu.Lock()
+	if m.lastLaunchAt == nil {
+		m.lastLaunchAt = make(map[string]time.Time)
+	}
+	if prev, ok := m.lastLaunchAt[key]; ok {
+		if elapsed := now.Sub(prev); elapsed >= 0 && elapsed < cooldown {
+			m.launchCooldownMu.Unlock()
+			return nil, fmt.Errorf("%s was just launched; wait a moment before launching again", label)
+		}
+	}
+	m.lastLaunchAt[key] = now
+	m.launchCooldownMu.Unlock()
+
+	return func() {
+		m.launchCooldownMu.Lock()
+		if cur, ok := m.lastLaunchAt[key]; ok && cur.Equal(now) {
+			delete(m.lastLaunchAt, key)
+		}
+		m.launchCooldownMu.Unlock()
+	}, nil
+}
+
+// InvalidateToolsCache clears cached DetectTools results so the next call re-probes SDK/PATH/WinGet.
+func (m *AndroidManager) InvalidateToolsCache() {
+	if m == nil {
+		return
+	}
+	m.toolsMu.Lock()
+	m.toolsCacheValid = false
+	m.toolsCacheKey = toolsCacheKey{}
+	m.toolsCacheVal = MobileToolStatus{}
+	m.toolsCacheAt = time.Time{}
+	m.toolsMu.Unlock()
+}
+
+func (m *AndroidManager) effectiveScanBudget() time.Duration {
+	if m.scanBudget > 0 {
+		return m.scanBudget
+	}
+	return androidScanBudget
+}
+
+func (m *AndroidManager) effectiveEmuAVDTimeout() time.Duration {
+	if m.emuAVDTimeout > 0 {
+		return m.emuAVDTimeout
+	}
+	return androidEmuAVDQueryTimeout
+}
+
+func (m *AndroidManager) effectiveWiFiConnectRetryDelay() time.Duration {
+	if m.wifiConnectRetryDelay > 0 {
+		return m.wifiConnectRetryDelay
+	}
+	return wifiConnectDefaultRetryDelay
+}
+
+func withContextBudget(parent context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if budget <= 0 {
+		return context.WithCancel(parent)
+	}
+	if deadline, ok := parent.Deadline(); ok && time.Until(deadline) <= budget {
+		return context.WithCancel(parent)
+	}
+	return context.WithTimeout(parent, budget)
 }
 
 // NewAndroidManager creates an AndroidManager configured with Windows defaults.
@@ -430,9 +632,24 @@ func ValidateCustomScrcpyPath(raw string) (string, error) {
 }
 
 // DetectTools discovers adb.exe, emulator.exe, and scrcpy.exe using configured overrides and fallbacks.
+// Results are cached for 30 seconds keyed by (customSDKPath, customScrcpyPath) until InvalidateToolsCache is called.
 func (m *AndroidManager) DetectTools(customSDKPath, customScrcpyPath string) MobileToolStatus {
 	customSDK := strings.TrimSpace(customSDKPath)
 	customScrcpy := strings.TrimSpace(customScrcpyPath)
+	cacheKey := toolsCacheKey{
+		customSDK:    customSDK,
+		customScrcpy: customScrcpy,
+	}
+	now := m.now()
+
+	m.toolsMu.Lock()
+	if m.toolsCacheValid && m.toolsCacheKey == cacheKey && now.Sub(m.toolsCacheAt) < androidToolsCacheTTL {
+		cached := m.toolsCacheVal
+		m.toolsMu.Unlock()
+		return cached
+	}
+	m.toolsMu.Unlock()
+
 	status := MobileToolStatus{
 		CustomSDKPath:    customSDK,
 		CustomScrcpyPath: customScrcpy,
@@ -551,6 +768,13 @@ func (m *AndroidManager) DetectTools(customSDKPath, customScrcpyPath string) Mob
 			status.ScrcpyPath = p
 		}
 	}
+
+	m.toolsMu.Lock()
+	m.toolsCacheValid = true
+	m.toolsCacheKey = cacheKey
+	m.toolsCacheVal = status
+	m.toolsCacheAt = now
+	m.toolsMu.Unlock()
 
 	return status
 }
@@ -853,42 +1077,98 @@ func firstAVDNameLine(output string) string {
 	return ""
 }
 
-// ScanState detects tools, queries ADB devices and AVDs, and returns the merged snapshot.
+// ScanState detects tools, queries ADB devices and AVDs in parallel within a bounded deadline budget,
+// and returns the merged snapshot.
 func (m *AndroidManager) ScanState(ctx context.Context, customSDKPath, customScrcpyPath, activeTargetID string) MobileDevicesState {
 	tools := m.DetectTools(customSDKPath, customScrcpyPath)
-	var scanErrors []string
-	var adbDevices []MobileDevice
-	runningAVDBySerial := make(map[string]string)
+	scanCtx, cancelScan := withContextBudget(ctx, m.effectiveScanBudget())
+	defer cancelScan()
+
+	var (
+		adbDevices         []MobileDevice
+		adbErrMsg          string
+		runningAVDBySerial = make(map[string]string)
+		avdNames           []string
+		emuErrMsg          string
+		wg                 sync.WaitGroup
+	)
 
 	if tools.ADBFound && tools.ADBPath != "" {
-		out, err := m.runner().Run(ctx, tools.ADBPath, "devices", "-l")
-		if err != nil {
-			scanErrors = append(scanErrors, fmt.Sprintf("adb devices: %v", err))
-		} else {
-			adbDevices = ParseADBDevicesOutput(out)
-			for _, d := range adbDevices {
-				if !strings.HasPrefix(d.Serial, "emulator-") || !d.Running {
-					continue
-				}
-				avdOut, avdErr := m.runner().Run(ctx, tools.ADBPath, "-s", d.Serial, "emu", "avd", "name")
-				if avdErr != nil {
-					continue
-				}
-				if avdName := firstAVDNameLine(avdOut); avdName != "" {
-					runningAVDBySerial[d.Serial] = avdName
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out, err := m.runner().Run(scanCtx, tools.ADBPath, "devices", "-l")
+			if err != nil {
+				adbErrMsg = fmt.Sprintf("adb devices: %v", err)
+				return
+			}
+			parsed := ParseADBDevicesOutput(out)
+			adbDevices = parsed
+
+			var runningEmulators []string
+			for _, d := range parsed {
+				if strings.HasPrefix(d.Serial, "emulator-") && d.Running {
+					runningEmulators = append(runningEmulators, d.Serial)
 				}
 			}
-		}
+			if len(runningEmulators) == 0 {
+				return
+			}
+
+			var (
+				avdMu   sync.Mutex
+				emuWg   sync.WaitGroup
+				sem     = make(chan struct{}, androidEmuQueryMaxParallel)
+				timeout = m.effectiveEmuAVDTimeout()
+			)
+			for _, serial := range runningEmulators {
+				emuWg.Add(1)
+				go func(ser string) {
+					defer emuWg.Done()
+					select {
+					case sem <- struct{}{}:
+						defer func() { <-sem }()
+					case <-scanCtx.Done():
+						return
+					}
+					emuCtx, emuCancel := withContextBudget(scanCtx, timeout)
+					avdOut, avdErr := m.runner().Run(emuCtx, tools.ADBPath, "-s", ser, "emu", "avd", "name")
+					emuCancel()
+					if avdErr != nil {
+						return
+					}
+					if avdName := firstAVDNameLine(avdOut); avdName != "" {
+						avdMu.Lock()
+						runningAVDBySerial[ser] = avdName
+						avdMu.Unlock()
+					}
+				}(serial)
+			}
+			emuWg.Wait()
+		}()
 	}
 
-	var avdNames []string
 	if tools.EmulatorFound && tools.EmulatorPath != "" {
-		out, err := m.runner().Run(ctx, tools.EmulatorPath, "-list-avds")
-		if err != nil {
-			scanErrors = append(scanErrors, fmt.Sprintf("emulator -list-avds: %v", err))
-		} else {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out, err := m.runner().Run(scanCtx, tools.EmulatorPath, "-list-avds")
+			if err != nil {
+				emuErrMsg = fmt.Sprintf("emulator -list-avds: %v", err)
+				return
+			}
 			avdNames = ParseAVDListOutput(out)
-		}
+		}()
+	}
+
+	wg.Wait()
+
+	var scanErrors []string
+	if adbErrMsg != "" {
+		scanErrors = append(scanErrors, adbErrMsg)
+	}
+	if emuErrMsg != "" {
+		scanErrors = append(scanErrors, emuErrMsg)
 	}
 
 	activeTarget := strings.TrimSpace(activeTargetID)
@@ -901,7 +1181,7 @@ func (m *AndroidManager) ScanState(ctx context.Context, customSDKPath, customScr
 	}
 }
 
-// StartAVD launches an Android Virtual Device as a detached process.
+// StartAVD launches an Android Virtual Device as a detached process with a per-AVD anti-duplicate cooldown.
 func (m *AndroidManager) StartAVD(ctx context.Context, tools MobileToolStatus, avdName string, coldBoot bool) error {
 	_ = ctx
 	validName, err := ValidateAVDName(avdName)
@@ -911,17 +1191,22 @@ func (m *AndroidManager) StartAVD(ctx context.Context, tools MobileToolStatus, a
 	if !tools.EmulatorFound || tools.EmulatorPath == "" {
 		return errors.New("emulator.exe not found; configure Android SDK path")
 	}
+	rollbackCooldown, err := m.reserveLaunchCooldown("avd:"+strings.ToLower(validName), "AVD "+validName)
+	if err != nil {
+		return err
+	}
 	args := []string{"-avd", validName, "-gpu", "host", "-no-boot-anim"}
 	if coldBoot {
 		args = append(args, "-no-snapshot-load")
 	}
 	if err := m.runner().StartDetached(tools.EmulatorPath, args...); err != nil {
+		rollbackCooldown()
 		return fmt.Errorf("launch AVD %s: %w", validName, err)
 	}
 	return nil
 }
 
-// LaunchScrcpy opens scrcpy for the given ADB serial as a detached process.
+// LaunchScrcpy opens scrcpy for the given ADB serial as a detached process with a per-serial anti-duplicate cooldown.
 func (m *AndroidManager) LaunchScrcpy(ctx context.Context, tools MobileToolStatus, serial string, screenOff bool) error {
 	_ = ctx
 	validSerial, err := ValidateADBSerial(serial)
@@ -931,11 +1216,16 @@ func (m *AndroidManager) LaunchScrcpy(ctx context.Context, tools MobileToolStatu
 	if !tools.ScrcpyFound || tools.ScrcpyPath == "" {
 		return fmt.Errorf("scrcpy.exe not found; install it with: %s", wingetScrcpyInstallHint)
 	}
-	args := []string{"-s", validSerial}
+	rollbackCooldown, err := m.reserveLaunchCooldown("scrcpy:"+strings.ToLower(validSerial), "scrcpy for "+validSerial)
+	if err != nil {
+		return err
+	}
+	args := []string{"-s", validSerial, "--window-title", "HavenAMP - " + validSerial}
 	if screenOff {
 		args = append(args, "--turn-screen-off", "--stay-awake")
 	}
 	if err := m.runner().StartDetached(tools.ScrcpyPath, args...); err != nil {
+		rollbackCooldown()
 		return fmt.Errorf("launch scrcpy for %s: %w", validSerial, err)
 	}
 	return nil
@@ -965,8 +1255,12 @@ func requireADB(tools MobileToolStatus) error {
 	return nil
 }
 
-// SwitchDeviceToWiFi enables TCP/IP ADB on a USB device, detects its Wi-Fi IPv4, and connects.
+// SwitchDeviceToWiFi detects a USB device's Wi-Fi IPv4 while USB is stable, enables TCP/IP ADB,
+// and retries `adb connect` briefly while `adbd` restarts on port 5555.
 func (m *AndroidManager) SwitchDeviceToWiFi(ctx context.Context, tools MobileToolStatus, serial string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	validSerial, err := ValidateADBSerial(serial)
 	if err != nil {
 		return "", err
@@ -981,29 +1275,54 @@ func (m *AndroidManager) SwitchDeviceToWiFi(ctx context.Context, tools MobileToo
 		return "", err
 	}
 
-	if out, err := m.runner().Run(ctx, tools.ADBPath, "-s", validSerial, "tcpip", adbWiFiPort); err != nil {
-		return "", wrapADBErr("adb tcpip", out, err)
-	}
-
+	// Query Wi-Fi IPv4 BEFORE `adb tcpip 5555`, because tcpip restarts adbd and drops USB briefly.
 	routeOut, _ := m.runner().Run(ctx, tools.ADBPath, "-s", validSerial, "shell", "ip", "route")
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	ip := ParseDeviceWiFiIP(routeOut, "")
 	if ip == "" {
 		wlanOut, _ := m.runner().Run(ctx, tools.ADBPath, "-s", validSerial, "shell", "ip", "-f", "inet", "addr", "show", "wlan0")
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		ip = ParseDeviceWiFiIP("", wlanOut)
 	}
 	if ip == "" {
 		return "", errors.New("could not determine device Wi-Fi IPv4 address")
 	}
 
+	if out, err := m.runner().Run(ctx, tools.ADBPath, "-s", validSerial, "tcpip", adbWiFiPort); err != nil {
+		return "", wrapADBErr("adb tcpip", out, err)
+	}
+
 	addr := net.JoinHostPort(ip, adbWiFiPort)
-	connOut, err := m.runner().Run(ctx, tools.ADBPath, "connect", addr)
-	if err != nil {
-		return "", wrapADBErr("adb connect "+addr, connOut, err)
+	retryDelay := m.effectiveWiFiConnectRetryDelay()
+	var lastErr error
+	for attempt := 0; attempt < wifiConnectMaxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		connOut, err := m.runner().Run(ctx, tools.ADBPath, "connect", addr)
+		if err == nil && !containsAnySubstr(connOut, adbConnectFailureSubstrings) {
+			return addr, nil
+		}
+		if err != nil {
+			lastErr = wrapADBErr("adb connect "+addr, connOut, err)
+		} else {
+			lastErr = fmt.Errorf("adb connect %s failed: %s", addr, connOut)
+		}
+		if attempt < wifiConnectMaxAttempts-1 {
+			timer := time.NewTimer(retryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return "", ctx.Err()
+			case <-timer.C:
+			}
+		}
 	}
-	if containsAnySubstr(connOut, adbConnectFailureSubstrings) {
-		return "", fmt.Errorf("adb connect %s failed: %s", addr, connOut)
-	}
-	return addr, nil
+	return "", lastErr
 }
 
 // ConnectWirelessADB connects ADB to a wireless host:port endpoint.
@@ -1103,10 +1422,25 @@ func (m *AndroidManager) SetupReversePorts(ctx context.Context, tools MobileTool
 		}
 		applied = append(applied, port)
 	}
+
+	m.reverseMu.Lock()
+	if m.managedReversePorts == nil {
+		m.managedReversePorts = make(map[string]map[int]struct{})
+	}
+	portSet := m.managedReversePorts[validSerial]
+	if portSet == nil {
+		portSet = make(map[int]struct{}, len(applied))
+		m.managedReversePorts[validSerial] = portSet
+	}
+	for _, port := range applied {
+		portSet[port] = struct{}{}
+	}
+	m.reverseMu.Unlock()
 	return nil
 }
 
-// ClearReversePorts removes all active adb reverse mappings on the target device.
+// ClearReversePorts removes only HavenAMP-managed adb reverse mappings on the target device
+// so external bridges (Metro Bundler, Flutter DevTools, Android Studio) remain intact.
 func (m *AndroidManager) ClearReversePorts(ctx context.Context, tools MobileToolStatus, serial string) error {
 	validSerial, err := ValidateADBSerial(serial)
 	if err != nil {
@@ -1115,11 +1449,46 @@ func (m *AndroidManager) ClearReversePorts(ctx context.Context, tools MobileTool
 	if err := requireADB(tools); err != nil {
 		return err
 	}
-	out, err := m.runner().Run(ctx, tools.ADBPath, "-s", validSerial, "reverse", "--remove-all")
-	if err != nil {
-		return wrapADBErr("adb reverse --remove-all", out, err)
+
+	m.reverseMu.Lock()
+	portSet := m.managedReversePorts[validSerial]
+	tracked := make([]int, 0, len(portSet))
+	for port := range portSet {
+		tracked = append(tracked, port)
 	}
-	return nil
+	m.reverseMu.Unlock()
+
+	if len(tracked) == 0 {
+		return nil
+	}
+	sort.Ints(tracked)
+
+	var errs []error
+	removed := make([]int, 0, len(tracked))
+	for _, port := range tracked {
+		spec := fmt.Sprintf("tcp:%d", port)
+		out, runErr := m.runner().Run(ctx, tools.ADBPath, "-s", validSerial, "reverse", "--remove", spec)
+		if runErr != nil {
+			errs = append(errs, wrapADBErr("adb reverse --remove "+spec, out, runErr))
+			continue
+		}
+		removed = append(removed, port)
+	}
+
+	if len(removed) > 0 {
+		m.reverseMu.Lock()
+		if current := m.managedReversePorts[validSerial]; current != nil {
+			for _, port := range removed {
+				delete(current, port)
+			}
+			if len(current) == 0 {
+				delete(m.managedReversePorts, validSerial)
+			}
+		}
+		m.reverseMu.Unlock()
+	}
+
+	return errors.Join(errs...)
 }
 
 const maxRootCACertBytes = 64 * 1024

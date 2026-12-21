@@ -50,19 +50,22 @@ func TestMobileProjectValidators(t *testing.T) {
 		}
 	}
 
-	// Bridge ports validation.
-	gotPorts, err := ValidateBridgePorts([]int{80, 443, 3306, 5173})
-	if err != nil || !reflect.DeepEqual(gotPorts, []int{80, 443, 3306, 5173}) {
+	// Bridge ports validation (non-privileged 1024..65535 only).
+	gotPorts, err := ValidateBridgePorts([]int{1024, 3306, 5173, 8000})
+	if err != nil || !reflect.DeepEqual(gotPorts, []int{1024, 3306, 5173, 8000}) {
 		t.Fatalf("ValidateBridgePorts valid = (%v, %v)", gotPorts, err)
 	}
 	for _, bad := range [][]int{
 		nil,
 		{},
 		{0},
+		{80},
+		{443},
+		{1023},
 		{65536},
 		{-1},
-		{80, 80},
-		{1, 2, 3, 4, 5, 6, 7, 8, 9},
+		{8000, 8000},
+		{1024, 1025, 1026, 1027, 1028, 1029, 1030, 1031, 1032},
 	} {
 		if _, err := ValidateBridgePorts(bad); err == nil {
 			t.Errorf("ValidateBridgePorts(%v) expected error", bad)
@@ -550,4 +553,103 @@ func TestBuildCmdExeCmdLineQuotesEqualsSemicolonComma(t *testing.T) {
 	if _, err := buildCmdExeCmdLine("C:\\bad\x01\\cmd.exe", script, "run"); err == nil {
 		t.Fatal("expected buildCmdExeCmdLine to reject control char in cmdExe")
 	}
+}
+
+func TestParseGradleApplicationID(t *testing.T) {
+	t.Run("prioritizes defaultConfig over earlier productFlavors", func(t *testing.T) {
+		gradle := `
+		android {
+			productFlavors {
+				create("staging") {
+					applicationId = "com.example.wrongflavor"
+				}
+			}
+			defaultConfig {
+				applicationId = "com.example.mainapp"
+			}
+		}`
+		if got := ParseGradleApplicationID(gradle); got != "com.example.mainapp" {
+			t.Fatalf("ParseGradleApplicationID = %q, want com.example.mainapp", got)
+		}
+	})
+
+	t.Run("supports Kotlin DSL getByName debug direct property suffix", func(t *testing.T) {
+		gradle := `
+		android {
+			defaultConfig {
+				applicationId = "com.example.shop"
+			}
+			buildTypes.getByName("debug").applicationIdSuffix = ".debug"
+		}`
+		if got := ParseGradleApplicationID(gradle); got != "com.example.shop.debug" {
+			t.Fatalf("ParseGradleApplicationID = %q, want com.example.shop.debug", got)
+		}
+	})
+
+	t.Run("supports Kotlin DSL buildTypes.debug.applicationIdSuffix", func(t *testing.T) {
+		gradle := `
+		android {
+			defaultConfig {
+				applicationId = "com.example.portal"
+			}
+			buildTypes.debug.applicationIdSuffix = ".dev"
+		}`
+		if got := ParseGradleApplicationID(gradle); got != "com.example.portal.dev" {
+			t.Fatalf("ParseGradleApplicationID = %q, want com.example.portal.dev", got)
+		}
+	})
+
+	t.Run("preserves Kotlin triple-quoted raw strings containing slashes and braces", func(t *testing.T) {
+		gradle := "android {\n" +
+			"    defaultConfig {\n" +
+			"        val doc = \"\"\"https://example.test/api /* not a comment */ { }\"\"\"\n" +
+			"        applicationId = \"com.example.rawstr\"\n" +
+			"    }\n" +
+			"    buildTypes {\n" +
+			"        getByName(\"debug\") {\n" +
+			"            applicationIdSuffix = \".debug\"\n" +
+			"        }\n" +
+			"    }\n" +
+			"}\n"
+		if got := ParseGradleApplicationID(gradle); got != "com.example.rawstr.debug" {
+			t.Fatalf("ParseGradleApplicationID with triple-quoted raw string = %q, want com.example.rawstr.debug", got)
+		}
+	})
+
+	t.Run("readSmallTextFile enforces 1MB cap and rejects symlinks or junctions", func(t *testing.T) {
+		dir := t.TempDir()
+		normal := filepath.Join(dir, "build.gradle.kts")
+		if err := os.WriteFile(normal, []byte(`applicationId = "com.ok.app"`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if text, ok := readSmallTextFile(normal); !ok || !strings.Contains(text, "com.ok.app") {
+			t.Fatalf("readSmallTextFile normal failed: ok=%v text=%q", ok, text)
+		}
+
+		oversized := filepath.Join(dir, "huge.gradle")
+		if err := os.WriteFile(oversized, make([]byte, maxMobileMetaFileBytes+10), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := readSmallTextFile(oversized); ok {
+			t.Fatal("readSmallTextFile must reject files > 1MB")
+		}
+
+		sym := filepath.Join(dir, "sym.gradle")
+		if err := os.Symlink(normal, sym); err == nil {
+			if _, ok := readSmallTextFile(sym); ok {
+				t.Fatal("readSmallTextFile must reject symlinks")
+			}
+		} else {
+			// Fallback reparse-point check using directory junction if file symlink privilege is unavailable.
+			subDir := filepath.Join(dir, "sub")
+			_ = os.MkdirAll(subDir, 0o755)
+			junc := filepath.Join(dir, "junc")
+			if out, jErr := runHiddenCommand(context.Background(), dir, resolveCmdExe(os.Getenv), "/d", "/c", "mklink", "/J", junc, subDir); jErr == nil {
+				_ = out
+				if _, ok := readSmallTextFile(junc); ok {
+					t.Fatal("readSmallTextFile must reject reparse point")
+				}
+			}
+		}
+	})
 }

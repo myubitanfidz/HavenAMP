@@ -18,6 +18,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -28,6 +30,7 @@ type recordedCall struct {
 }
 
 type fakeAndroidRunner struct {
+	mu            sync.Mutex
 	runCalls      []recordedCall
 	detachedCalls []recordedCall
 	runFn         func(ctx context.Context, binary string, args ...string) (string, error)
@@ -36,18 +39,24 @@ type fakeAndroidRunner struct {
 
 func (f *fakeAndroidRunner) Run(ctx context.Context, binary string, args ...string) (string, error) {
 	cp := append([]string(nil), args...)
+	f.mu.Lock()
 	f.runCalls = append(f.runCalls, recordedCall{binary: binary, args: cp})
-	if f.runFn != nil {
-		return f.runFn(ctx, binary, args...)
+	fn := f.runFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, binary, args...)
 	}
 	return "", nil
 }
 
 func (f *fakeAndroidRunner) StartDetached(binary string, args ...string) error {
 	cp := append([]string(nil), args...)
+	f.mu.Lock()
 	f.detachedCalls = append(f.detachedCalls, recordedCall{binary: binary, args: cp})
-	if f.detachedFn != nil {
-		return f.detachedFn(binary, args...)
+	fn := f.detachedFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(binary, args...)
 	}
 	return nil
 }
@@ -437,8 +446,10 @@ func TestScanStatePartialErrorAndAVDMerge(t *testing.T) {
 
 func TestStartAVDAndLaunchScrcpy(t *testing.T) {
 	runner := &fakeAndroidRunner{}
+	now := time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC)
 	mgr := NewAndroidManager()
 	mgr.Runner = runner
+	mgr.Now = func() time.Time { return now }
 
 	tools := MobileToolStatus{
 		EmulatorFound: true,
@@ -450,6 +461,7 @@ func TestStartAVDAndLaunchScrcpy(t *testing.T) {
 	if err := mgr.StartAVD(context.Background(), tools, "Pixel_8", false); err != nil {
 		t.Fatal(err)
 	}
+	now = now.Add(3 * time.Second)
 	if err := mgr.StartAVD(context.Background(), tools, "Pixel_8", true); err != nil {
 		t.Fatal(err)
 	}
@@ -465,13 +477,14 @@ func TestStartAVDAndLaunchScrcpy(t *testing.T) {
 	if err := mgr.LaunchScrcpy(context.Background(), tools, "USB123", false); err != nil {
 		t.Fatal(err)
 	}
+	now = now.Add(3 * time.Second)
 	if err := mgr.LaunchScrcpy(context.Background(), tools, "USB123", true); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(runner.detachedCalls[2].args, []string{"-s", "USB123"}) {
+	if !reflect.DeepEqual(runner.detachedCalls[2].args, []string{"-s", "USB123", "--window-title", "HavenAMP - USB123"}) {
 		t.Fatalf("scrcpy args=%v", runner.detachedCalls[2].args)
 	}
-	if !reflect.DeepEqual(runner.detachedCalls[3].args, []string{"-s", "USB123", "--turn-screen-off", "--stay-awake"}) {
+	if !reflect.DeepEqual(runner.detachedCalls[3].args, []string{"-s", "USB123", "--window-title", "HavenAMP - USB123", "--turn-screen-off", "--stay-awake"}) {
 		t.Fatalf("scrcpy screenOff args=%v", runner.detachedCalls[3].args)
 	}
 
@@ -485,7 +498,7 @@ func TestSwitchDeviceToWiFi(t *testing.T) {
 	tools := MobileToolStatus{ADBFound: true, ADBPath: `C:\Sdk\platform-tools\adb.exe`}
 
 	// Reject emulator and wifi serials.
-	mgr := &AndroidManager{Runner: &fakeAndroidRunner{}}
+	mgr := &AndroidManager{Runner: &fakeAndroidRunner{}, wifiConnectRetryDelay: time.Millisecond}
 	if _, err := mgr.SwitchDeviceToWiFi(context.Background(), tools, "emulator-5554"); err == nil {
 		t.Fatal("expected emulator rejected")
 	}
@@ -624,7 +637,7 @@ func TestReversePortsAndPushRootCA(t *testing.T) {
 
 	runner := &fakeAndroidRunner{
 		runFn: func(ctx context.Context, binary string, args ...string) (string, error) {
-			if len(args) >= 4 && args[2] == "reverse" && args[3] == "tcp:443" {
+			if len(args) >= 4 && args[2] == "reverse" && args[3] == "tcp:8443" {
 				return "", errors.New("port busy")
 			}
 			return "ok", nil
@@ -632,40 +645,40 @@ func TestReversePortsAndPushRootCA(t *testing.T) {
 	}
 	mgr := &AndroidManager{Runner: runner}
 
-	if err := mgr.SetupReversePorts(context.Background(), tools, "USB1", []int{80, 3306}); err != nil {
+	if err := mgr.SetupReversePorts(context.Background(), tools, "USB1", []int{8000, 3306}); err != nil {
 		t.Fatalf("SetupReversePorts failed: %v", err)
 	}
 	if len(runner.runCalls) != 2 ||
-		!reflect.DeepEqual(runner.runCalls[0].args, []string{"-s", "USB1", "reverse", "tcp:80", "tcp:80"}) ||
+		!reflect.DeepEqual(runner.runCalls[0].args, []string{"-s", "USB1", "reverse", "tcp:8000", "tcp:8000"}) ||
 		!reflect.DeepEqual(runner.runCalls[1].args, []string{"-s", "USB1", "reverse", "tcp:3306", "tcp:3306"}) {
 		t.Fatalf("unexpected reverse calls: %+v", runner.runCalls)
 	}
 	runner.runCalls = nil
-	if err := mgr.SetupReversePorts(context.Background(), tools, "USB1", []int{80, 443}); err == nil || !strings.Contains(err.Error(), "tcp:443") {
+	if err := mgr.SetupReversePorts(context.Background(), tools, "USB1", []int{5173, 8443}); err == nil || !strings.Contains(err.Error(), "tcp:8443") {
 		t.Fatalf("expected port context in error, got %v", err)
 	}
 	if len(runner.runCalls) != 3 ||
-		!reflect.DeepEqual(runner.runCalls[0].args, []string{"-s", "USB1", "reverse", "tcp:80", "tcp:80"}) ||
-		!reflect.DeepEqual(runner.runCalls[1].args, []string{"-s", "USB1", "reverse", "tcp:443", "tcp:443"}) ||
-		!reflect.DeepEqual(runner.runCalls[2].args, []string{"-s", "USB1", "reverse", "--remove", "tcp:80"}) {
-		t.Fatalf("expected rollback of tcp:80 on partial failure, got %+v", runner.runCalls)
+		!reflect.DeepEqual(runner.runCalls[0].args, []string{"-s", "USB1", "reverse", "tcp:5173", "tcp:5173"}) ||
+		!reflect.DeepEqual(runner.runCalls[1].args, []string{"-s", "USB1", "reverse", "tcp:8443", "tcp:8443"}) ||
+		!reflect.DeepEqual(runner.runCalls[2].args, []string{"-s", "USB1", "reverse", "--remove", "tcp:5173"}) {
+		t.Fatalf("expected rollback of tcp:5173 on partial failure, got %+v", runner.runCalls)
 	}
 
 	origPortErr := errors.New("port busy")
 	rbMgr := &AndroidManager{
 		Runner: &fakeAndroidRunner{
 			runFn: func(ctx context.Context, binary string, args ...string) (string, error) {
-				if len(args) >= 4 && args[2] == "reverse" && args[3] == "tcp:443" {
+				if len(args) >= 4 && args[2] == "reverse" && args[3] == "tcp:8443" {
 					return "", origPortErr
 				}
-				if len(args) >= 5 && args[2] == "reverse" && args[3] == "--remove" && args[4] == "tcp:80" {
+				if len(args) >= 5 && args[2] == "reverse" && args[3] == "--remove" && args[4] == "tcp:5173" {
 					return "", errors.New("remove failed")
 				}
 				return "ok", nil
 			},
 		},
 	}
-	if err := rbMgr.SetupReversePorts(context.Background(), tools, "USB1", []int{80, 443}); err == nil || !errors.Is(err, origPortErr) || !strings.Contains(err.Error(), "rollback failed") || !strings.Contains(err.Error(), "tcp:80") {
+	if err := rbMgr.SetupReversePorts(context.Background(), tools, "USB1", []int{5173, 8443}); err == nil || !errors.Is(err, origPortErr) || !strings.Contains(err.Error(), "rollback failed") || !strings.Contains(err.Error(), "tcp:5173") {
 		t.Fatalf("expected wrapped original error with rollback failure details, got %v", err)
 	}
 
@@ -673,8 +686,10 @@ func TestReversePortsAndPushRootCA(t *testing.T) {
 	if err := mgr.ClearReversePorts(context.Background(), tools, "USB1"); err != nil {
 		t.Fatalf("ClearReversePorts failed: %v", err)
 	}
-	if len(runner.runCalls) != 1 || !reflect.DeepEqual(runner.runCalls[0].args, []string{"-s", "USB1", "reverse", "--remove-all"}) {
-		t.Fatalf("unexpected clear reverse calls: %+v", runner.runCalls)
+	if len(runner.runCalls) != 2 ||
+		!reflect.DeepEqual(runner.runCalls[0].args, []string{"-s", "USB1", "reverse", "--remove", "tcp:3306"}) ||
+		!reflect.DeepEqual(runner.runCalls[1].args, []string{"-s", "USB1", "reverse", "--remove", "tcp:8000"}) {
+		t.Fatalf("unexpected scoped clear reverse calls: %+v", runner.runCalls)
 	}
 
 	runner.runCalls = nil
@@ -776,6 +791,345 @@ func TestPushRootCARejectsPrivateKeyAndSymlink(t *testing.T) {
 		}
 		if len(runner.runCalls) != 0 {
 			t.Fatal("adb push must not execute on symlink")
+		}
+	})
+}
+
+func TestAndroidManagerDetectToolsCachesAndInvalidates(t *testing.T) {
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	var lookPathCalls atomic.Int32
+	var globCalls atomic.Int32
+
+	scrcpyPath := `C:\Users\dev\AppData\Local\Microsoft\WinGet\Packages\Genymobile.scrcpy_123\scrcpy-win64\scrcpy.exe`
+	mgr := &AndroidManager{
+		Runner: &fakeAndroidRunner{},
+		Getenv: func(k string) string {
+			if k == "LOCALAPPDATA" {
+				return `C:\Users\dev\AppData\Local`
+			}
+			return ""
+		},
+		LookPath: func(file string) (string, error) {
+			lookPathCalls.Add(1)
+			if file == "adb.exe" {
+				return `C:\Sdk\platform-tools\adb.exe`, nil
+			}
+			return "", os.ErrNotExist
+		},
+		Stat: func(path string) (os.FileInfo, error) {
+			if filepath.Clean(path) == filepath.Clean(scrcpyPath) {
+				return fakeFileInfo{name: "scrcpy.exe"}, nil
+			}
+			return nil, os.ErrNotExist
+		},
+		Glob: func(pattern string) ([]string, error) {
+			globCalls.Add(1)
+			if strings.Contains(pattern, "Genymobile.scrcpy") {
+				return []string{scrcpyPath}, nil
+			}
+			return nil, nil
+		},
+		Now: func() time.Time { return now },
+	}
+
+	st1 := mgr.DetectTools("", "")
+	if !st1.ADBFound || !st1.ScrcpyFound {
+		t.Fatalf("first DetectTools unexpected: %+v", st1)
+	}
+	lpAfterFirst := lookPathCalls.Load()
+	globAfterFirst := globCalls.Load()
+	if lpAfterFirst == 0 || globAfterFirst == 0 {
+		t.Fatalf("expected LookPath and Glob to run on cold DetectTools: lp=%d glob=%d", lpAfterFirst, globAfterFirst)
+	}
+
+	// Within 30s TTL window, repeated calls must hit cache without calling LookPath/Glob.
+	now = now.Add(15 * time.Second)
+	st2 := mgr.DetectTools("", "")
+	if st2 != st1 {
+		t.Fatalf("cached DetectTools mismatch: got %+v want %+v", st2, st1)
+	}
+	if lookPathCalls.Load() != lpAfterFirst || globCalls.Load() != globAfterFirst {
+		t.Fatalf("DetectTools did not use TTL cache: lp=%d->%d glob=%d->%d", lpAfterFirst, lookPathCalls.Load(), globAfterFirst, globCalls.Load())
+	}
+
+	// Explicit InvalidateToolsCache must force a fresh probe immediately.
+	mgr.InvalidateToolsCache()
+	_ = mgr.DetectTools("", "")
+	if lookPathCalls.Load() <= lpAfterFirst || globCalls.Load() <= globAfterFirst {
+		t.Fatalf("InvalidateToolsCache did not invalidate cache: lp=%d glob=%d", lookPathCalls.Load(), globCalls.Load())
+	}
+
+	// Advancing past 30s TTL must also expire cache.
+	lpAfterInv := lookPathCalls.Load()
+	now = now.Add(31 * time.Second)
+	_ = mgr.DetectTools("", "")
+	if lookPathCalls.Load() <= lpAfterInv {
+		t.Fatalf("DetectTools cache should expire after 30s TTL: lp=%d", lookPathCalls.Load())
+	}
+}
+
+func TestScanStateRunsADBAndEmulatorInParallel(t *testing.T) {
+	adbEntered := make(chan struct{})
+	emuListEntered := make(chan struct{})
+	emu1Entered := make(chan struct{})
+	emu2Entered := make(chan struct{})
+
+	runner := &fakeAndroidRunner{
+		runFn: func(ctx context.Context, binary string, args ...string) (string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.HasSuffix(binary, "adb.exe") && joined == "devices -l":
+				close(adbEntered)
+				// Wait for emulator -list-avds to prove true parallelism (deadlocks if sequential).
+				select {
+				case <-emuListEntered:
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+				return "List of devices attached\nemulator-5554 device model:sdk_gphone64\nemulator-5556 device model:sdk_gphone64\n", nil
+			case strings.HasSuffix(binary, "emulator.exe") && joined == "-list-avds":
+				close(emuListEntered)
+				select {
+				case <-adbEntered:
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+				return "Pixel_7\nPixel_8\nPixel_9\n", nil
+			case strings.HasSuffix(binary, "adb.exe") && joined == "-s emulator-5554 emu avd name":
+				close(emu1Entered)
+				select {
+				case <-emu2Entered:
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+				return "Pixel_7\nOK\n", nil
+			case strings.HasSuffix(binary, "adb.exe") && joined == "-s emulator-5556 emu avd name":
+				close(emu2Entered)
+				select {
+				case <-emu1Entered:
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+				return "Pixel_8\nOK\n", nil
+			}
+			return "", nil
+		},
+	}
+
+	mgr := newFakeFSManager(runner, map[string]string{}, nil, nil, map[string]string{
+		"adb.exe":      `C:\Sdk\platform-tools\adb.exe`,
+		"emulator.exe": `C:\Sdk\emulator\emulator.exe`,
+	}, nil)
+	mgr.scanBudget = 2 * time.Second
+
+	st := mgr.ScanState(context.Background(), "", "", "")
+	if st.ScanError != "" {
+		t.Fatalf("unexpected ScanError: %s", st.ScanError)
+	}
+	if len(st.Devices) != 3 {
+		t.Fatalf("expected 3 merged devices (2 running emulators + 1 stopped AVD), got %+v", st.Devices)
+	}
+
+	// Verify total scan budget cancels stalled runner promptly.
+	slowRunner := &fakeAndroidRunner{
+		runFn: func(ctx context.Context, binary string, args ...string) (string, error) {
+			<-ctx.Done()
+			return "", ctx.Err()
+		},
+	}
+	budgetMgr := newFakeFSManager(slowRunner, map[string]string{}, nil, nil, map[string]string{
+		"adb.exe":      `C:\Sdk\platform-tools\adb.exe`,
+		"emulator.exe": `C:\Sdk\emulator\emulator.exe`,
+	}, nil)
+	budgetMgr.scanBudget = 80 * time.Millisecond
+
+	start := time.Now()
+	timeoutState := budgetMgr.ScanState(context.Background(), "", "", "")
+	if elapsed := time.Since(start); elapsed > 600*time.Millisecond {
+		t.Fatalf("ScanState ignored scanBudget deadline: took %v", elapsed)
+	}
+	if timeoutState.ScanError == "" {
+		t.Fatalf("expected timeout ScanError, got empty")
+	}
+}
+
+func TestSwitchDeviceToWiFiReadsIPBeforeTCPIPAndRetriesConnect(t *testing.T) {
+	tools := MobileToolStatus{ADBFound: true, ADBPath: `C:\Sdk\platform-tools\adb.exe`}
+
+	var callOrder []string
+	var connectAttempts int
+	runner := &fakeAndroidRunner{
+		runFn: func(ctx context.Context, binary string, args ...string) (string, error) {
+			joined := strings.Join(args, " ")
+			callOrder = append(callOrder, joined)
+			switch joined {
+			case "-s USB123 shell ip route":
+				return "192.168.1.0/24 dev wlan0 src 192.168.1.55", nil
+			case "-s USB123 tcpip 5555":
+				return "restarting in TCP mode port: 5555", nil
+			case "connect 192.168.1.55:5555":
+				connectAttempts++
+				if connectAttempts < 3 {
+					return "unable to connect to 192.168.1.55:5555", nil
+				}
+				return "connected to 192.168.1.55:5555", nil
+			}
+			return "", errors.New("unexpected args: " + joined)
+		},
+	}
+
+	mgr := &AndroidManager{
+		Runner:                runner,
+		wifiConnectRetryDelay: 10 * time.Millisecond,
+	}
+	addr, err := mgr.SwitchDeviceToWiFi(context.Background(), tools, "USB123")
+	if err != nil || addr != "192.168.1.55:5555" {
+		t.Fatalf("SwitchDeviceToWiFi = (%q, %v), want (192.168.1.55:5555, nil)", addr, err)
+	}
+	if connectAttempts != 3 {
+		t.Fatalf("expected 3 connect attempts, got %d", connectAttempts)
+	}
+	if len(callOrder) < 2 || callOrder[0] != "-s USB123 shell ip route" || callOrder[1] != "-s USB123 tcpip 5555" {
+		t.Fatalf("Wi-Fi IP must be queried BEFORE adb tcpip 5555; order=%v", callOrder)
+	}
+
+	// Context cancellation during retry wait must abort promptly.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancelRunner := &fakeAndroidRunner{
+		runFn: func(ctx context.Context, binary string, args ...string) (string, error) {
+			joined := strings.Join(args, " ")
+			switch joined {
+			case "-s USB123 shell ip route":
+				return "192.168.1.0/24 dev wlan0 src 192.168.1.55", nil
+			case "-s USB123 tcpip 5555":
+				return "restarting", nil
+			case "connect 192.168.1.55:5555":
+				cancel()
+				return "unable to connect to 192.168.1.55:5555", nil
+			}
+			return "", nil
+		},
+	}
+	cancelMgr := &AndroidManager{
+		Runner:                cancelRunner,
+		wifiConnectRetryDelay: 5 * time.Second,
+	}
+	start := time.Now()
+	if _, err := cancelMgr.SwitchDeviceToWiFi(ctx, tools, "USB123"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on retry wait cancel, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("SwitchDeviceToWiFi did not respect ctx.Done() during retry delay: %v", elapsed)
+	}
+}
+
+func TestBridgePortsRejectsPrivilegedAndClearReverseOnlyRemovesTracked(t *testing.T) {
+	for _, priv := range [][]int{{80}, {443}, {80, 443}, {1023}, {8000, 80}} {
+		_, err := ValidateBridgePorts(priv)
+		if err == nil || !strings.Contains(err.Error(), "1024") || !strings.Contains(strings.ToLower(err.Error()), "sslip.io") {
+			t.Fatalf("ValidateBridgePorts(%v) should reject privileged port with guidance, got %v", priv, err)
+		}
+	}
+
+	tools := MobileToolStatus{ADBFound: true, ADBPath: `C:\Sdk\platform-tools\adb.exe`}
+	runner := &fakeAndroidRunner{}
+	mgr := &AndroidManager{Runner: runner}
+
+	// Privileged port rejected before invoking adb.
+	if err := mgr.SetupReversePorts(context.Background(), tools, "USB123", []int{80}); err == nil {
+		t.Fatal("expected SetupReversePorts to reject port 80")
+	}
+	if len(runner.runCalls) != 0 {
+		t.Fatalf("adb must not be called for privileged port: %+v", runner.runCalls)
+	}
+
+	// Setup tracked non-privileged ports.
+	if err := mgr.SetupReversePorts(context.Background(), tools, "USB123", []int{8000, 3000}); err != nil {
+		t.Fatalf("SetupReversePorts failed: %v", err)
+	}
+
+	// ClearReversePorts must only remove HavenAMP-tracked ports (never --remove-all).
+	runner.runCalls = nil
+	if err := mgr.ClearReversePorts(context.Background(), tools, "USB123"); err != nil {
+		t.Fatalf("ClearReversePorts failed: %v", err)
+	}
+	if len(runner.runCalls) != 2 ||
+		!reflect.DeepEqual(runner.runCalls[0].args, []string{"-s", "USB123", "reverse", "--remove", "tcp:3000"}) ||
+		!reflect.DeepEqual(runner.runCalls[1].args, []string{"-s", "USB123", "reverse", "--remove", "tcp:8000"}) {
+		t.Fatalf("expected scoped --remove calls only, got %+v", runner.runCalls)
+	}
+	for _, c := range runner.runCalls {
+		if strings.Contains(strings.Join(c.args, " "), "--remove-all") {
+			t.Fatalf("ClearReversePorts must never use --remove-all: %+v", c.args)
+		}
+	}
+
+	// Second clear with no remaining tracked ports is a clean 0-call no-op.
+	runner.runCalls = nil
+	if err := mgr.ClearReversePorts(context.Background(), tools, "USB123"); err != nil {
+		t.Fatalf("second ClearReversePorts failed: %v", err)
+	}
+	if len(runner.runCalls) != 0 {
+		t.Fatalf("expected no adb calls when no tracked ports remain, got %+v", runner.runCalls)
+	}
+}
+
+func TestStartDetachedReportsEarlyCrashAndCooldownBlocksDuplicateLaunch(t *testing.T) {
+	t.Run("early-exit probe returns captured stderr on immediate non-zero exit", func(t *testing.T) {
+		cmdExe := resolveCmdExe(os.Getenv)
+		err := startDetachedWithProbe(cmdExe, []string{"/d", "/c", "echo scrcpy-simulated-fatal-error 1>&2 & exit /b 2"}, 2*time.Second)
+		if err == nil {
+			t.Fatal("expected non-zero immediate exit to return error")
+		}
+		if !strings.Contains(err.Error(), "exit code 2") || !strings.Contains(err.Error(), "scrcpy-simulated-fatal-error") {
+			t.Fatalf("expected stderr and exit code in error, got: %v", err)
+		}
+	})
+
+	t.Run("per-serial cooldown blocks rapid duplicate LaunchScrcpy and StartAVD", func(t *testing.T) {
+		now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+		runner := &fakeAndroidRunner{}
+		mgr := NewAndroidManager()
+		mgr.Runner = runner
+		mgr.Now = func() time.Time { return now }
+
+		tools := MobileToolStatus{
+			EmulatorFound: true,
+			EmulatorPath:  `C:\Sdk\emulator\emulator.exe`,
+			ScrcpyFound:   true,
+			ScrcpyPath:    `C:\Tools\scrcpy.exe`,
+		}
+
+		if err := mgr.LaunchScrcpy(context.Background(), tools, "USB123", false); err != nil {
+			t.Fatalf("first LaunchScrcpy failed: %v", err)
+		}
+		if err := mgr.LaunchScrcpy(context.Background(), tools, "USB123", false); err == nil || !strings.Contains(strings.ToLower(err.Error()), "wait") {
+			t.Fatalf("expected cooldown block on duplicate LaunchScrcpy, got: %v", err)
+		}
+		// Different serial is allowed immediately.
+		if err := mgr.LaunchScrcpy(context.Background(), tools, "USB999", false); err != nil {
+			t.Fatalf("different serial LaunchScrcpy should succeed: %v", err)
+		}
+		// Same serial allowed again after cooldown expires.
+		now = now.Add(androidLaunchCooldownDefault + 100*time.Millisecond)
+		if err := mgr.LaunchScrcpy(context.Background(), tools, "USB123", false); err != nil {
+			t.Fatalf("LaunchScrcpy after cooldown failed: %v", err)
+		}
+
+		// AVD duplicate launch blocked within cooldown, and rolled back on start failure.
+		if err := mgr.StartAVD(context.Background(), tools, "Pixel_8", false); err != nil {
+			t.Fatalf("first StartAVD failed: %v", err)
+		}
+		if err := mgr.StartAVD(context.Background(), tools, "Pixel_8", false); err == nil {
+			t.Fatal("expected cooldown block on duplicate StartAVD")
+		}
+		runner.detachedFn = func(string, ...string) error { return errors.New("boom") }
+		if err := mgr.StartAVD(context.Background(), tools, "Pixel_9", false); err == nil {
+			t.Fatal("expected error from failing StartDetached")
+		}
+		runner.detachedFn = nil
+		if err := mgr.StartAVD(context.Background(), tools, "Pixel_9", false); err != nil {
+			t.Fatalf("failed launch must roll back cooldown for immediate retry, got: %v", err)
 		}
 	})
 }

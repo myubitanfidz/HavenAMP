@@ -66,123 +66,123 @@ type ActionResult struct {
 
 // App adalah objek utama yang metode publiknya diekspos oleh Wails ke frontend React.
 type App struct {
-    ctx             context.Context
-    shutdownCtx     context.Context
-    shutdownCancel  context.CancelFunc
-    stateMu         sync.RWMutex // melindungi baca/tulis singkat state in-memory (cfg, ctx, tray, pointer driver/manager, initErr)
-    opMu                sync.Mutex   // menserialisasi operasi mutasi berat (lifecycle layanan, konfigurasi, ZIP, PHP switch, vhost/hosts)
-    mailpitInstallMu    sync.Mutex   // menserialisasi unduh/staging instalasi Mailpit tanpa memblokir opMu
-    dbOpMu              sync.Mutex   // menserialisasi operasi kloning database tanpa memblokir layanan non-MySQL
-    mobileOpMu          sync.Mutex   // menserialisasi aksi perangkat Android/ADB tanpa memblokir opMu layanan inti
-    updateMu            sync.Mutex   // mencegah dua proses unduh/staging pembaruan berjalan bersamaan tanpa memblokir opMu
-    diagHealMu          sync.Mutex   // menolak klik ganda atau perbaikan diagnostik serentak
-    phpExtMu            sync.Mutex   // menolak mutasi ekstensi php.ini serentak
-    logCleanMu          sync.Mutex   // menserialisasi pembersihan log tanpa memblokir opMu
-    appearanceMu        sync.Mutex   // menserialisasi mutasi berkas latar dan settings tampilan
-    bgDialogOpen        atomic.Bool
-    mailpitDialogOpen   atomic.Bool
-    dbRestoreDialogOpen atomic.Bool
-    apkDialogOpen       atomic.Bool
-    sqlDialogOpen       atomic.Bool
-    lanFirewallBusy     atomic.Bool
-    phpExtBusy          atomic.Bool
-    dbCloneActive       atomic.Int32
-    runtimeRoot     string
-    trayIconData    []byte
-    paths           drivers.RuntimePaths
-    cfg             config.AppConfig
-    pm              *core.ProcessManager
-    nginx           *drivers.NginxDriver
-    php             *drivers.PHPDriver
-    phpPools        *drivers.PHPPoolManager
-    mysql           *drivers.MySQLDriver
-    mailpit         drivers.ServiceDriver
-    dbMgr           *db.MySQLManager
-    dbBackupMgr         *dbbackup.Manager
-    registry            *vhost.Registry
-    vhostGen        *vhost.NginxGenerator
-    sslMgr          *ssl.Manager
-    shareMgr        *share.Manager
-    androidMgr      *drivers.AndroidManager
-    appearanceMgr   *appearance.Manager
-    tray                *sys.Tray
-    windowHidden         bool
-    sessionLocked        bool
-    lastVisibilityHidden bool
-    lastUITrimAt         time.Time
-    quitting             atomic.Bool
-    initErr              error
-    emitEventFn          func(ctx context.Context, eventName string, data ...any)
-    windowHideFn         func(ctx context.Context)
-    windowShowFn         func(ctx context.Context)
-    openURLFn            func(ctx context.Context, url string) error
-    trimUIWorkingSetFn   func(rootPID int) int
-    versionCache          *drivers.BinaryVersionCache
-    versionWarmMu         sync.Mutex
-    globalPHPVersion      string
-    globalPHPPort         int
-    phpDiscoveryCheckedAt time.Time
-    hostsHelperPath       string
-    hostsHelperCheckedAt  time.Time
-    hostsFilePath         string
-    lanFWCacheMu      sync.Mutex
-    lanFWCacheValid   bool
-    lanFWCacheKey     lanFirewallCacheKey
-    lanFWCacheStatus  core.LANFirewallStatus
-    lanFWCacheAt      time.Time
-    diagCacheMu           sync.Mutex
-    diagCacheValid        bool
-    diagCacheReport       diagnostics.Report
-    diagCacheAt           time.Time
-    diagCacheGen          uint64
-    diagInFlight          *diagFlightCall
-    runHostsHelper  func(ctx context.Context, helperExePath string, tmpDir string, domains []string) error
-    updateClientFn  func() *updater.Client
-    diagEngineFn    func(s appSnapshot) *diagnostics.Engine
-    nginxValidateFn func(ctx context.Context, s appSnapshot) (runtimecontrol.NginxValidationResult, error)
-    phpExtMgrFn         func(s appSnapshot) *runtimecontrol.PHPExtensionManager
-    phpExtRunner        runtimecontrol.CommandRunner
-    restartPHPVersionFn func(versionID string) (bool, error)
-    pickBgMediaFn       func(ctx context.Context) (string, error)
-    pickDBRestoreFileFn func(ctx context.Context, targetDB string) (string, error)
-    pickAPKFileFn       func(ctx context.Context, defaultDir string) (string, error)
-    pickSQLFileFn       func(ctx context.Context) (string, error)
-    dbBackupRunningFn   func() bool
-    dbImportMu          sync.Mutex
-    dbImportActive      *dbImportSession
-    dbImportLast        DatabaseImportStatus
-    dbImportRunner      drivers.SQLImportRunner
-    logCleanerRootsFn   func(drivers.RuntimePaths) []core.LogCategoryRoot
-    installMailpitFn    func(ctx context.Context, destBinaryPath string, opts installer.MailpitInstallOptions) (installer.MailpitInstallResult, error)
-    stageMailpitFn      func(ctx context.Context, stagingParentDir string, opts installer.MailpitInstallOptions) (installer.StagedMailpitBinary, error)
-    selectMailpitFileFn func(title string) (string, error)
-    mailpitHTTPClient   *http.Client
-    terminateProcessFn  func(ctx context.Context, pid int) error
-    inspectPortsFn      func(ports []int) ([]core.PortStatus, error)
-    lookupProcessExeFn  func(pid int) (string, error)
-    ownServicePIDsFn    func(s appSnapshot) map[int]bool
-    launchTerminalFn    func(projectDir string, prependedPaths []string) error
-    mysqlRunningFn      func(s appSnapshot) bool
-    createProjectDBFn   func(ctx context.Context, s appSnapshot, dbName string) error
-    queueMgr            *queueWorkerManager
-    startQueueWorkerFn  func(spec queueWorkerSpec) (queueWorkerProcess, error)
-    devServerMgr        *devServerManager
-    startDevServerFn     func(spec devServerSpec) (devServerProcess, error)
-    lookPathDevServerFn  func(string) (string, error)
-    detectLANIPFn        func() (string, []core.LANIPCandidate, error)
-    inspectLANFirewallFn func(ctx context.Context, nginxExePath string, httpPort, httpsPort int) (core.LANFirewallStatus, error)
-    enableLANFirewallFn  func(ctx context.Context, nginxExePath string, httpPort, httpsPort int) error
-    disableLANFirewallFn func(ctx context.Context) error
-    createMu             sync.Mutex
-    createCancel        context.CancelFunc
-    mobileBuildMu       sync.Mutex
-    mobileBuildCancels  map[string]context.CancelFunc
-    mobileBuildStatus   map[string]drivers.MobileBuildStatus
-    logcatMu            sync.Mutex
-    logcatSession       *appLogcatSession
-    logcatStartGen      uint64
-    logcatStartCancel   context.CancelFunc
-    startLogcatStreamFn func(ctx context.Context, adbPath, serial string, pid int) (drivers.LogcatStream, error)
+	ctx                   context.Context
+	shutdownCtx           context.Context
+	shutdownCancel        context.CancelFunc
+	stateMu               sync.RWMutex // melindungi baca/tulis singkat state in-memory (cfg, ctx, tray, pointer driver/manager, initErr)
+	opMu                  sync.Mutex   // menserialisasi operasi mutasi berat (lifecycle layanan, konfigurasi, ZIP, PHP switch, vhost/hosts)
+	mailpitInstallMu      sync.Mutex   // menserialisasi unduh/staging instalasi Mailpit tanpa memblokir opMu
+	dbOpMu                sync.Mutex   // menserialisasi operasi kloning database tanpa memblokir layanan non-MySQL
+	mobileOpMu            sync.Mutex   // menserialisasi aksi perangkat Android/ADB tanpa memblokir opMu layanan inti
+	updateMu              sync.Mutex   // mencegah dua proses unduh/staging pembaruan berjalan bersamaan tanpa memblokir opMu
+	diagHealMu            sync.Mutex   // menolak klik ganda atau perbaikan diagnostik serentak
+	phpExtMu              sync.Mutex   // menolak mutasi ekstensi php.ini serentak
+	logCleanMu            sync.Mutex   // menserialisasi pembersihan log tanpa memblokir opMu
+	appearanceMu          sync.Mutex   // menserialisasi mutasi berkas latar dan settings tampilan
+	bgDialogOpen          atomic.Bool
+	mailpitDialogOpen     atomic.Bool
+	dbRestoreDialogOpen   atomic.Bool
+	apkDialogOpen         atomic.Bool
+	sqlDialogOpen         atomic.Bool
+	lanFirewallBusy       atomic.Bool
+	phpExtBusy            atomic.Bool
+	dbCloneActive         atomic.Int32
+	runtimeRoot           string
+	trayIconData          []byte
+	paths                 drivers.RuntimePaths
+	cfg                   config.AppConfig
+	pm                    *core.ProcessManager
+	nginx                 *drivers.NginxDriver
+	php                   *drivers.PHPDriver
+	phpPools              *drivers.PHPPoolManager
+	mysql                 *drivers.MySQLDriver
+	mailpit               drivers.ServiceDriver
+	dbMgr                 *db.MySQLManager
+	dbBackupMgr           *dbbackup.Manager
+	registry              *vhost.Registry
+	vhostGen              *vhost.NginxGenerator
+	sslMgr                *ssl.Manager
+	shareMgr              *share.Manager
+	androidMgr            *drivers.AndroidManager
+	appearanceMgr         *appearance.Manager
+	tray                  *sys.Tray
+	windowHidden          bool
+	sessionLocked         bool
+	lastVisibilityHidden  bool
+	lastUITrimAt          time.Time
+	quitting              atomic.Bool
+	initErr               error
+	emitEventFn           func(ctx context.Context, eventName string, data ...any)
+	windowHideFn          func(ctx context.Context)
+	windowShowFn          func(ctx context.Context)
+	openURLFn             func(ctx context.Context, url string) error
+	trimUIWorkingSetFn    func(rootPID int) int
+	versionCache          *drivers.BinaryVersionCache
+	versionWarmMu         sync.Mutex
+	globalPHPVersion      string
+	globalPHPPort         int
+	phpDiscoveryCheckedAt time.Time
+	hostsHelperPath       string
+	hostsHelperCheckedAt  time.Time
+	hostsFilePath         string
+	lanFWCacheMu          sync.Mutex
+	lanFWCacheValid       bool
+	lanFWCacheKey         lanFirewallCacheKey
+	lanFWCacheStatus      core.LANFirewallStatus
+	lanFWCacheAt          time.Time
+	diagCacheMu           sync.Mutex
+	diagCacheValid        bool
+	diagCacheReport       diagnostics.Report
+	diagCacheAt           time.Time
+	diagCacheGen          uint64
+	diagInFlight          *diagFlightCall
+	runHostsHelper        func(ctx context.Context, helperExePath string, tmpDir string, domains []string) error
+	updateClientFn        func() *updater.Client
+	diagEngineFn          func(s appSnapshot) *diagnostics.Engine
+	nginxValidateFn       func(ctx context.Context, s appSnapshot) (runtimecontrol.NginxValidationResult, error)
+	phpExtMgrFn           func(s appSnapshot) *runtimecontrol.PHPExtensionManager
+	phpExtRunner          runtimecontrol.CommandRunner
+	restartPHPVersionFn   func(versionID string) (bool, error)
+	pickBgMediaFn         func(ctx context.Context) (string, error)
+	pickDBRestoreFileFn   func(ctx context.Context, targetDB string) (string, error)
+	pickAPKFileFn         func(ctx context.Context, defaultDir string) (string, error)
+	pickSQLFileFn         func(ctx context.Context) (string, error)
+	dbBackupRunningFn     func() bool
+	dbImportMu            sync.Mutex
+	dbImportActive        *dbImportSession
+	dbImportLast          DatabaseImportStatus
+	dbImportRunner        drivers.SQLImportRunner
+	logCleanerRootsFn     func(drivers.RuntimePaths) []core.LogCategoryRoot
+	installMailpitFn      func(ctx context.Context, destBinaryPath string, opts installer.MailpitInstallOptions) (installer.MailpitInstallResult, error)
+	stageMailpitFn        func(ctx context.Context, stagingParentDir string, opts installer.MailpitInstallOptions) (installer.StagedMailpitBinary, error)
+	selectMailpitFileFn   func(title string) (string, error)
+	mailpitHTTPClient     *http.Client
+	terminateProcessFn    func(ctx context.Context, pid int) error
+	inspectPortsFn        func(ports []int) ([]core.PortStatus, error)
+	lookupProcessExeFn    func(pid int) (string, error)
+	ownServicePIDsFn      func(s appSnapshot) map[int]bool
+	launchTerminalFn      func(projectDir string, prependedPaths []string) error
+	mysqlRunningFn        func(s appSnapshot) bool
+	createProjectDBFn     func(ctx context.Context, s appSnapshot, dbName string) error
+	queueMgr              *queueWorkerManager
+	startQueueWorkerFn    func(spec queueWorkerSpec) (queueWorkerProcess, error)
+	devServerMgr          *devServerManager
+	startDevServerFn      func(spec devServerSpec) (devServerProcess, error)
+	lookPathDevServerFn   func(string) (string, error)
+	detectLANIPFn         func() (string, []core.LANIPCandidate, error)
+	inspectLANFirewallFn  func(ctx context.Context, nginxExePath string, httpPort, httpsPort int) (core.LANFirewallStatus, error)
+	enableLANFirewallFn   func(ctx context.Context, nginxExePath string, httpPort, httpsPort int) error
+	disableLANFirewallFn  func(ctx context.Context) error
+	createMu              sync.Mutex
+	createCancel          context.CancelFunc
+	mobileBuildMu         sync.Mutex
+	mobileBuildCancels    map[string]context.CancelFunc
+	mobileBuildStatus     map[string]drivers.MobileBuildStatus
+	logcatMu              sync.Mutex
+	logcatSession         *appLogcatSession
+	logcatStartGen        uint64
+	logcatStartCancel     context.CancelFunc
+	startLogcatStreamFn   func(ctx context.Context, adbPath, serial string, pid int) (drivers.LogcatStream, error)
 }
 
 // NewApp membuat instance App dengan deteksi otomatis direktori runtime portabel.
@@ -191,98 +191,98 @@ func NewApp() *App {
 }
 
 type appSnapshot struct {
-    ctx          context.Context
-    paths        drivers.RuntimePaths
-    cfg          config.AppConfig
-    pm           *core.ProcessManager
-    nginx        *drivers.NginxDriver
-    php          *drivers.PHPDriver
-    phpPools     *drivers.PHPPoolManager
-    mysql        *drivers.MySQLDriver
-    mailpit      drivers.ServiceDriver
-    dbMgr        *db.MySQLManager
-    dbBackupMgr  *dbbackup.Manager
-    registry     *vhost.Registry
-    vhostGen     *vhost.NginxGenerator
-    sslMgr       *ssl.Manager
-    shareMgr         *share.Manager
-    androidMgr       *drivers.AndroidManager
-    versionCache          *drivers.BinaryVersionCache
-    globalPHPVersion      string
-    globalPHPPort         int
-    phpDiscoveryCheckedAt time.Time
-    hostsFilePath         string
-    runHosts          func(ctx context.Context, helperExePath string, tmpDir string, domains []string) error
-    installMailpitFn    func(ctx context.Context, destBinaryPath string, opts installer.MailpitInstallOptions) (installer.MailpitInstallResult, error)
-    stageMailpitFn      func(ctx context.Context, stagingParentDir string, opts installer.MailpitInstallOptions) (installer.StagedMailpitBinary, error)
-    selectMailpitFileFn func(title string) (string, error)
-    mailpitHTTPClient   *http.Client
-    terminateProcessFn  func(ctx context.Context, pid int) error
-    inspectPortsFn      func(ports []int) ([]core.PortStatus, error)
-    lookupProcessExeFn  func(pid int) (string, error)
-    ownServicePIDsFn    func(s appSnapshot) map[int]bool
-    launchTerminalFn    func(projectDir string, prependedPaths []string) error
-    mysqlRunningFn      func(s appSnapshot) bool
-    createProjectDBFn   func(ctx context.Context, s appSnapshot, dbName string) error
-    startQueueWorkerFn  func(spec queueWorkerSpec) (queueWorkerProcess, error)
-    startDevServerFn     func(spec devServerSpec) (devServerProcess, error)
-    lookPathDevServerFn  func(string) (string, error)
-    detectLANIPFn        func() (string, []core.LANIPCandidate, error)
-    inspectLANFirewallFn func(ctx context.Context, nginxExePath string, httpPort, httpsPort int) (core.LANFirewallStatus, error)
-    enableLANFirewallFn  func(ctx context.Context, nginxExePath string, httpPort, httpsPort int) error
-    disableLANFirewallFn func(ctx context.Context) error
-    startLogcatStreamFn  func(ctx context.Context, adbPath, serial string, pid int) (drivers.LogcatStream, error)
+	ctx                   context.Context
+	paths                 drivers.RuntimePaths
+	cfg                   config.AppConfig
+	pm                    *core.ProcessManager
+	nginx                 *drivers.NginxDriver
+	php                   *drivers.PHPDriver
+	phpPools              *drivers.PHPPoolManager
+	mysql                 *drivers.MySQLDriver
+	mailpit               drivers.ServiceDriver
+	dbMgr                 *db.MySQLManager
+	dbBackupMgr           *dbbackup.Manager
+	registry              *vhost.Registry
+	vhostGen              *vhost.NginxGenerator
+	sslMgr                *ssl.Manager
+	shareMgr              *share.Manager
+	androidMgr            *drivers.AndroidManager
+	versionCache          *drivers.BinaryVersionCache
+	globalPHPVersion      string
+	globalPHPPort         int
+	phpDiscoveryCheckedAt time.Time
+	hostsFilePath         string
+	runHosts              func(ctx context.Context, helperExePath string, tmpDir string, domains []string) error
+	installMailpitFn      func(ctx context.Context, destBinaryPath string, opts installer.MailpitInstallOptions) (installer.MailpitInstallResult, error)
+	stageMailpitFn        func(ctx context.Context, stagingParentDir string, opts installer.MailpitInstallOptions) (installer.StagedMailpitBinary, error)
+	selectMailpitFileFn   func(title string) (string, error)
+	mailpitHTTPClient     *http.Client
+	terminateProcessFn    func(ctx context.Context, pid int) error
+	inspectPortsFn        func(ports []int) ([]core.PortStatus, error)
+	lookupProcessExeFn    func(pid int) (string, error)
+	ownServicePIDsFn      func(s appSnapshot) map[int]bool
+	launchTerminalFn      func(projectDir string, prependedPaths []string) error
+	mysqlRunningFn        func(s appSnapshot) bool
+	createProjectDBFn     func(ctx context.Context, s appSnapshot, dbName string) error
+	startQueueWorkerFn    func(spec queueWorkerSpec) (queueWorkerProcess, error)
+	startDevServerFn      func(spec devServerSpec) (devServerProcess, error)
+	lookPathDevServerFn   func(string) (string, error)
+	detectLANIPFn         func() (string, []core.LANIPCandidate, error)
+	inspectLANFirewallFn  func(ctx context.Context, nginxExePath string, httpPort, httpsPort int) (core.LANFirewallStatus, error)
+	enableLANFirewallFn   func(ctx context.Context, nginxExePath string, httpPort, httpsPort int) error
+	disableLANFirewallFn  func(ctx context.Context) error
+	startLogcatStreamFn   func(ctx context.Context, adbPath, serial string, pid int) (drivers.LogcatStream, error)
 }
 
 func (a *App) snapshot() (appSnapshot, error) {
-    a.stateMu.RLock()
-    defer a.stateMu.RUnlock()
-    if a.initErr != nil {
-        return appSnapshot{}, a.initErr
-    }
-    return appSnapshot{
-        ctx:              a.ctx,
-        paths:            a.paths,
-        cfg:              a.cfg.Clone(),
-        pm:               a.pm,
-        nginx:            a.nginx,
-        php:              a.php,
-        phpPools:         a.phpPools,
-        mysql:            a.mysql,
-        mailpit:          a.mailpit,
-        dbMgr:            a.dbMgr,
-        dbBackupMgr:      a.dbBackupMgr,
-        registry:         a.registry,
-        vhostGen:         a.vhostGen,
-        sslMgr:           a.sslMgr,
-        shareMgr:         a.shareMgr,
-        androidMgr:       a.androidMgr,
-        versionCache:          a.versionCache,
-        globalPHPVersion:      a.globalPHPVersion,
-        globalPHPPort:         a.globalPHPPort,
-        phpDiscoveryCheckedAt: a.phpDiscoveryCheckedAt,
-        hostsFilePath:         a.hostsFilePath,
-        runHosts:          a.runHostsHelper,
-        installMailpitFn:    a.installMailpitFn,
-        stageMailpitFn:      a.stageMailpitFn,
-        selectMailpitFileFn: a.selectMailpitFileFn,
-        mailpitHTTPClient:   a.mailpitHTTPClient,
-        terminateProcessFn:  a.terminateProcessFn,
-        inspectPortsFn:      a.inspectPortsFn,
-        lookupProcessExeFn:  a.lookupProcessExeFn,
-        ownServicePIDsFn:    a.ownServicePIDsFn,
-        launchTerminalFn:    a.launchTerminalFn,
-        mysqlRunningFn:      a.mysqlRunningFn,
-        createProjectDBFn:   a.createProjectDBFn,
-        startQueueWorkerFn:  a.startQueueWorkerFn,
-        startDevServerFn:     a.startDevServerFn,
-        lookPathDevServerFn:  a.lookPathDevServerFn,
-        detectLANIPFn:        a.detectLANIPFn,
-        inspectLANFirewallFn: a.inspectLANFirewallFn,
-        enableLANFirewallFn:  a.enableLANFirewallFn,
-        disableLANFirewallFn: a.disableLANFirewallFn,
-        startLogcatStreamFn:  a.startLogcatStreamFn,
-    }, nil
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	if a.initErr != nil {
+		return appSnapshot{}, a.initErr
+	}
+	return appSnapshot{
+		ctx:                   a.ctx,
+		paths:                 a.paths,
+		cfg:                   a.cfg.Clone(),
+		pm:                    a.pm,
+		nginx:                 a.nginx,
+		php:                   a.php,
+		phpPools:              a.phpPools,
+		mysql:                 a.mysql,
+		mailpit:               a.mailpit,
+		dbMgr:                 a.dbMgr,
+		dbBackupMgr:           a.dbBackupMgr,
+		registry:              a.registry,
+		vhostGen:              a.vhostGen,
+		sslMgr:                a.sslMgr,
+		shareMgr:              a.shareMgr,
+		androidMgr:            a.androidMgr,
+		versionCache:          a.versionCache,
+		globalPHPVersion:      a.globalPHPVersion,
+		globalPHPPort:         a.globalPHPPort,
+		phpDiscoveryCheckedAt: a.phpDiscoveryCheckedAt,
+		hostsFilePath:         a.hostsFilePath,
+		runHosts:              a.runHostsHelper,
+		installMailpitFn:      a.installMailpitFn,
+		stageMailpitFn:        a.stageMailpitFn,
+		selectMailpitFileFn:   a.selectMailpitFileFn,
+		mailpitHTTPClient:     a.mailpitHTTPClient,
+		terminateProcessFn:    a.terminateProcessFn,
+		inspectPortsFn:        a.inspectPortsFn,
+		lookupProcessExeFn:    a.lookupProcessExeFn,
+		ownServicePIDsFn:      a.ownServicePIDsFn,
+		launchTerminalFn:      a.launchTerminalFn,
+		mysqlRunningFn:        a.mysqlRunningFn,
+		createProjectDBFn:     a.createProjectDBFn,
+		startQueueWorkerFn:    a.startQueueWorkerFn,
+		startDevServerFn:      a.startDevServerFn,
+		lookPathDevServerFn:   a.lookPathDevServerFn,
+		detectLANIPFn:         a.detectLANIPFn,
+		inspectLANFirewallFn:  a.inspectLANFirewallFn,
+		enableLANFirewallFn:   a.enableLANFirewallFn,
+		disableLANFirewallFn:  a.disableLANFirewallFn,
+		startLogcatStreamFn:   a.startLogcatStreamFn,
+	}, nil
 }
 
 func newAppWithRuntimeRoot(runtimeRoot string) *App {
@@ -699,6 +699,9 @@ func (a *App) initializeLocked() error {
 	if a.devServerMgr == nil {
 		a.devServerMgr = newDevServerManager()
 	}
+	if a.androidMgr == nil {
+		a.androidMgr = drivers.NewAndroidManager()
+	}
 
 	prepared, err := a.preparePHPState(a.cfg, nil)
 	if err != nil {
@@ -775,88 +778,88 @@ func buildDriversForPHPState(
 	versions []runtimecontrol.PHPVersionInfo,
 	globalID string,
 ) (*drivers.PHPDriver, *drivers.NginxDriver, *drivers.MySQLDriver, *db.MySQLManager, *dbbackup.Manager) {
-    effectiveWorkers := config.EffectivePHPWorkers(cfg)
-    phpDrv := prevPHP
-    if len(versions) > 0 && phpPools != nil {
-        globalPort := 0
-        if globalVer, err := runtimecontrol.ResolvePHPVersion(versions, globalID); err == nil {
-            globalPort = globalVer.Port
-        }
-        phpPools.SyncDefinitions(
-            versions,
-            globalID,
-            globalPort,
-            effectiveWorkers,
-            reservedCorePortsMap(cfg),
-        )
-        if drv := phpPools.GlobalDriver(globalID); drv != nil {
-            phpDrv = drv
-        }
-    } else if !phpDriverMatchesConfig(phpDrv, cfg) {
-        phpDrv = drivers.NewPHPDriver(pm, drivers.PHPConfig{
-            Paths:       paths,
-            BasePort:    cfg.Ports.PHPCGIBase,
-            WorkerCount: effectiveWorkers,
-        })
-    }
-    if phpDrv == nil {
-        phpDrv = drivers.NewPHPDriver(pm, drivers.PHPConfig{
-            Paths:       paths,
-            BasePort:    cfg.Ports.PHPCGIBase,
-            WorkerCount: effectiveWorkers,
-        })
-    }
-    nginxDrv := drivers.NewNginxDriver(pm, drivers.NginxConfig{
-        Paths:          paths,
-        HTTPPort:       cfg.Ports.HTTP,
-        HTTPSPort:      cfg.Ports.HTTPS,
-        PHPWorkerPorts: phpDrv.WorkerPorts(),
-    })
-    mysqlDrv := drivers.NewMySQLDriver(pm, drivers.MySQLConfig{
-        Paths:         paths,
-        Port:          cfg.Ports.MySQL,
-        MemoryProfile: cfg.MemoryProfile,
-    })
-    dbMgr := db.NewMySQLManager(db.MySQLManagerConfig{
-        MySQLBinDir: resolveMySQLClientBinDir(paths),
-        TempDir:     paths.TmpDir,
-        Host:        "127.0.0.1",
-        Port:        cfg.Ports.MySQL,
-        User:        "root",
-    })
-    dbBackupMgr := dbbackup.NewManager(dbbackup.Config{
-        BinDirs:      drivers.ResolveMySQLClientBinDirs(paths),
-        SnapshotsDir: filepath.Join(paths.DataDir, "snapshots"),
-        TempDir:      filepath.Join(paths.TmpDir, "dbbackup"),
-        Host:         "127.0.0.1",
-        Port:         cfg.Ports.MySQL,
-        User:         "root",
-    })
-    return phpDrv, nginxDrv, mysqlDrv, dbMgr, dbBackupMgr
+	effectiveWorkers := config.EffectivePHPWorkers(cfg)
+	phpDrv := prevPHP
+	if len(versions) > 0 && phpPools != nil {
+		globalPort := 0
+		if globalVer, err := runtimecontrol.ResolvePHPVersion(versions, globalID); err == nil {
+			globalPort = globalVer.Port
+		}
+		phpPools.SyncDefinitions(
+			versions,
+			globalID,
+			globalPort,
+			effectiveWorkers,
+			reservedCorePortsMap(cfg),
+		)
+		if drv := phpPools.GlobalDriver(globalID); drv != nil {
+			phpDrv = drv
+		}
+	} else if !phpDriverMatchesConfig(phpDrv, cfg) {
+		phpDrv = drivers.NewPHPDriver(pm, drivers.PHPConfig{
+			Paths:       paths,
+			BasePort:    cfg.Ports.PHPCGIBase,
+			WorkerCount: effectiveWorkers,
+		})
+	}
+	if phpDrv == nil {
+		phpDrv = drivers.NewPHPDriver(pm, drivers.PHPConfig{
+			Paths:       paths,
+			BasePort:    cfg.Ports.PHPCGIBase,
+			WorkerCount: effectiveWorkers,
+		})
+	}
+	nginxDrv := drivers.NewNginxDriver(pm, drivers.NginxConfig{
+		Paths:          paths,
+		HTTPPort:       cfg.Ports.HTTP,
+		HTTPSPort:      cfg.Ports.HTTPS,
+		PHPWorkerPorts: phpDrv.WorkerPorts(),
+	})
+	mysqlDrv := drivers.NewMySQLDriver(pm, drivers.MySQLConfig{
+		Paths:         paths,
+		Port:          cfg.Ports.MySQL,
+		MemoryProfile: cfg.MemoryProfile,
+	})
+	dbMgr := db.NewMySQLManager(db.MySQLManagerConfig{
+		MySQLBinDir: resolveMySQLClientBinDir(paths),
+		TempDir:     paths.TmpDir,
+		Host:        "127.0.0.1",
+		Port:        cfg.Ports.MySQL,
+		User:        "root",
+	})
+	dbBackupMgr := dbbackup.NewManager(dbbackup.Config{
+		BinDirs:      drivers.ResolveMySQLClientBinDirs(paths),
+		SnapshotsDir: filepath.Join(paths.DataDir, "snapshots"),
+		TempDir:      filepath.Join(paths.TmpDir, "dbbackup"),
+		Host:         "127.0.0.1",
+		Port:         cfg.Ports.MySQL,
+		User:         "root",
+	})
+	return phpDrv, nginxDrv, mysqlDrv, dbMgr, dbBackupMgr
 }
 
 func resolveMySQLClientBinDir(paths drivers.RuntimePaths) string {
-    return drivers.ResolveMySQLClientBinDir(paths)
+	return drivers.ResolveMySQLClientBinDir(paths)
 }
 
 func resolveMySQLClientCredentials(s appSnapshot) (host string, port int, user string, password string) {
-    host = "127.0.0.1"
-    port = s.cfg.Ports.MySQL
-    user = "root"
-    if s.dbMgr != nil {
-        h, p, u, pw := s.dbMgr.ClientConfig()
-        if strings.TrimSpace(h) != "" {
-            host = h
-        }
-        if p > 0 {
-            port = p
-        }
-        if strings.TrimSpace(u) != "" {
-            user = u
-        }
-        password = pw
-    }
-    return host, port, user, password
+	host = "127.0.0.1"
+	port = s.cfg.Ports.MySQL
+	user = "root"
+	if s.dbMgr != nil {
+		h, p, u, pw := s.dbMgr.ClientConfig()
+		if strings.TrimSpace(h) != "" {
+			host = h
+		}
+		if p > 0 {
+			port = p
+		}
+		if strings.TrimSpace(u) != "" {
+			user = u
+		}
+		password = pw
+	}
+	return host, port, user, password
 }
 
 // setTrayIcon menyematkan byte icon.ico ke App agar System Tray tetap memakai logo HavenAMP
@@ -1110,8 +1113,8 @@ func (a *App) RunFirstTimeSetup() (setup.Report, error) {
 	if a.versionCache != nil {
 		a.versionCache.Reset()
 	}
-    a.invalidateDiscoveryCaches()
-    a.invalidateDiagnosticsCache()
+	a.invalidateDiscoveryCaches()
+	a.invalidateDiagnosticsCache()
 
 	setup.InvalidateRuntimeSizeCache()
 

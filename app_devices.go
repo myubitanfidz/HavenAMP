@@ -50,7 +50,9 @@ func (a *App) GetMobileDevicesState() MobileDevicesState {
 			ScanError: err.Error(),
 		}
 	}
-	return androidManagerFromSnapshot(s).ScanState(
+	mgr := androidManagerFromSnapshot(s)
+	mgr.InvalidateToolsCache()
+	return mgr.ScanState(
 		snapshotContext(s),
 		s.cfg.AndroidSDKPath,
 		s.cfg.ScrcpyPath,
@@ -234,7 +236,12 @@ func (a *App) UpdateMobileToolPaths(sdkPath string, scrcpyPath string) ActionRes
 	a.stateMu.Lock()
 	a.cfg.AndroidSDKPath = validSDK
 	a.cfg.ScrcpyPath = validScrcpy
+	mgr := a.androidMgr
 	a.stateMu.Unlock()
+
+	if mgr != nil {
+		mgr.InvalidateToolsCache()
+	}
 
 	return ActionResult{Success: true, Message: "Mobile tool paths saved"}
 }
@@ -260,22 +267,24 @@ func findOnlineTarget(devices []MobileDevice, target, label string) (MobileDevic
 	return MobileDevice{}, fmt.Errorf("%s %s is not connected", label, target)
 }
 
-func resolveOnlineTargetDevice(ctx context.Context, mgr *drivers.AndroidManager, cfg config.AppConfig, explicitSerial string) (MobileDevice, error) {
+func resolveOnlineTargetDevice(ctx context.Context, mgr *drivers.AndroidManager, cfg config.AppConfig, explicitSerial string) (MobileDevice, MobileToolStatus, error) {
 	var validExplicit string
 	if trimmed := strings.TrimSpace(explicitSerial); trimmed != "" {
 		var err error
 		validExplicit, err = drivers.ValidateActiveMobileTarget(trimmed)
 		if err != nil {
-			return MobileDevice{}, err
+			return MobileDevice{}, MobileToolStatus{}, err
 		}
 	}
 
 	state := mgr.ScanState(ctx, cfg.AndroidSDKPath, cfg.ScrcpyPath, cfg.ActiveMobileTarget)
 	if validExplicit != "" {
-		return findOnlineTarget(state.Devices, validExplicit, "device")
+		dev, err := findOnlineTarget(state.Devices, validExplicit, "device")
+		return dev, state.Tools, err
 	}
 	if activeTarget := strings.TrimSpace(cfg.ActiveMobileTarget); activeTarget != "" {
-		return findOnlineTarget(state.Devices, activeTarget, "active target")
+		dev, err := findOnlineTarget(state.Devices, activeTarget, "active target")
+		return dev, state.Tools, err
 	}
 
 	var online []MobileDevice
@@ -285,12 +294,12 @@ func resolveOnlineTargetDevice(ctx context.Context, mgr *drivers.AndroidManager,
 		}
 	}
 	if len(online) == 1 {
-		return online[0], nil
+		return online[0], state.Tools, nil
 	}
 	if len(online) == 0 {
-		return MobileDevice{}, errors.New("no online Android device found; connect a device or start an AVD in Devices")
+		return MobileDevice{}, state.Tools, errors.New("no online Android device found; connect a device or start an AVD in Devices")
 	}
-	return MobileDevice{}, errors.New("multiple Android devices online; select an active target in Devices")
+	return MobileDevice{}, state.Tools, errors.New("multiple Android devices online; select an active target in Devices")
 }
 
 func resolveMobileProject(s appSnapshot, projectID string) (vhost.Project, ProjectMobileInfo, error) {
@@ -422,14 +431,13 @@ func (a *App) RunProjectOnDevice(projectID string, serial string) MobileRunResul
 
 	mgr := androidManagerFromSnapshot(s)
 	ctx := snapshotContext(s)
-	device, err := resolveOnlineTargetDevice(ctx, mgr, s.cfg, targetSerial)
+	device, tools, err := resolveOnlineTargetDevice(ctx, mgr, s.cfg, targetSerial)
 	if err != nil {
 		return makeResult("device_offline", err.Error())
 	}
 	resSerial = device.Serial
 	resDeviceName = device.Name
 
-	tools := mgr.DetectTools(s.cfg.AndroidSDKPath, s.cfg.ScrcpyPath)
 	installed, err := mgr.IsPackageInstalled(ctx, tools, device.Serial, appID)
 	if err != nil {
 		return makeResult("error", err.Error())
@@ -527,11 +535,10 @@ func (a *App) InstallProjectAPK(projectID string, serial string, apkPath string)
 
 	mgr := androidManagerFromSnapshot(s)
 	ctx := snapshotContext(s)
-	device, err := resolveOnlineTargetDevice(ctx, mgr, s.cfg, serial)
+	device, tools, err := resolveOnlineTargetDevice(ctx, mgr, s.cfg, serial)
 	if err != nil {
 		return ActionResult{Success: false, Message: err.Error()}
 	}
-	tools := mgr.DetectTools(s.cfg.AndroidSDKPath, s.cfg.ScrcpyPath)
 	if err := mgr.InstallAPK(ctx, tools, device.Serial, validAPK); err != nil {
 		return ActionResult{Success: false, Message: err.Error()}
 	}
@@ -568,7 +575,7 @@ func (a *App) BuildAndInstallProjectAPK(projectID string, serial string) ActionR
 
 	mgr := androidManagerFromSnapshot(s)
 	baseCtx := snapshotContext(s)
-	device, err := resolveOnlineTargetDevice(baseCtx, mgr, s.cfg, serial)
+	device, tools, err := resolveOnlineTargetDevice(baseCtx, mgr, s.cfg, serial)
 	if err != nil {
 		return ActionResult{Success: false, Message: err.Error()}
 	}
@@ -615,7 +622,6 @@ func (a *App) BuildAndInstallProjectAPK(projectID string, serial string) ActionR
 	}
 
 	a.setMobileBuildStage(proj.ID, "installing", apkPath)
-	tools := mgr.DetectTools(s.cfg.AndroidSDKPath, s.cfg.ScrcpyPath)
 	if err := mgr.InstallAPK(buildCtx, tools, device.Serial, apkPath); err != nil {
 		if buildCtx.Err() != nil {
 			finalStatus = drivers.MobileBuildStatus{Running: false, Stage: "canceled", APKPath: apkPath}
@@ -675,11 +681,10 @@ func (a *App) SetupDevicePortBridge(serial string, ports []int) ActionResult {
 	}
 	mgr := androidManagerFromSnapshot(s)
 	ctx := snapshotContext(s)
-	device, err := resolveOnlineTargetDevice(ctx, mgr, s.cfg, serial)
+	device, tools, err := resolveOnlineTargetDevice(ctx, mgr, s.cfg, serial)
 	if err != nil {
 		return ActionResult{Success: false, Message: err.Error()}
 	}
-	tools := mgr.DetectTools(s.cfg.AndroidSDKPath, s.cfg.ScrcpyPath)
 	if err := mgr.SetupReversePorts(ctx, tools, device.Serial, validPorts); err != nil {
 		return ActionResult{Success: false, Message: err.Error()}
 	}
@@ -689,7 +694,7 @@ func (a *App) SetupDevicePortBridge(serial string, ports []int) ActionResult {
 	}
 }
 
-// ClearDevicePortBridge removes all adb reverse port forwards on the target device.
+// ClearDevicePortBridge removes HavenAMP-managed adb reverse port forwards on the target device.
 func (a *App) ClearDevicePortBridge(serial string) ActionResult {
 	s, err := a.snapshot()
 	if err != nil {
@@ -697,11 +702,10 @@ func (a *App) ClearDevicePortBridge(serial string) ActionResult {
 	}
 	mgr := androidManagerFromSnapshot(s)
 	ctx := snapshotContext(s)
-	device, err := resolveOnlineTargetDevice(ctx, mgr, s.cfg, serial)
+	device, tools, err := resolveOnlineTargetDevice(ctx, mgr, s.cfg, serial)
 	if err != nil {
 		return ActionResult{Success: false, Message: err.Error()}
 	}
-	tools := mgr.DetectTools(s.cfg.AndroidSDKPath, s.cfg.ScrcpyPath)
 	if err := mgr.ClearReversePorts(ctx, tools, device.Serial); err != nil {
 		return ActionResult{Success: false, Message: err.Error()}
 	}
@@ -724,11 +728,10 @@ func (a *App) PushRootCAToDevice(serial string) ActionResult {
 
 	mgr := androidManagerFromSnapshot(s)
 	ctx := snapshotContext(s)
-	device, err := resolveOnlineTargetDevice(ctx, mgr, s.cfg, serial)
+	device, tools, err := resolveOnlineTargetDevice(ctx, mgr, s.cfg, serial)
 	if err != nil {
 		return ActionResult{Success: false, Message: err.Error()}
 	}
-	tools := mgr.DetectTools(s.cfg.AndroidSDKPath, s.cfg.ScrcpyPath)
 	fingerprint, err := mgr.PushRootCA(ctx, tools, device.Serial, caPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,7 +20,7 @@ import (
 const (
 	maxApplicationIDLen        = 150
 	maxBridgePorts             = 8
-	minBridgePort              = 1
+	minBridgePort              = 1024
 	maxBridgePort              = 65535
 	maxMobileMetaFileBytes     = 1 << 20
 	androidInstallTimeout      = 120 * time.Second
@@ -27,11 +28,13 @@ const (
 )
 
 var (
-	reApplicationID     = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$`)
-	reGradleAppID       = regexp.MustCompile(`\bapplicationId\s*(?:=\s*)?["']([^"']+)["']`)
-	reGradleAppIDSuffix = regexp.MustCompile(`\bapplicationIdSuffix\s*(?:=\s*)?["']([^"']+)["']`)
-	reGradleDebugBlock  = regexp.MustCompile(`\b(?:debug|(?:getByName|named|maybeCreate|create)\s*\(\s*["']debug["']\s*\))\s*\{`)
-	reGradleNS          = regexp.MustCompile(`\bnamespace\s*(?:=\s*)?["']([^"']+)["']`)
+	reApplicationID            = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$`)
+	reGradleDefaultConfigBlock = regexp.MustCompile(`\bdefaultConfig\s*\{`)
+	reGradleAppID              = regexp.MustCompile(`\bapplicationId\s*(?:=\s*)?["']([^"']+)["']`)
+	reGradleAppIDSuffix        = regexp.MustCompile(`\bapplicationIdSuffix\s*(?:=\s*)?["']([^"']+)["']`)
+	reGradleDebugBlock         = regexp.MustCompile(`\b(?:debug|(?:getByName|named|maybeCreate|create)\s*\(\s*["']debug["']\s*\))\s*\{`)
+	reGradleDebugPropSuffix    = regexp.MustCompile(`\bbuildTypes\s*\.\s*(?:debug|(?:getByName|named|maybeCreate|create)\s*\(\s*["']debug["']\s*\))\s*\.\s*applicationIdSuffix\s*(?:=\s*)?["']([^"']+)["']`)
+	reGradleNS                 = regexp.MustCompile(`\bnamespace\s*(?:=\s*)?["']([^"']+)["']`)
 	reManifestTag    = regexp.MustCompile(`(?s)<manifest\b(?:[^>"']|"[^"]*"|'[^']*')*>`)
 	reManifestPkg    = regexp.MustCompile(`(?:^|\s)package\s*=\s*(?:"([^"]+)"|'([^']+)')`)
 	reXMLCommentSpan = regexp.MustCompile(`(?s)<!--.*?-->`)
@@ -90,7 +93,7 @@ func ValidateAPKPath(raw string) (string, error) {
 	return validateRegularFilePath(raw, "APK path", ".apk", os.Stat)
 }
 
-// ValidateBridgePorts validates 1..8 unique TCP ports in range 1..65535 for adb reverse.
+// ValidateBridgePorts validates 1..8 unique non-privileged TCP ports in range 1024..65535 for adb reverse.
 func ValidateBridgePorts(ports []int) ([]int, error) {
 	if len(ports) == 0 || len(ports) > maxBridgePorts {
 		return nil, fmt.Errorf("bridge ports must contain between 1 and %d ports", maxBridgePorts)
@@ -98,8 +101,11 @@ func ValidateBridgePorts(ports []int) ([]int, error) {
 	seen := make(map[int]struct{}, len(ports))
 	out := make([]int, 0, len(ports))
 	for _, port := range ports {
-		if port < minBridgePort || port > maxBridgePort {
+		if port < 1 || port > maxBridgePort {
 			return nil, fmt.Errorf("bridge port %d must be between %d and %d", port, minBridgePort, maxBridgePort)
+		}
+		if port < minBridgePort {
+			return nil, fmt.Errorf("bridge port %d (< %d) requires root on Android; use non-privileged ports %d-%d (e.g. 8000, 5173) or LAN sslip.io for port 80/443", port, minBridgePort, minBridgePort, maxBridgePort)
 		}
 		if _, dup := seen[port]; dup {
 			return nil, fmt.Errorf("duplicate bridge port %d", port)
@@ -116,6 +122,26 @@ func stripGradleComments(content string) string {
 	n := len(content)
 	for i := 0; i < n; {
 		c := content[i]
+		// Handle Kotlin triple-quoted raw strings """...""" (no backslash escaping).
+		if c == '"' && i+2 < n && content[i+1] == '"' && content[i+2] == '"' {
+			b.WriteString(`"""`)
+			i += 3
+			for i < n {
+				if content[i] == '"' && i+2 < n && content[i+1] == '"' && content[i+2] == '"' {
+					// Consume extra leading quotes before the closing """ (e.g. """" -> " + """).
+					for i+3 < n && content[i+3] == '"' {
+						b.WriteByte('"')
+						i++
+					}
+					b.WriteString(`"""`)
+					i += 3
+					break
+				}
+				b.WriteByte(content[i])
+				i++
+			}
+			continue
+		}
 		if c == '"' || c == '\'' {
 			quote := c
 			b.WriteByte(c)
@@ -177,14 +203,29 @@ func firstValidSubmatch(re *regexp.Regexp, content string) string {
 
 func gradleBlockBody(content string, openBrace int) string {
 	depth := 0
-	for i := openBrace; i < len(content); i++ {
+	n := len(content)
+	for i := openBrace; i < n; i++ {
 		c := content[i]
+		if c == '"' && i+2 < n && content[i+1] == '"' && content[i+2] == '"' {
+			i += 3
+			for i < n {
+				if content[i] == '"' && i+2 < n && content[i+1] == '"' && content[i+2] == '"' {
+					for i+3 < n && content[i+3] == '"' {
+						i++
+					}
+					i += 2 // loop increment advances past third quote
+					break
+				}
+				i++
+			}
+			continue
+		}
 		if c == '"' || c == '\'' {
 			quote := c
 			i++
-			for i < len(content) {
+			for i < n {
 				ch := content[i]
-				if ch == '\\' && i+1 < len(content) {
+				if ch == '\\' && i+1 < n {
 					i += 2
 					continue
 				}
@@ -217,13 +258,30 @@ func extractDebugApplicationIDSuffix(cleaned string) string {
 			return m[1]
 		}
 	}
+	if m := reGradleDebugPropSuffix.FindStringSubmatch(cleaned); len(m) > 1 {
+		return m[1]
+	}
 	return ""
 }
 
-// ParseGradleApplicationID extracts applicationId (falling back to namespace) plus any valid debug applicationIdSuffix from Groovy or Kotlin DSL build.gradle(.kts).
+// ParseGradleApplicationID extracts applicationId (prioritizing defaultConfig before global matches
+// and falling back to namespace) plus any valid debug applicationIdSuffix from Groovy or Kotlin DSL build.gradle(.kts).
 func ParseGradleApplicationID(content string) string {
 	cleaned := stripGradleComments(content)
-	baseID := firstValidSubmatch(reGradleAppID, cleaned)
+	baseID := ""
+	for _, idx := range reGradleDefaultConfigBlock.FindAllStringIndex(cleaned, -1) {
+		body := gradleBlockBody(cleaned, idx[1]-1)
+		if body == "" {
+			continue
+		}
+		if id := firstValidSubmatch(reGradleAppID, body); id != "" {
+			baseID = id
+			break
+		}
+	}
+	if baseID == "" {
+		baseID = firstValidSubmatch(reGradleAppID, cleaned)
+	}
 	if baseID == "" {
 		baseID = firstValidSubmatch(reGradleNS, cleaned)
 	}
@@ -274,12 +332,27 @@ func isExistingDir(path string) bool {
 }
 
 func readSmallTextFile(path string) (string, bool) {
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() || !info.Mode().IsRegular() || info.Size() > maxMobileMetaFileBytes {
+	cleaned := filepath.Clean(strings.TrimSpace(path))
+	if cleaned == "" || cleaned == "." {
 		return "", false
 	}
-	data, err := os.ReadFile(path)
+	lstatInfo, err := os.Lstat(cleaned)
+	if err != nil || lstatInfo.Mode()&os.ModeSymlink != 0 || core.IsReparsePoint(cleaned, lstatInfo) || !lstatInfo.Mode().IsRegular() || lstatInfo.Size() > maxMobileMetaFileBytes {
+		return "", false
+	}
+	f, err := os.Open(cleaned)
 	if err != nil {
+		return "", false
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+	fdInfo, err := f.Stat()
+	if err != nil || !fdInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fdInfo) {
+		return "", false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxMobileMetaFileBytes+1))
+	if err != nil || len(data) > maxMobileMetaFileBytes {
 		return "", false
 	}
 	return string(data), true
