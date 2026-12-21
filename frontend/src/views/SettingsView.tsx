@@ -10,10 +10,7 @@ import {
   useState,
 } from "react";
 import { AppearanceSettingsCard } from "../components/AppearanceSettingsCard";
-import { GlobalPHPVersionCard } from "../components/GlobalPHPVersionCard";
 import { HavenAMPLogo } from "../components/HavenAMPLogo";
-import { NginxConfigCheckCard } from "../components/NginxConfigCheckCard";
-import { PHPExtensionsPanel } from "../components/PHPExtensionsPanel";
 import { PortConflictBanner } from "../components/PortConflictBanner";
 import {
   DEFAULT_MAILPIT_HTTP_PORT,
@@ -44,6 +41,22 @@ import type {
 const ModulesView = lazy(() =>
   import("./ModulesView").then((m) => ({ default: m.ModulesView }))
 );
+const RuntimeControlTab = lazy(() =>
+  import("../components/RuntimeControlTab").then((m) => ({ default: m.RuntimeControlTab }))
+);
+
+const HEALTH_CACHE_TTL_MS = 60_000;
+let cachedHealthState: { report: HealthReport; fetchedAt: number } | null = null;
+
+function readFreshHealthCache(): HealthReport | null {
+  if (!cachedHealthState) {
+    return null;
+  }
+  if (Date.now() - cachedHealthState.fetchedAt >= HEALTH_CACHE_TTL_MS) {
+    return null;
+  }
+  return cachedHealthState.report;
+}
 
 interface SettingsViewProps {
   runtimeRoot: string;
@@ -211,8 +224,8 @@ export const SettingsView = memo(function SettingsView({
   const [form, setForm] = useState<SettingsPayload>(DEFAULT_FORM);
   const [phpQuickForm, setPhpQuickForm] = useState<PHPQuickConfig>(DEFAULT_PHP_QUICK);
   const [conflicts, setConflicts] = useState<PortConflictInfo[]>([]);
-  const [health, setHealth] = useState<HealthReport | null>(null);
-  const [healthSettled, setHealthSettled] = useState(false);
+  const [health, setHealth] = useState<HealthReport | null>(() => readFreshHealthCache());
+  const [healthSettled, setHealthSettled] = useState<boolean>(() => readFreshHealthCache() !== null);
   const [phpOverview, setPhpOverview] = useState<PHPVersionsOverview | null>(null);
   const [phpOverviewLoading, setPhpOverviewLoading] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -220,6 +233,17 @@ export const SettingsView = memo(function SettingsView({
   const memoryLimitId = useId();
   const trustDialogTitleId = useId();
   const trustDialogRef = useRef<HTMLDialogElement | null>(null);
+  const phpQuickCardRef = useRef<HTMLFormElement | null>(null);
+  const mountedRef = useRef(true);
+  const phpQuickLoadedRef = useRef(false);
+  const phpOverviewLoadedRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (droppedZipPath) {
@@ -229,15 +253,25 @@ export const SettingsView = memo(function SettingsView({
 
   const loadSettings = useCallback(async () => {
     try {
-      setForm(configToForm(await havenampApi.GetSettings()));
+      const cfg = await havenampApi.GetSettings();
+      if (!mountedRef.current) {
+        return;
+      }
+      setForm(configToForm(cfg));
     } catch (err) {
-      onNotify("err", formatError(err));
+      if (mountedRef.current) {
+        onNotify("err", formatError(err));
+      }
     }
   }, [onNotify]);
 
   const loadPHPQuick = useCallback(async () => {
     try {
       const cfg = await havenampApi.GetPHPQuickConfig();
+      if (!mountedRef.current) {
+        return;
+      }
+      phpQuickLoadedRef.current = true;
       setPhpQuickForm(cfg);
     } catch {
       // Keep defaults if PHP ini has not been initialized yet.
@@ -247,6 +281,9 @@ export const SettingsView = memo(function SettingsView({
   const loadPortConflicts = useCallback(async () => {
     try {
       const list = await havenampApi.GetPortConflicts();
+      if (!mountedRef.current) {
+        return;
+      }
       setConflicts(Array.isArray(list) ? list : list ? [list] : []);
     } catch {
       // Non-fatal if conflict probe is unavailable.
@@ -254,47 +291,172 @@ export const SettingsView = memo(function SettingsView({
   }, []);
 
   const loadPHPOverview = useCallback(async () => {
-    setPhpOverviewLoading(true);
+    if (mountedRef.current) {
+      setPhpOverviewLoading(true);
+    }
     try {
-      setPhpOverview(await getPHPVersions());
+      const overview = await getPHPVersions();
+      if (!mountedRef.current) {
+        return;
+      }
+      phpOverviewLoadedRef.current = true;
+      setPhpOverview(overview);
     } catch {
       // Non-fatal if PHP discovery is unavailable during initial mount.
     } finally {
-      setPhpOverviewLoading(false);
+      if (mountedRef.current) {
+        setPhpOverviewLoading(false);
+      }
     }
   }, []);
 
   const runHealthCheck = useCallback(async () => {
-    setBusyKey("health");
+    if (mountedRef.current) {
+      setBusyKey("health");
+    }
     try {
       const report = await havenampApi.RunHealthCheck();
+      cachedHealthState = { report, fetchedAt: Date.now() };
+      if (!mountedRef.current) {
+        return;
+      }
       setHealth(report);
       const adminerItem = report.items.find((item) => item.key === "adminer");
       if (adminerItem) {
         onAdminerStatusChange?.(adminerItem.status === "ok");
       }
     } catch (err) {
-      onNotify("err", formatError(err));
+      if (mountedRef.current) {
+        onNotify("err", formatError(err));
+      }
     } finally {
-      setHealthSettled(true);
-      setBusyKey(null);
+      if (mountedRef.current) {
+        setHealthSettled(true);
+        setBusyKey(null);
+      }
     }
   }, [onAdminerStatusChange, onNotify]);
 
   useEffect(() => {
-    void loadSettings();
-    void loadPHPQuick();
-    void loadPortConflicts();
-    void loadPHPOverview();
-    void runHealthCheck();
+    let cancelled = false;
+    void havenampApi
+      .GetSettings()
+      .then((cfg) => {
+        if (!cancelled) {
+          setForm(configToForm(cfg));
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          onNotify("err", formatError(err));
+        }
+      });
 
-    return subscribeWailsEvent<PortConflictInfo[] | PortConflictInfo>(
+    void havenampApi
+      .GetPortConflicts()
+      .then((list) => {
+        if (!cancelled) {
+          setConflicts(Array.isArray(list) ? list : list ? [list] : []);
+        }
+      })
+      .catch(() => {
+        // Non-fatal if conflict probe is unavailable.
+      });
+
+    const unsub = subscribeWailsEvent<PortConflictInfo[] | PortConflictInfo>(
       "havenamp:port-conflict",
       (payload) => {
-        setConflicts(Array.isArray(payload) ? payload : payload ? [payload] : []);
+        if (!cancelled) {
+          setConflicts(Array.isArray(payload) ? payload : payload ? [payload] : []);
+        }
       }
     );
-  }, [loadPHPOverview, loadPHPQuick, loadPortConflicts, loadSettings, runHealthCheck]);
+
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [onNotify]);
+
+  // Muat PHP overview secara lazy hanya ketika sub-tab runtime atau modules dibuka.
+  useEffect(() => {
+    if ((tab !== "runtime" && tab !== "modules") || phpOverviewLoadedRef.current) {
+      return;
+    }
+    let cancelled = false;
+    setPhpOverviewLoading(true);
+    void getPHPVersions()
+      .then((overview) => {
+        if (cancelled) {
+          return;
+        }
+        phpOverviewLoadedRef.current = true;
+        setPhpOverview(overview);
+      })
+      .catch(() => {
+        // Non-fatal if PHP discovery is unavailable.
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setPhpOverviewLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab]);
+
+  // Muat pengaturan cepat php.ini secara lazy saat kartu masuk viewport / tab runtime dipilih.
+  useEffect(() => {
+    if (phpQuickLoadedRef.current) {
+      return;
+    }
+    let cancelled = false;
+    const triggerLoad = () => {
+      if (cancelled || phpQuickLoadedRef.current) {
+        return;
+      }
+      phpQuickLoadedRef.current = true;
+      void havenampApi
+        .GetPHPQuickConfig()
+        .then((cfg) => {
+          if (!cancelled) {
+            setPhpQuickForm(cfg);
+          }
+        })
+        .catch(() => {
+          // Keep defaults if PHP ini has not been initialized yet.
+        });
+    };
+
+    if (tab === "runtime") {
+      triggerLoad();
+      return () => {
+        cancelled = true;
+      };
+    }
+    if (tab !== "general") {
+      return;
+    }
+    const cardEl = phpQuickCardRef.current;
+    if (!cardEl || typeof IntersectionObserver !== "function") {
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          observer.disconnect();
+          triggerLoad();
+        }
+      },
+      { rootMargin: "120px" }
+    );
+    observer.observe(cardEl);
+    return () => {
+      cancelled = true;
+      observer.disconnect();
+    };
+  }, [tab]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -493,7 +655,7 @@ export const SettingsView = memo(function SettingsView({
             runtimeRoot={runtimeRoot}
             httpPort={form.httpPort || httpPort}
             adminerAvailable={resolvedAdminerAvailable}
-            adminerLoading={resolvedAdminerAvailable === null && !healthSettled}
+            adminerLoading={resolvedAdminerAvailable === null && busyKey === "health" && !healthSettled}
             onAdminerStatusChange={onAdminerStatusChange}
             droppedZipPath={droppedZipPath}
             onConsumeZipDrop={onConsumeZipDrop}
@@ -502,21 +664,15 @@ export const SettingsView = memo(function SettingsView({
           />
         </Suspense>
       ) : tab === "runtime" ? (
-        <div className="section-group">
-          <GlobalPHPVersionCard
-            overview={phpOverview}
-            loading={phpOverviewLoading}
+        <Suspense fallback={<div className="empty-state">Loading runtime controls...</div>}>
+          <RuntimeControlTab
+            phpOverview={phpOverview}
+            phpOverviewLoading={phpOverviewLoading}
             onOverviewChange={setPhpOverview}
             onRefreshDashboard={onRefreshDashboard}
             onNotify={onNotify}
           />
-          <NginxConfigCheckCard onNotify={onNotify} />
-          <PHPExtensionsPanel
-            phpOverview={phpOverview}
-            onRefreshDashboard={onRefreshDashboard}
-            onNotify={onNotify}
-          />
-        </div>
+        </Suspense>
       ) : (
         <div className="section-group">
           <PortConflictBanner
@@ -839,7 +995,16 @@ export const SettingsView = memo(function SettingsView({
 
           <hr style={{ border: 0, borderTop: "1px solid var(--border)", margin: 0 }} />
 
-          <form className="panel php-quick-card" onSubmit={(e) => void handleSavePHPQuick(e)}>
+          <form
+            ref={phpQuickCardRef}
+            className="panel php-quick-card"
+            onFocusCapture={() => {
+              if (!phpQuickLoadedRef.current) {
+                void loadPHPQuick();
+              }
+            }}
+            onSubmit={(e) => void handleSavePHPQuick(e)}
+          >
             <div className="panel-header">
               <div>
                 <h3 className="panel-title">
@@ -1000,14 +1165,22 @@ export const SettingsView = memo(function SettingsView({
                   disabled={isBusy}
                   onClick={() => void runHealthCheck()}
                 >
-                  {busyKey === "health" ? "Scanning..." : "Re-scan"}
+                  {busyKey === "health"
+                    ? "Scanning..."
+                    : health
+                      ? "Re-scan"
+                      : "Periksa Kesehatan"}
                 </button>
               </div>
             </div>
 
             <div className="panel">
               {!health ? (
-                <div className="empty-state">Running system health audit...</div>
+                <div className="empty-state">
+                  {busyKey === "health"
+                    ? "Running system health audit..."
+                    : "Klik \"Periksa Kesehatan\" untuk memindai ukuran runtime dan kesehatan komponen."}
+                </div>
               ) : (
                 <div
                   className="table-wrapper"

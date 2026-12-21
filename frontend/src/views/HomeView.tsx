@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { PortConflictBanner } from "../components/PortConflictBanner";
 import { resolveServiceRowState, resolveStackStatusSummary } from "../lib/stackStatusHelpers";
 import { formatError, havenampApi, subscribeWailsEvent } from "../lib/wailsBridge";
@@ -51,10 +51,21 @@ export const HomeView = memo(function HomeView({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [setupReport, setSetupReport] = useState<SetupReport | null>(null);
   const [conflicts, setConflicts] = useState<PortConflictInfo[]>([]);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadConflicts = useCallback(async () => {
     try {
       const list = await havenampApi.GetPortConflicts();
+      if (!mountedRef.current) {
+        return;
+      }
       setConflicts(Array.isArray(list) ? list : list ? [list] : []);
     } catch {
       // Non-fatal if conflict check is unavailable.
@@ -66,6 +77,9 @@ export const HomeView = memo(function HomeView({
     const unsubConflict = subscribeWailsEvent<PortConflictInfo[] | PortConflictInfo>(
       "havenamp:port-conflict",
       (payload) => {
+        if (!mountedRef.current) {
+          return;
+        }
         setConflicts(Array.isArray(payload) ? payload : payload ? [payload] : []);
       }
     );
@@ -85,17 +99,27 @@ export const HomeView = memo(function HomeView({
   }, [hasDashboard, loadConflicts]);
 
   const runAction = async (key: string, fn: () => Promise<void>, checkConflicts = true) => {
-    setBusyKey(key);
+    if (mountedRef.current) {
+      setBusyKey(key);
+    }
     try {
       await fn();
+      if (!mountedRef.current) {
+        return;
+      }
       await (checkConflicts ? Promise.all([onRefresh(), loadConflicts()]) : onRefresh());
     } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
       onNotify("err", formatError(err));
       if (checkConflicts) {
         await loadConflicts();
       }
     } finally {
-      setBusyKey(null);
+      if (mountedRef.current) {
+        setBusyKey(null);
+      }
     }
   };
 
@@ -128,8 +152,14 @@ export const HomeView = memo(function HomeView({
   const handleSetup = () =>
     runAction("setup", async () => {
       const report = await havenampApi.RunFirstTimeSetup();
+      if (!mountedRef.current) {
+        return;
+      }
       setSetupReport(report);
       await onRefreshShared();
+      if (!mountedRef.current) {
+        return;
+      }
       if (report.ready) {
         onNotify("ok", "First-run setup complete. Core services are ready.");
       } else {
