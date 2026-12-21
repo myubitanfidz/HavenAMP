@@ -96,7 +96,7 @@ type DownloadProgress struct {
 
 type activeTunnel struct {
     info      TunnelInfo
-    cmd       *exec.Cmd
+    proc      *core.JobProcess
     done      chan struct{}
     lastLines []string
     tailMu    sync.Mutex
@@ -742,10 +742,25 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (TunnelInfo, err
 
     pr, pw := io.Pipe()
     cmd := m.buildCmd(binPath, opts)
-    cmd.Stdout = pw
-    cmd.Stderr = pw
+    var args []string
+    if len(cmd.Args) > 1 {
+        args = cmd.Args[1:]
+    }
+    var rawCmdLine string
+    if cmd.SysProcAttr != nil {
+        rawCmdLine = cmd.SysProcAttr.CmdLine
+    }
 
-    if err := cmd.Start(); err != nil {
+    proc, err := core.StartCommandInJob(context.Background(), core.JobProcessSpec{
+        Binary:     cmd.Path,
+        Args:       args,
+        RawCmdLine: rawCmdLine,
+        WorkDir:    cmd.Dir,
+        Env:        cmd.Env,
+        Stdout:     pw,
+        Stderr:     pw,
+    })
+    if err != nil {
         _ = pw.Close()
         _ = pr.Close()
         closeQuietly(logFile)
@@ -753,7 +768,7 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (TunnelInfo, err
     }
 
     startedAt := time.Now().UTC()
-    pid := cmd.Process.Pid
+    pid := proc.PID()
     entry := &activeTunnel{
         info: TunnelInfo{
             Provider:  provider,
@@ -764,7 +779,7 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (TunnelInfo, err
             Running:   true,
             StartedAt: startedAt,
         },
-        cmd:  cmd,
+        proc: proc,
         done: make(chan struct{}),
     }
 
@@ -816,9 +831,11 @@ func (m *Manager) Stop(projectID string) error {
     done := entry.done
     m.mu.Unlock()
 
-    killErr := core.KillProcessTree(pid)
-    if killErr != nil && entry.cmd != nil && entry.cmd.Process != nil {
-        killErr = entry.cmd.Process.Kill()
+    var killErr error
+    if entry.proc != nil {
+        killErr = entry.proc.Close()
+    } else if pid > 0 {
+        killErr = core.KillProcessTree(pid)
     }
 
     timer := time.NewTimer(defaultStopTimeout)
@@ -933,7 +950,7 @@ func (m *Manager) waitExit(
     logFile *os.File,
     readerDone <-chan struct{},
 ) {
-    exitErr := entry.cmd.Wait()
+    exitErr := entry.proc.Wait()
     _ = pw.Close()
     <-readerDone
     closeQuietly(logFile)

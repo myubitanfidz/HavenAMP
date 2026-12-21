@@ -33,12 +33,13 @@ const (
 
 // ProcessSpec mendefinisikan konfigurasi proses latar belakang yang dikelola.
 type ProcessSpec struct {
-    ID         string
-    BinaryPath string
-    Args       []string
-    WorkDir    string
-    Env        []string
-    LogPath    string
+    ID               string
+    BinaryPath       string
+    Args             []string
+    WorkDir          string
+    Env              []string
+    LogPath          string
+    DisableJobObject bool
 }
 
 // ProcessInfo adalah ringkasan status proses yang aman dikirim ke UI Wails.
@@ -53,6 +54,7 @@ type ProcessInfo struct {
 type managedProcess struct {
     spec      ProcessSpec
     cmd       *exec.Cmd
+    jobProc   *JobProcess
     logFile   *os.File
     pid       int
     running   bool
@@ -125,50 +127,19 @@ func (m *ProcessManager) Start(spec ProcessSpec) (ProcessInfo, error) {
         m.mu.Unlock()
     }()
 
-    logFile, err := openLogFile(spec.LogPath)
+    proc, err := startManagedProcess(spec, resolvedBinary)
     if err != nil {
         return ProcessInfo{}, err
     }
 
-    cmd := newHiddenCommand(context.Background(), resolvedBinary, spec.Args...)
-    if spec.WorkDir != "" {
-        cmd.Dir = spec.WorkDir
-    }
-    if len(spec.Env) > 0 {
-        cmd.Env = append(os.Environ(), spec.Env...)
-    }
-    if logFile != nil {
-        cmd.Stdout = logFile
-        cmd.Stderr = logFile
-    }
-
-    if err := cmd.Start(); err != nil {
-        closeQuietly(logFile)
-        return ProcessInfo{}, fmt.Errorf("gagal menjalankan proses %q: %w", spec.ID, err)
-    }
-
-    startedAt := time.Now().UTC()
-    pid := cmd.Process.Pid
-    proc := &managedProcess{
-        spec:      spec,
-        cmd:       cmd,
-        logFile:   logFile,
-        pid:       pid,
-        running:   true,
-        startedAt: startedAt,
-        done:      make(chan struct{}),
-    }
-
     record := PIDRecord{
         ID:             spec.ID,
-        PID:            pid,
+        PID:            proc.pid,
         ExecutableName: filepath.Base(resolvedBinary),
-        StartedAt:      startedAt,
+        StartedAt:      proc.startedAt,
     }
     if err := m.pidStore.Set(record); err != nil {
-        _ = KillProcessTree(pid)
-        waitCmdWithTimeout(cmd, 3*time.Second)
-        closeQuietly(logFile)
+        terminateManagedProcessRollback(proc)
         return ProcessInfo{}, fmt.Errorf("gagal mencatat PID proses %q: %w", spec.ID, err)
     }
 
@@ -182,9 +153,9 @@ func (m *ProcessManager) Start(spec ProcessSpec) (ProcessInfo, error) {
 
     return ProcessInfo{
         ID:        spec.ID,
-        PID:       pid,
+        PID:       proc.pid,
         Running:   true,
-        StartedAt: startedAt,
+        StartedAt: proc.startedAt,
     }, nil
 }
 
@@ -258,46 +229,18 @@ func (m *ProcessManager) StartBatch(specs []ProcessSpec) ([]ProcessInfo, error) 
         go func(idx int, sp ProcessSpec, resolved string) {
             defer wg.Done()
 
-            logFile, err := openLogFile(sp.LogPath)
+            proc, err := startManagedProcess(sp, resolved)
             if err != nil {
                 startErrs[idx] = err
                 return
             }
 
-            cmd := newHiddenCommand(context.Background(), resolved, sp.Args...)
-            if sp.WorkDir != "" {
-                cmd.Dir = sp.WorkDir
-            }
-            if len(sp.Env) > 0 {
-                cmd.Env = append(os.Environ(), sp.Env...)
-            }
-            if logFile != nil {
-                cmd.Stdout = logFile
-                cmd.Stderr = logFile
-            }
-
-            if err := cmd.Start(); err != nil {
-                closeQuietly(logFile)
-                startErrs[idx] = fmt.Errorf("gagal menjalankan proses %q: %w", sp.ID, err)
-                return
-            }
-
-            startedAt := time.Now().UTC()
-            pid := cmd.Process.Pid
-            procs[idx] = &managedProcess{
-                spec:      sp,
-                cmd:       cmd,
-                logFile:   logFile,
-                pid:       pid,
-                running:   true,
-                startedAt: startedAt,
-                done:      make(chan struct{}),
-            }
+            procs[idx] = proc
             records[idx] = PIDRecord{
                 ID:             sp.ID,
-                PID:            pid,
+                PID:            proc.pid,
                 ExecutableName: filepath.Base(resolved),
-                StartedAt:      startedAt,
+                StartedAt:      proc.startedAt,
             }
         }(i, spec, resolvedBinaries[i])
     }
@@ -308,9 +251,7 @@ func (m *ProcessManager) StartBatch(specs []ProcessSpec) ([]ProcessInfo, error) 
             if proc == nil {
                 continue
             }
-            _ = KillProcessTree(proc.pid)
-            waitCmdWithTimeout(proc.cmd, 3*time.Second)
-            closeQuietly(proc.logFile)
+            terminateManagedProcessRollback(proc)
         }
     }
 
@@ -371,13 +312,18 @@ func (m *ProcessManager) Stop(id string, timeout time.Duration) error {
     }
 
     deadline := time.Now().Add(timeout)
-    killTimeout := timeout * 2 / 3
-    if killTimeout <= 0 {
-        killTimeout = timeout
-    }
-    killErr := killProcessTreeWithTimeout(pid, killTimeout)
-    if killErr != nil && proc.cmd.Process != nil {
-        killErr = proc.cmd.Process.Kill()
+    var killErr error
+    if proc.jobProc != nil {
+        killErr = proc.jobProc.Close()
+    } else {
+        killTimeout := timeout * 2 / 3
+        if killTimeout <= 0 {
+            killTimeout = timeout
+        }
+        killErr = killProcessTreeWithTimeout(pid, killTimeout)
+        if killErr != nil && proc.cmd != nil && proc.cmd.Process != nil {
+            killErr = proc.cmd.Process.Kill()
+        }
     }
 
     remaining := time.Until(deadline)
@@ -610,8 +556,95 @@ func newHiddenCommand(ctx context.Context, binary string, args ...string) *exec.
     return cmd
 }
 
+func startManagedProcess(spec ProcessSpec, resolvedBinary string) (*managedProcess, error) {
+    logFile, err := openLogFile(spec.LogPath)
+    if err != nil {
+        return nil, err
+    }
+
+    var env []string
+    if len(spec.Env) > 0 {
+        env = append(os.Environ(), spec.Env...)
+    }
+
+    if !spec.DisableJobObject {
+        jobProc, startErr := StartCommandInJob(context.Background(), JobProcessSpec{
+            Binary:  resolvedBinary,
+            Args:    spec.Args,
+            WorkDir: spec.WorkDir,
+            Env:     env,
+            Stdout:  logFile,
+            Stderr:  logFile,
+        })
+        if startErr != nil {
+            closeQuietly(logFile)
+            return nil, fmt.Errorf("gagal menjalankan proses %q: %w", spec.ID, startErr)
+        }
+        return &managedProcess{
+            spec:      spec,
+            jobProc:   jobProc,
+            logFile:   logFile,
+            pid:       jobProc.PID(),
+            running:   true,
+            startedAt: time.Now().UTC(),
+            done:      make(chan struct{}),
+        }, nil
+    }
+
+    cmd := newHiddenCommand(context.Background(), resolvedBinary, spec.Args...)
+    if spec.WorkDir != "" {
+        cmd.Dir = spec.WorkDir
+    }
+    if len(env) > 0 {
+        cmd.Env = env
+    }
+    if logFile != nil {
+        cmd.Stdout = logFile
+        cmd.Stderr = logFile
+    }
+
+    if err := cmd.Start(); err != nil {
+        closeQuietly(logFile)
+        return nil, fmt.Errorf("gagal menjalankan proses %q: %w", spec.ID, err)
+    }
+
+    return &managedProcess{
+        spec:      spec,
+        cmd:       cmd,
+        logFile:   logFile,
+        pid:       cmd.Process.Pid,
+        running:   true,
+        startedAt: time.Now().UTC(),
+        done:      make(chan struct{}),
+    }, nil
+}
+
+func terminateManagedProcessRollback(proc *managedProcess) {
+    if proc == nil {
+        return
+    }
+    if proc.jobProc != nil {
+        _ = proc.jobProc.Close()
+        timer := time.NewTimer(3 * time.Second)
+        select {
+        case <-proc.jobProc.Done():
+        case <-timer.C:
+        }
+        timer.Stop()
+    } else {
+        _ = KillProcessTree(proc.pid)
+        waitCmdWithTimeout(proc.cmd, 3*time.Second)
+    }
+    closeQuietly(proc.logFile)
+}
+
 func (m *ProcessManager) waitProcess(proc *managedProcess) {
-    exitErr := proc.cmd.Wait()
+    var exitErr error
+    if proc.jobProc != nil {
+        exitErr = proc.jobProc.Wait()
+    } else if proc.cmd != nil {
+        exitErr = proc.cmd.Wait()
+    }
     closeQuietly(proc.logFile)
     _ = m.pidStore.DeleteIfPID(proc.spec.ID, proc.pid)
 

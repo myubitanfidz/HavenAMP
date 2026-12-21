@@ -230,3 +230,115 @@ func TestCreateUTF16EnvBlockAndContextCancel(t *testing.T) {
 		t.Fatal("expected non-nil wait error after context timeout killed Job")
 	}
 }
+
+func TestProcessManagerJobObjectKillsChildrenOnClose(t *testing.T) {
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	selfBase := filepath.Base(selfExe)
+
+	t.Run("kills parent and grandchild via Job Object on Stop", func(t *testing.T) {
+		tmp := t.TempDir()
+		pm, err := NewProcessManager(filepath.Join(tmp, "pids.json"))
+		if err != nil {
+			t.Fatalf("NewProcessManager: %v", err)
+		}
+
+		logPath := filepath.Join(tmp, "svc.log")
+		info, err := pm.Start(ProcessSpec{
+			ID:         "job-svc",
+			BinaryPath: selfExe,
+			Args:       []string{"-test.run=^TestJobProcessHelperSubprocess$"},
+			Env:        []string{"HAVENAMP_JOB_HELPER_MODE=spawn_grandchild"},
+			LogPath:    logPath,
+		})
+		if err != nil {
+			t.Fatalf("pm.Start: %v", err)
+		}
+		t.Cleanup(func() { _ = pm.Stop("job-svc", 5*time.Second) })
+
+		var gcPID int
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			raw, readErr := os.ReadFile(logPath)
+			if readErr == nil {
+				for _, line := range strings.Split(string(raw), "\n") {
+					trimmed := strings.TrimSpace(line)
+					if strings.HasPrefix(trimmed, "GRANDCHILD=") {
+						gcPID, _ = strconv.Atoi(strings.TrimPrefix(trimmed, "GRANDCHILD="))
+						break
+					}
+				}
+			}
+			if gcPID > 0 {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if gcPID <= 0 {
+			t.Fatal("grandchild PID was not written to service log")
+		}
+
+		beforeProcs, err := snapshotProcessNames()
+		if err != nil {
+			t.Fatalf("snapshotProcessNames before: %v", err)
+		}
+		if _, ok := beforeProcs[gcPID]; !ok {
+			t.Fatalf("expected grandchild PID %d alive before Stop", gcPID)
+		}
+
+		if err := pm.Stop("job-svc", 5*time.Second); err != nil {
+			t.Fatalf("pm.Stop: %v", err)
+		}
+
+		afterProcs, err := snapshotProcessNames()
+		if err != nil {
+			t.Fatalf("snapshotProcessNames after: %v", err)
+		}
+		for _, pid := range []int{info.PID, gcPID} {
+			if exe, alive := afterProcs[pid]; alive && strings.EqualFold(exe, selfBase) {
+				t.Fatalf("expected PID %d (%s) terminated by ProcessManager Job Object", pid, exe)
+			}
+		}
+	})
+
+	t.Run("graceful exit completes cleanly before Job close", func(t *testing.T) {
+		tmp := t.TempDir()
+		pm, err := NewProcessManager(filepath.Join(tmp, "pids.json"))
+		if err != nil {
+			t.Fatalf("NewProcessManager: %v", err)
+		}
+
+		sentinel := filepath.Join(tmp, "stop.signal")
+		if _, err := pm.Start(ProcessSpec{
+			ID:         "graceful-svc",
+			BinaryPath: selfExe,
+			Args:       []string{"-test.run=^TestJobProcessHelperSubprocess$"},
+			Env: []string{
+				"HAVENAMP_JOB_HELPER_MODE=graceful_wait",
+				"HAVENAMP_GRACEFUL_SENTINEL=" + sentinel,
+			},
+		}); err != nil {
+			t.Fatalf("pm.Start(graceful): %v", err)
+		}
+		t.Cleanup(func() { _ = pm.Stop("graceful-svc", 5*time.Second) })
+
+		// Trigger graceful exit BEFORE calling pm.Stop (simulating mysqladmin shutdown / nginx -s quit).
+		if err := os.WriteFile(sentinel, []byte("ok"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		deadline := time.Now().Add(5 * time.Second)
+		for pm.Status("graceful-svc").Running && time.Now().Before(deadline) {
+			time.Sleep(15 * time.Millisecond)
+		}
+		st := pm.Status("graceful-svc")
+		if st.Running || st.LastError != "" {
+			t.Fatalf("expected clean graceful exit without error, got %+v", st)
+		}
+		if err := pm.Stop("graceful-svc", 5*time.Second); err != nil {
+			t.Fatalf("pm.Stop after graceful exit should succeed, got: %v", err)
+		}
+	})
+}
