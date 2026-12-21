@@ -128,6 +128,57 @@ func TestRankLANIPv4CandidatesFallbackAndDeterminism(t *testing.T) {
 	}
 }
 
+func TestRankLANIPv4CandidatesDemotesPointToPointVPN(t *testing.T) {
+	ifaces := []LANInterfaceSnapshot{
+		{
+			Name:  "Corporate Tunnel",
+			Flags: net.FlagUp | net.FlagPointToPoint,
+			IPs:   []string{"10.8.0.2"},
+		},
+		{
+			Name:  "Cisco AnyConnect Secure Mobility Client",
+			Flags: net.FlagUp,
+			IPs:   []string{"10.20.0.5"},
+		},
+		{
+			Name:  "Fortinet SSL VPN Virtual Ethernet Adapter",
+			Flags: net.FlagUp,
+			IPs:   []string{"10.30.0.5"},
+		},
+		{
+			Name:  "Palo Alto GlobalProtect",
+			Flags: net.FlagUp,
+			IPs:   []string{"10.40.0.5"},
+		},
+		{
+			Name:  "Pulse Secure Juniper PPP",
+			Flags: net.FlagUp,
+			IPs:   []string{"10.50.0.5"},
+		},
+		{
+			Name:  "Wi-Fi",
+			Flags: net.FlagUp | net.FlagBroadcast,
+			IPs:   []string{"172.16.0.5"},
+		},
+	}
+
+	got := RankLANIPv4Candidates(ifaces)
+	if len(got) != 1 {
+		t.Fatalf("expected only physical Wi-Fi candidate when PointToPoint/VPN adapters exist, got %+v", got)
+	}
+	if got[0].IP != "172.16.0.5" || got[0].InterfaceName != "Wi-Fi" || got[0].Virtual {
+		t.Fatalf("expected Wi-Fi 172.16.0.5 to win over PointToPoint 10.8.0.2, got %+v", got[0])
+	}
+
+	// Even when only PointToPoint VPN exists, it must be marked Virtual=true.
+	onlyP2P := RankLANIPv4Candidates([]LANInterfaceSnapshot{
+		{Name: "Unknown P2P", Flags: net.FlagUp | net.FlagPointToPoint, IPs: []string{"10.8.0.2"}},
+	})
+	if len(onlyP2P) != 1 || !onlyP2P[0].Virtual {
+		t.Fatalf("expected PointToPoint adapter to be marked virtual=true, got %+v", onlyP2P)
+	}
+}
+
 func TestBuildSSLIPDomain(t *testing.T) {
 	cases := []struct {
 		name   string

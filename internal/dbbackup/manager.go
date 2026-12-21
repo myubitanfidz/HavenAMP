@@ -11,16 +11,15 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
+	"havenamp/internal/core"
 	"havenamp/internal/sys"
 )
 
@@ -28,7 +27,6 @@ const (
 	KindManual     = "manual"
 	KindPreRestore = "pre-restore"
 
-	createNoWindowFlag    uint32 = 0x08000000
 	defaultMySQLHost             = "127.0.0.1"
 	defaultMySQLPort             = 3306
 	defaultMySQLUser             = "root"
@@ -37,6 +35,7 @@ const (
 	defaultRestoreTimeout        = 10 * time.Minute
 	maxDBNameLength              = 64
 	ioBufferSize                 = 64 * 1024
+	maxCapturedStderrBytes       = 64 * 1024
 	maxPreRestoreSnapshotsPerDB  = 5
 )
 
@@ -122,19 +121,90 @@ type Manager struct {
 	cfg  Config
 }
 
+type limitedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if b.max <= 0 {
+		return len(p), nil
+	}
+	b.mu.Lock()
+	rem := b.max - b.buf.Len()
+	if rem > 0 {
+		if len(p) <= rem {
+			_, _ = b.buf.Write(p)
+		} else {
+			_, _ = b.buf.Write(p[:rem])
+		}
+	}
+	b.mu.Unlock()
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 type windowsCommandRunner struct{}
 
 func (windowsCommandRunner) Run(ctx context.Context, req CommandRequest) error {
-	cmd := exec.CommandContext(ctx, req.Binary, req.Args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: createNoWindowFlag,
+	proc, err := core.StartCommandInJob(ctx, core.JobProcessSpec{
+		Binary:    req.Binary,
+		Args:      req.Args,
+		WorkDir:   filepath.Dir(req.Binary),
+		StdinPipe: req.Stdin != nil,
+		Stdout:    req.Stdout,
+		Stderr:    req.Stderr,
+	})
+	if err != nil {
+		return err
 	}
-	cmd.Dir = filepath.Dir(req.Binary)
-	cmd.Stdin = req.Stdin
-	cmd.Stdout = req.Stdout
-	cmd.Stderr = req.Stderr
-	return cmd.Run()
+	defer func() {
+		_ = proc.Close()
+	}()
+
+	var copyErrCh chan error
+	var closeStdinOnce sync.Once
+	closeStdin := func() {
+		closeStdinOnce.Do(func() {
+			if p := proc.StdinPipe(); p != nil {
+				_ = p.Close()
+			}
+		})
+	}
+	if req.Stdin != nil {
+		copyErrCh = make(chan error, 1)
+		go func() {
+			defer closeStdin()
+			stdinPipe := proc.StdinPipe()
+			if stdinPipe == nil {
+				copyErrCh <- nil
+				return
+			}
+			buf := make([]byte, ioBufferSize)
+			_, copyErr := io.CopyBuffer(stdinPipe, req.Stdin, buf)
+			copyErrCh <- copyErr
+		}()
+	}
+
+	waitErr := proc.Wait()
+	closeStdin()
+	var copyErr error
+	if copyErrCh != nil {
+		copyErr = <-copyErrCh
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if waitErr != nil {
+		return waitErr
+	}
+	return copyErr
 }
 
 // NewManager creates a database backup/restore manager with safe defaults.
@@ -283,12 +353,13 @@ func (m *Manager) ListUserDatabases(ctx context.Context) ([]string, error) {
 	defer cancel()
 
 	args := m.clientArgs(clientBin, cnfPath, "--batch", "--skip-column-names", "-e", "SHOW DATABASES;")
-	var stdoutBuf, stderrBuf bytes.Buffer
+	var stdoutBuf bytes.Buffer
+	stderrBuf := &limitedBuffer{max: maxCapturedStderrBytes}
 	if err := m.cfg.Runner.Run(runCtx, CommandRequest{
 		Binary: clientBin,
 		Args:   args,
 		Stdout: &stdoutBuf,
-		Stderr: &stderrBuf,
+		Stderr: stderrBuf,
 	}); err != nil {
 		return nil, fmt.Errorf("gagal membaca daftar database (%s): %w", friendlyCLIError(stderrBuf.String()), err)
 	}
@@ -452,12 +523,12 @@ func (m *Manager) createSnapshotWithDefaultsLocked(ctx context.Context, dbName s
 		dbName,
 	)
 
-	var stderrBuf bytes.Buffer
+	stderrBuf := &limitedBuffer{max: maxCapturedStderrBytes}
 	runErr := m.cfg.Runner.Run(runCtx, CommandRequest{
 		Binary: dumpBin,
 		Args:   args,
 		Stdout: gzW,
-		Stderr: &stderrBuf,
+		Stderr: stderrBuf,
 	})
 	gzErr := gzW.Close()
 	gzW.Reset(io.Discard)
@@ -648,12 +719,12 @@ func (m *Manager) restoreFromPathLocked(ctx context.Context, sourcePath string, 
 	defer cancel()
 
 	args := m.clientArgs(clientBin, cnfPath, "--default-character-set=utf8mb4", "--", targetDB)
-	var stderrBuf bytes.Buffer
+	stderrBuf := &limitedBuffer{max: maxCapturedStderrBytes}
 	if err := m.cfg.Runner.Run(runCtx, CommandRequest{
 		Binary: clientBin,
 		Args:   args,
 		Stdin:  sqlReader,
-		Stderr: &stderrBuf,
+		Stderr: stderrBuf,
 	}); err != nil {
 		if preRestoreBackup != nil {
 			return RestoreResult{}, fmt.Errorf(
@@ -795,12 +866,13 @@ func (m *Manager) databaseExistsWithDefaultsLocked(ctx context.Context, clientBi
 		escapeSQLStringLiteral(dbName),
 	)
 	args := m.clientArgs(clientBin, cnfPath, "--batch", "--skip-column-names", "-e", query)
-	var stdoutBuf, stderrBuf bytes.Buffer
+	var stdoutBuf bytes.Buffer
+	stderrBuf := &limitedBuffer{max: maxCapturedStderrBytes}
 	if err := m.cfg.Runner.Run(runCtx, CommandRequest{
 		Binary: clientBin,
 		Args:   args,
 		Stdout: &stdoutBuf,
-		Stderr: &stderrBuf,
+		Stderr: stderrBuf,
 	}); err != nil {
 		return false, fmt.Errorf("gagal memeriksa keberadaan database %q (%s): %w", dbName, friendlyCLIError(stderrBuf.String()), err)
 	}
@@ -819,11 +891,11 @@ func (m *Manager) ensureDatabaseExistsWithDefaultsLocked(ctx context.Context, cl
 
 	sqlStmt := fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;", dbName)
 	args := m.clientArgs(clientBin, cnfPath, "-e", sqlStmt)
-	var stderrBuf bytes.Buffer
+	stderrBuf := &limitedBuffer{max: maxCapturedStderrBytes}
 	if err := m.cfg.Runner.Run(runCtx, CommandRequest{
 		Binary: clientBin,
 		Args:   args,
-		Stderr: &stderrBuf,
+		Stderr: stderrBuf,
 	}); err != nil {
 		return fmt.Errorf("gagal menyiapkan database tujuan %q (%s): %w", dbName, friendlyCLIError(stderrBuf.String()), err)
 	}

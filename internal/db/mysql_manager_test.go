@@ -44,11 +44,15 @@ func runFakeMySQLCloneBinary(scenario string) {
             _, _ = os.Stdout.WriteString("-- partial dump\nCREATE TABLE t1 (id INT);\n")
             _, _ = os.Stderr.WriteString("mysqldump: simulated stream error")
             os.Exit(2)
+        case "stderr_flood":
+            // Emit 192 KB to stderr to verify bounded capture (64 KB cap).
+            _, _ = os.Stderr.WriteString(strings.Repeat("E", 192*1024))
+            os.Exit(2)
         case "mysql_fail":
             _, _ = os.Stdout.WriteString(strings.Repeat("-- padding payload line\n", 128))
             os.Exit(0)
         default:
-            _, _ = os.Stdout.WriteString("-- streamed dump payload\nCREATE TABLE items (id INT);\n")
+            _, _ = os.Stdout.WriteString("-- streamed dump payload\nCREATE TABLE items (id INT);\nINSERT INTO bin_items VALUES (1, 0xDEADBEEF);\n")
             os.Exit(0)
         }
     }
@@ -455,4 +459,63 @@ func TestMySQLBaseClientArgsNoPasswordFlag(t *testing.T) {
             t.Fatalf("writeTempDefaultsFile must reject control char password %q", bad)
         }
     }
+}
+
+func TestCloneDatabaseStreamingUsesHexBlobAndBoundedStderr(t *testing.T) {
+    t.Run("passes --hex-blob and streams binary hex payload under Job Object", func(t *testing.T) {
+        mgr, _ := setupFakeCloneManager(t)
+
+        logPath := filepath.Join(t.TempDir(), "clone-hex.log")
+        stdinOut := filepath.Join(t.TempDir(), "streamed-hex.payload")
+        t.Setenv("HAVENAMP_MYSQL_CLONE_SCENARIO", "success")
+        t.Setenv("HAVENAMP_MYSQL_CLONE_LOG", logPath)
+        t.Setenv("HAVENAMP_MYSQL_CLONE_STDIN_OUT", stdinOut)
+
+        if err := mgr.CloneDatabaseStreaming(context.Background(), "app_db", "app_db_copy"); err != nil {
+            t.Fatalf("CloneDatabaseStreaming failed: %v", err)
+        }
+
+        logBytes, err := os.ReadFile(logPath)
+        if err != nil {
+            t.Fatalf("ReadFile log: %v", err)
+        }
+        if !strings.Contains(string(logBytes), "--hex-blob") {
+            t.Fatalf("mysqldump args missing --hex-blob, log:\n%s", string(logBytes))
+        }
+
+        streamed, err := os.ReadFile(stdinOut)
+        if err != nil {
+            t.Fatalf("ReadFile stdinOut: %v", err)
+        }
+        if !strings.Contains(string(streamed), "0xDEADBEEF") {
+            t.Fatalf("expected hex-encoded binary payload in stream, got: %q", string(streamed))
+        }
+    })
+
+    t.Run("caps stderr capture at maxCapturedStderrBytes under flood", func(t *testing.T) {
+        mgr, _ := setupFakeCloneManager(t)
+        t.Setenv("HAVENAMP_MYSQL_CLONE_SCENARIO", "stderr_flood")
+
+        err := mgr.CloneDatabaseStreaming(context.Background(), "app_db", "app_db_copy")
+        if err == nil {
+            t.Fatal("expected error during stderr_flood scenario")
+        }
+        if len(err.Error()) > maxCapturedStderrBytes+512 {
+            t.Fatalf("stderr error message exceeded bounded cap: len=%d cap=%d", len(err.Error()), maxCapturedStderrBytes)
+        }
+
+        // Also verify limitedBuffer directly caps writes cleanly.
+        lb := &limitedBuffer{max: maxCapturedStderrBytes}
+        payload := make([]byte, maxCapturedStderrBytes*3)
+        for i := range payload {
+            payload[i] = 'X'
+        }
+        n, wErr := lb.Write(payload)
+        if wErr != nil || n != len(payload) {
+            t.Fatalf("limitedBuffer.Write = (%d, %v), want (%d, nil)", n, wErr, len(payload))
+        }
+        if len(lb.String()) != maxCapturedStderrBytes {
+            t.Fatalf("limitedBuffer retained %d bytes, want %d", len(lb.String()), maxCapturedStderrBytes)
+        }
+    })
 }

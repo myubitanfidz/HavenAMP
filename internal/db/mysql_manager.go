@@ -7,15 +7,18 @@ import (
     "context"
     "errors"
     "fmt"
+    "io"
     "os"
     "os/exec"
     "path/filepath"
     "regexp"
     "strconv"
     "strings"
+    "sync"
     "syscall"
     "time"
 
+    "havenamp/internal/core"
     "havenamp/internal/sys"
 )
 
@@ -85,6 +88,36 @@ func NewMySQLManager(cfg MySQLManagerConfig) *MySQLManager {
         cfg.User = defaultMySQLUser
     }
     return &MySQLManager{cfg: cfg}
+}
+
+// ClientConfig mengembalikan konfigurasi koneksi aktif (host, port, user, password)
+// agar subsistem impor/backup memakai kredensial yang seragam.
+func (m *MySQLManager) ClientConfig() (host string, port int, user string, password string) {
+    if m == nil {
+        return defaultMySQLHost, defaultMySQLPort, defaultMySQLUser, ""
+    }
+    return m.cfg.Host, m.cfg.Port, m.cfg.User, m.cfg.Password
+}
+
+func (m *MySQLManager) resolveJobSpec(ctx context.Context, binary string, args []string) core.JobProcessSpec {
+    if m != nil && m.cmdContext != nil {
+        cmd := m.cmdContext(ctx, binary, args...)
+        var cmdArgs []string
+        if len(cmd.Args) > 1 {
+            cmdArgs = cmd.Args[1:]
+        }
+        return core.JobProcessSpec{
+            Binary:  cmd.Path,
+            Args:    cmdArgs,
+            WorkDir: cmd.Dir,
+            Env:     cmd.Env,
+        }
+    }
+    return core.JobProcessSpec{
+        Binary:  binary,
+        Args:    args,
+        WorkDir: filepath.Dir(binary),
+    }
 }
 
 // ValidateDatabaseName memastikan nama database hanya memakai huruf, angka, dan underscore
@@ -253,8 +286,8 @@ func (m *MySQLManager) ImportSQL(ctx context.Context, dbName string, sqlFilePath
     }
     cmd.Stdin = sqlFile
 
-    var stderrBuf bytes.Buffer
-    cmd.Stderr = &stderrBuf
+    stderrBuf := &limitedBuffer{max: maxCapturedStderrBytes}
+    cmd.Stderr = stderrBuf
 
     if err := cmd.Run(); err != nil {
         return fmt.Errorf("impor SQL ke %q gagal (%s): %w", dbName, friendlyMySQLError(stderrBuf.String()), err)
@@ -317,8 +350,8 @@ func (m *MySQLManager) ExportSQL(ctx context.Context, dbName string, outFilePath
     }
     cmd.Stdout = outFile
 
-    var stderrBuf bytes.Buffer
-    cmd.Stderr = &stderrBuf
+    stderrBuf := &limitedBuffer{max: maxCapturedStderrBytes}
+    cmd.Stderr = stderrBuf
 
     runErr := cmd.Run()
     closeErr := outFile.Close()
@@ -400,78 +433,102 @@ func (m *MySQLManager) CloneDatabaseStreaming(ctx context.Context, sourceDB stri
     pipeCtx, cancelPipe := context.WithCancel(runCtx)
     defer cancelPipe()
 
-    dumpArgs := m.clientArgs(
+    dumpArgs := m.clientArgsForBinary(
+        dumpBin,
         cnfPath,
         "--single-transaction",
         "--routines",
         "--triggers",
         "--events",
+        "--hex-blob",
         "--no-create-db",
         "--default-character-set=utf8mb4",
         source,
     )
-    mysqlArgs := m.clientArgs(cnfPath, "--default-character-set=utf8mb4", target)
+    mysqlArgs := m.clientArgsForBinary(mysqlBin, cnfPath, "--default-character-set=utf8mb4", target)
 
-    dumpCmd := m.commandContext(pipeCtx, dumpBin, dumpArgs...)
-    dumpCmd.SysProcAttr = &syscall.SysProcAttr{
-        HideWindow:    true,
-        CreationFlags: createNoWindowFlag,
-    }
     dumpStderr := &limitedBuffer{max: maxCapturedStderrBytes}
-    dumpCmd.Stderr = dumpStderr
+    dumpSpec := m.resolveJobSpec(pipeCtx, dumpBin, dumpArgs)
+    dumpSpec.StdoutPipe = true
+    dumpSpec.Stderr = dumpStderr
 
-    dumpStdout, err := dumpCmd.StdoutPipe()
+    dumpProc, err := core.StartCommandInJob(pipeCtx, dumpSpec)
     if err != nil {
-        rbErr := rollbackTarget()
-        return joinRollbackErr(fmt.Errorf("gagal membuka pipa stdout mysqldump: %w", err), rbErr)
-    }
-
-    mysqlCmd := m.commandContext(pipeCtx, mysqlBin, mysqlArgs...)
-    mysqlCmd.SysProcAttr = &syscall.SysProcAttr{
-        HideWindow:    true,
-        CreationFlags: createNoWindowFlag,
-    }
-    mysqlCmd.Stdin = dumpStdout
-    mysqlStderr := &limitedBuffer{max: maxCapturedStderrBytes}
-    mysqlCmd.Stderr = mysqlStderr
-
-    if err := dumpCmd.Start(); err != nil {
-        _ = dumpStdout.Close()
         rbErr := rollbackTarget()
         return joinRollbackErr(fmt.Errorf("gagal menjalankan mysqldump untuk %q: %w", source, err), rbErr)
     }
-    if err := mysqlCmd.Start(); err != nil {
+    defer func() {
+        _ = dumpProc.Close()
+    }()
+
+    mysqlStderr := &limitedBuffer{max: maxCapturedStderrBytes}
+    mysqlSpec := m.resolveJobSpec(pipeCtx, mysqlBin, mysqlArgs)
+    mysqlSpec.StdinPipe = true
+    mysqlSpec.Stderr = mysqlStderr
+
+    mysqlProc, err := core.StartCommandInJob(pipeCtx, mysqlSpec)
+    if err != nil {
         cancelPipe()
-        _ = dumpStdout.Close()
-        _ = dumpCmd.Wait()
+        _ = dumpProc.Close()
+        _ = dumpProc.Wait()
         rbErr := rollbackTarget()
         return joinRollbackErr(fmt.Errorf("gagal menjalankan mysql untuk %q: %w", target, err), rbErr)
     }
-    // Tutup handle baca di parent agar EOF tetap terpropagasi saat mysqldump selesai.
-    _ = dumpStdout.Close()
+    defer func() {
+        _ = mysqlProc.Close()
+    }()
+
+    pipeCopyDone := make(chan struct{})
+    go func() {
+        defer close(pipeCopyDone)
+        dumpOut := dumpProc.StdoutPipe()
+        mysqlIn := mysqlProc.StdinPipe()
+        defer func() {
+            if mysqlIn != nil {
+                _ = mysqlIn.Close()
+            }
+            if dumpOut != nil {
+                _ = dumpOut.Close()
+            }
+        }()
+        if dumpOut != nil && mysqlIn != nil {
+            buf := make([]byte, 64*1024)
+            _, _ = io.CopyBuffer(mysqlIn, dumpOut, buf)
+        }
+    }()
 
     dumpDone := make(chan error, 1)
     mysqlDone := make(chan error, 1)
-    go func() { dumpDone <- dumpCmd.Wait() }()
-    go func() { mysqlDone <- mysqlCmd.Wait() }()
+    go func() { dumpDone <- dumpProc.Wait() }()
+    go func() { mysqlDone <- mysqlProc.Wait() }()
 
     var dumpErr, mysqlErr error
+    mysqlFailedFirst := false
     select {
     case dumpErr = <-dumpDone:
         if dumpErr != nil {
             cancelPipe()
+            _ = mysqlProc.Close()
         }
         mysqlErr = <-mysqlDone
     case mysqlErr = <-mysqlDone:
         if mysqlErr != nil {
+            mysqlFailedFirst = true
             cancelPipe()
+            _ = dumpProc.Close()
         }
         dumpErr = <-dumpDone
     }
 
+    _ = dumpProc.Close()
+    _ = mysqlProc.Close()
+    <-pipeCopyDone
+
     if dumpErr != nil || mysqlErr != nil {
         var baseErr error
-        if dumpErr != nil {
+        if mysqlFailedFirst && mysqlErr != nil {
+            baseErr = fmt.Errorf("impor streaming ke %q gagal (%s): %w", target, friendlyMySQLError(mysqlStderr.String()), mysqlErr)
+        } else if dumpErr != nil {
             baseErr = fmt.Errorf("ekspor streaming %q gagal (%s): %w", source, friendlyMySQLError(dumpStderr.String()), dumpErr)
         } else {
             baseErr = fmt.Errorf("impor streaming ke %q gagal (%s): %w", target, friendlyMySQLError(mysqlStderr.String()), mysqlErr)
@@ -544,6 +601,7 @@ func joinRollbackErr(baseErr error, rbErr error) error {
 }
 
 type limitedBuffer struct {
+    mu  sync.Mutex
     buf bytes.Buffer
     max int
 }
@@ -552,6 +610,7 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
     if b.max <= 0 {
         return len(p), nil
     }
+    b.mu.Lock()
     rem := b.max - b.buf.Len()
     if rem > 0 {
         if len(p) <= rem {
@@ -560,19 +619,38 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
             _, _ = b.buf.Write(p[:rem])
         }
     }
+    b.mu.Unlock()
     return len(p), nil
 }
 
 func (b *limitedBuffer) String() string {
+    b.mu.Lock()
+    defer b.mu.Unlock()
     return b.buf.String()
 }
 
 func (m *MySQLManager) mysqlExe() string {
+    for _, name := range []string{"mysql.exe", "mariadb.exe"} {
+        candidate := filepath.Join(m.cfg.MySQLBinDir, name)
+        if fileExists(candidate) {
+            return candidate
+        }
+    }
     return filepath.Join(m.cfg.MySQLBinDir, "mysql.exe")
 }
 
 func (m *MySQLManager) mysqldumpExe() string {
+    for _, name := range []string{"mysqldump.exe", "mariadb-dump.exe"} {
+        candidate := filepath.Join(m.cfg.MySQLBinDir, name)
+        if fileExists(candidate) {
+            return candidate
+        }
+    }
     return filepath.Join(m.cfg.MySQLBinDir, "mysqldump.exe")
+}
+
+func isMariaDBClientBinary(binaryPath string) bool {
+    return strings.HasPrefix(strings.ToLower(filepath.Base(binaryPath)), "mariadb")
 }
 
 func (m *MySQLManager) baseClientArgs() []string {
@@ -586,10 +664,19 @@ func (m *MySQLManager) baseClientArgs() []string {
 }
 
 func (m *MySQLManager) clientArgs(defaultsExtraFile string, extra ...string) []string {
+    return m.clientArgsForBinary(m.mysqlExe(), defaultsExtraFile, extra...)
+}
+
+func (m *MySQLManager) clientArgsForBinary(binaryPath string, defaultsExtraFile string, extra ...string) []string {
     base := m.baseClientArgs()
     args := make([]string, 0, 1+len(base)+len(extra))
     args = append(args, "--defaults-extra-file="+defaultsExtraFile)
-    args = append(args, base...)
+    for _, arg := range base {
+        if arg == "--ssl-mode=DISABLED" && isMariaDBClientBinary(binaryPath) {
+            continue
+        }
+        args = append(args, arg)
+    }
     args = append(args, extra...)
     return args
 }
@@ -667,9 +754,10 @@ func (m *MySQLManager) runCLI(ctx context.Context, binary string, args ...string
         CreationFlags: createNoWindowFlag,
     }
 
-    var stdoutBuf, stderrBuf bytes.Buffer
+    var stdoutBuf bytes.Buffer
+    stderrBuf := &limitedBuffer{max: maxCapturedStderrBytes}
     cmd.Stdout = &stdoutBuf
-    cmd.Stderr = &stderrBuf
+    cmd.Stderr = stderrBuf
 
     err := cmd.Run()
     return stdoutBuf.String(), stderrBuf.String(), err

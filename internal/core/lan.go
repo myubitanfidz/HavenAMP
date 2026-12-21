@@ -42,6 +42,16 @@ var (
 		"wintun",
 		"proton",
 		"mullvad",
+		"anyconnect",
+		"cisco",
+		"fortinet",
+		"fortissl",
+		"globalprotect",
+		"palo alto",
+		"pulse",
+		"juniper",
+		"ppp",
+		"cloudflare",
 		"warp",
 		"npcap",
 		"bluetooth",
@@ -173,7 +183,7 @@ func RankLANIPv4Candidates(ifaces []LANInterfaceSnapshot) []LANIPCandidate {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
-		virtual := IsVirtualAdapterName(iface.Name)
+		virtual := (iface.Flags&net.FlagPointToPoint != 0) || IsVirtualAdapterName(iface.Name)
 		preferred := !virtual && IsPreferredPhysicalAdapterName(iface.Name)
 
 		for _, rawIP := range iface.IPs {
