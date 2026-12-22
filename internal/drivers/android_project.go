@@ -235,9 +235,10 @@ func gradleBlockBody(content string, openBrace int) string {
 			}
 			continue
 		}
-		if c == '{' {
+		switch c {
+		case '{':
 			depth++
-		} else if c == '}' {
+		case '}':
 			depth--
 			if depth == 0 {
 				return content[openBrace+1 : i]
