@@ -1,4 +1,4 @@
-# HavenAMP v1.13.0 — Repo Map
+# HavenAMP v1.14.0 — Repo Map
 
 Stack: Go 1.27.5 + Wails v2.17.1 + React 19.1 + TypeScript 5.6 + Vite 7 (Windows portable local web server).
 
