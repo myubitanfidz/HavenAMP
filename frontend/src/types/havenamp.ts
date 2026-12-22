@@ -19,6 +19,7 @@ export interface AppConfig {
   activeWebServer: string;
   activePhpVersion: string;
   phpVersionPorts?: Record<string, number>;
+  phpVersionDirs?: Record<string, string>;
   ports: PortsConfig;
   phpPoolWorkers: number;
   memoryProfile?: MemoryProfile;

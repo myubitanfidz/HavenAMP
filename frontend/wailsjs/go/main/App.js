@@ -6,28 +6,76 @@ export function AddProject(arg1, arg2) {
   return window['go']['main']['App']['AddProject'](arg1, arg2);
 }
 
+export function AddProxyProject(arg1, arg2, arg3) {
+  return window['go']['main']['App']['AddProxyProject'](arg1, arg2, arg3);
+}
+
 export function ApplyUpdateAsset(arg1, arg2) {
   return window['go']['main']['App']['ApplyUpdateAsset'](arg1, arg2);
+}
+
+export function BuildAndInstallProjectAPK(arg1, arg2) {
+  return window['go']['main']['App']['BuildAndInstallProjectAPK'](arg1, arg2);
+}
+
+export function CancelDatabaseImport() {
+  return window['go']['main']['App']['CancelDatabaseImport']();
 }
 
 export function CancelProjectCreate() {
   return window['go']['main']['App']['CancelProjectCreate']();
 }
 
+export function CancelProjectMobileBuild(arg1) {
+  return window['go']['main']['App']['CancelProjectMobileBuild'](arg1);
+}
+
 export function CheckForUpdates() {
   return window['go']['main']['App']['CheckForUpdates']();
+}
+
+export function ClearAppLogcat() {
+  return window['go']['main']['App']['ClearAppLogcat']();
+}
+
+export function ClearDevicePortBridge(arg1) {
+  return window['go']['main']['App']['ClearDevicePortBridge'](arg1);
+}
+
+export function ClearHavenAMPLogs(arg1) {
+  return window['go']['main']['App']['ClearHavenAMPLogs'](arg1);
 }
 
 export function ClearLog(arg1) {
   return window['go']['main']['App']['ClearLog'](arg1);
 }
 
+export function ClearMailpitInbox() {
+  return window['go']['main']['App']['ClearMailpitInbox']();
+}
+
+export function ConnectWirelessAndroidDevice(arg1) {
+  return window['go']['main']['App']['ConnectWirelessAndroidDevice'](arg1);
+}
+
 export function CreateDatabase(arg1) {
   return window['go']['main']['App']['CreateDatabase'](arg1);
 }
 
+export function CreateDatabaseSnapshot(arg1) {
+  return window['go']['main']['App']['CreateDatabaseSnapshot'](arg1);
+}
+
 export function CreateProject(arg1) {
   return window['go']['main']['App']['CreateProject'](arg1);
+}
+
+export function DeleteDatabaseSnapshot(arg1) {
+  return window['go']['main']['App']['DeleteDatabaseSnapshot'](arg1);
+}
+
+export function DisconnectWirelessAndroidDevice(arg1) {
+  return window['go']['main']['App']['DisconnectWirelessAndroidDevice'](arg1);
 }
 
 export function DownloadCloudflared() {
@@ -42,20 +90,28 @@ export function DropDatabase(arg1) {
   return window['go']['main']['App']['DropDatabase'](arg1);
 }
 
+export function DuplicateDatabase(arg1, arg2) {
+  return window['go']['main']['App']['DuplicateDatabase'](arg1, arg2);
+}
+
 export function ExportDatabaseSQL(arg1, arg2) {
   return window['go']['main']['App']['ExportDatabaseSQL'](arg1, arg2);
 }
 
-export function FreeConflictingPort(arg1) {
-  return window['go']['main']['App']['FreeConflictingPort'](arg1);
+export function GetAppLogcatSnapshot(arg1) {
+  return window['go']['main']['App']['GetAppLogcatSnapshot'](arg1);
 }
 
-export function GetAppVersion() {
-  return window['go']['main']['App']['GetAppVersion']();
+export function GetAppearanceSettings() {
+  return window['go']['main']['App']['GetAppearanceSettings']();
 }
 
 export function GetDashboardState() {
   return window['go']['main']['App']['GetDashboardState']();
+}
+
+export function GetDatabaseImportStatus() {
+  return window['go']['main']['App']['GetDatabaseImportStatus']();
 }
 
 export function GetDatabaseInfo() {
@@ -66,20 +122,60 @@ export function GetDefaultProjectsDir() {
   return window['go']['main']['App']['GetDefaultProjectsDir']();
 }
 
+export function GetLANNetworkState() {
+  return window['go']['main']['App']['GetLANNetworkState']();
+}
+
+export function GetLogDiskUsage() {
+  return window['go']['main']['App']['GetLogDiskUsage']();
+}
+
 export function GetLogSources() {
   return window['go']['main']['App']['GetLogSources']();
+}
+
+export function GetMailpitReleaseURL() {
+  return window['go']['main']['App']['GetMailpitReleaseURL']();
+}
+
+export function GetMailpitStatus() {
+  return window['go']['main']['App']['GetMailpitStatus']();
+}
+
+export function GetMobileDevicesState() {
+  return window['go']['main']['App']['GetMobileDevicesState']();
 }
 
 export function GetModulesState() {
   return window['go']['main']['App']['GetModulesState']();
 }
 
+export function GetPHPExtensions(arg1) {
+  return window['go']['main']['App']['GetPHPExtensions'](arg1);
+}
+
 export function GetPHPQuickConfig() {
   return window['go']['main']['App']['GetPHPQuickConfig']();
 }
 
+export function GetPHPVersions() {
+  return window['go']['main']['App']['GetPHPVersions']();
+}
+
 export function GetPortConflicts() {
   return window['go']['main']['App']['GetPortConflicts']();
+}
+
+export function GetProjectDevServerStatuses() {
+  return window['go']['main']['App']['GetProjectDevServerStatuses']();
+}
+
+export function GetProjectMobileInfos() {
+  return window['go']['main']['App']['GetProjectMobileInfos']();
+}
+
+export function GetProjectQueueStatuses() {
+  return window['go']['main']['App']['GetProjectQueueStatuses']();
 }
 
 export function GetSSLStatus() {
@@ -98,6 +194,10 @@ export function ImportDatabaseSQL(arg1, arg2) {
   return window['go']['main']['App']['ImportDatabaseSQL'](arg1, arg2);
 }
 
+export function ImportMailpitBinary() {
+  return window['go']['main']['App']['ImportMailpitBinary']();
+}
+
 export function InspectBinaryZip(arg1) {
   return window['go']['main']['App']['InspectBinaryZip'](arg1);
 }
@@ -110,8 +210,16 @@ export function InstallBinaryZip(arg1, arg2) {
   return window['go']['main']['App']['InstallBinaryZip'](arg1, arg2);
 }
 
-export function IsRootCATrusted() {
-  return window['go']['main']['App']['IsRootCATrusted']();
+export function InstallMailpit() {
+  return window['go']['main']['App']['InstallMailpit']();
+}
+
+export function InstallProjectAPK(arg1, arg2, arg3) {
+  return window['go']['main']['App']['InstallProjectAPK'](arg1, arg2, arg3);
+}
+
+export function ListDatabaseSnapshots() {
+  return window['go']['main']['App']['ListDatabaseSnapshots']();
 }
 
 export function ListDatabases() {
@@ -120,6 +228,14 @@ export function ListDatabases() {
 
 export function ListProjects() {
   return window['go']['main']['App']['ListProjects']();
+}
+
+export function ListUserDatabases() {
+  return window['go']['main']['App']['ListUserDatabases']();
+}
+
+export function MirrorAndroidDevice(arg1, arg2) {
+  return window['go']['main']['App']['MirrorAndroidDevice'](arg1, arg2);
 }
 
 export function OpenAdminer() {
@@ -132,6 +248,10 @@ export function OpenExternalURL(arg1) {
 
 export function OpenFolderInExplorer(arg1) {
   return window['go']['main']['App']['OpenFolderInExplorer'](arg1);
+}
+
+export function OpenMailpit(arg1) {
+  return window['go']['main']['App']['OpenMailpit'](arg1);
 }
 
 export function OpenProjectInBrowser(arg1) {
@@ -154,16 +274,28 @@ export function OpenTerminal() {
   return window['go']['main']['App']['OpenTerminal']();
 }
 
+export function PairWirelessAndroidDevice(arg1, arg2) {
+  return window['go']['main']['App']['PairWirelessAndroidDevice'](arg1, arg2);
+}
+
+export function PickAPKFile(arg1) {
+  return window['go']['main']['App']['PickAPKFile'](arg1);
+}
+
 export function PickFolderDialog(arg1) {
   return window['go']['main']['App']['PickFolderDialog'](arg1);
 }
 
-export function PickSQLFileDialog(arg1) {
-  return window['go']['main']['App']['PickSQLFileDialog'](arg1);
+export function PickSQLDumpFile() {
+  return window['go']['main']['App']['PickSQLDumpFile']();
 }
 
 export function PickZipFileDialog(arg1) {
   return window['go']['main']['App']['PickZipFileDialog'](arg1);
+}
+
+export function PushRootCAToDevice(arg1) {
+  return window['go']['main']['App']['PushRootCAToDevice'](arg1);
 }
 
 export function QuitApp() {
@@ -186,8 +318,20 @@ export function RemoveProject(arg1) {
   return window['go']['main']['App']['RemoveProject'](arg1);
 }
 
+export function ResetAppearanceSettings() {
+  return window['go']['main']['App']['ResetAppearanceSettings']();
+}
+
 export function ResetDefaultSettings() {
   return window['go']['main']['App']['ResetDefaultSettings']();
+}
+
+export function ResetPHPExtensionsToDefaultForVersion(arg1) {
+  return window['go']['main']['App']['ResetPHPExtensionsToDefaultForVersion'](arg1);
+}
+
+export function RestoreDatabaseFromSnapshot(arg1, arg2) {
+  return window['go']['main']['App']['RestoreDatabaseFromSnapshot'](arg1, arg2);
 }
 
 export function RunDiagnosticSelfHeal(arg1) {
@@ -206,12 +350,40 @@ export function RunHealthCheck() {
   return window['go']['main']['App']['RunHealthCheck']();
 }
 
+export function RunProjectOnDevice(arg1, arg2) {
+  return window['go']['main']['App']['RunProjectOnDevice'](arg1, arg2);
+}
+
 export function SaveNgrokAuthToken(arg1) {
   return window['go']['main']['App']['SaveNgrokAuthToken'](arg1);
 }
 
 export function SaveSQLFileDialog(arg1) {
   return window['go']['main']['App']['SaveSQLFileDialog'](arg1);
+}
+
+export function SelectAndRestoreDatabaseFile(arg1) {
+  return window['go']['main']['App']['SelectAndRestoreDatabaseFile'](arg1);
+}
+
+export function SelectBackgroundMedia() {
+  return window['go']['main']['App']['SelectBackgroundMedia']();
+}
+
+export function SetActiveMobileTarget(arg1) {
+  return window['go']['main']['App']['SetActiveMobileTarget'](arg1);
+}
+
+export function SetDomainPHPVersion(arg1, arg2) {
+  return window['go']['main']['App']['SetDomainPHPVersion'](arg1, arg2);
+}
+
+export function SetGlobalPHPVersion(arg1) {
+  return window['go']['main']['App']['SetGlobalPHPVersion'](arg1);
+}
+
+export function SetLANFirewallAccess(arg1) {
+  return window['go']['main']['App']['SetLANFirewallAccess'](arg1);
 }
 
 export function SetMinimizeToTray(arg1) {
@@ -222,12 +394,20 @@ export function SetShareProvider(arg1) {
   return window['go']['main']['App']['SetShareProvider'](arg1);
 }
 
-export function ShowWindow() {
-  return window['go']['main']['App']['ShowWindow']();
+export function SetupDevicePortBridge(arg1, arg2) {
+  return window['go']['main']['App']['SetupDevicePortBridge'](arg1, arg2);
 }
 
 export function StartAllServices() {
   return window['go']['main']['App']['StartAllServices']();
+}
+
+export function StartAndroidAVD(arg1, arg2) {
+  return window['go']['main']['App']['StartAndroidAVD'](arg1, arg2);
+}
+
+export function StartAppLogcat(arg1, arg2) {
+  return window['go']['main']['App']['StartAppLogcat'](arg1, arg2);
 }
 
 export function StartProjectShare(arg1) {
@@ -250,12 +430,24 @@ export function StopAllShares() {
   return window['go']['main']['App']['StopAllShares']();
 }
 
+export function StopAppLogcat() {
+  return window['go']['main']['App']['StopAppLogcat']();
+}
+
+export function StopExternalPortProcess(arg1, arg2) {
+  return window['go']['main']['App']['StopExternalPortProcess'](arg1, arg2);
+}
+
 export function StopProjectShare(arg1) {
   return window['go']['main']['App']['StopProjectShare'](arg1);
 }
 
 export function StopService(arg1) {
   return window['go']['main']['App']['StopService'](arg1);
+}
+
+export function SwitchAndroidDeviceToWiFi(arg1) {
+  return window['go']['main']['App']['SwitchAndroidDeviceToWiFi'](arg1);
 }
 
 export function SwitchPHPVersion(arg1) {
@@ -266,12 +458,36 @@ export function SwitchToSafePorts() {
   return window['go']['main']['App']['SwitchToSafePorts']();
 }
 
+export function SyncAllLANProjectIPs() {
+  return window['go']['main']['App']['SyncAllLANProjectIPs']();
+}
+
 export function SyncAllVHostsAndHosts() {
   return window['go']['main']['App']['SyncAllVHostsAndHosts']();
 }
 
+export function SyncProjectFullEnv(arg1) {
+  return window['go']['main']['App']['SyncProjectFullEnv'](arg1);
+}
+
 export function TogglePHPExtension(arg1, arg2) {
   return window['go']['main']['App']['TogglePHPExtension'](arg1, arg2);
+}
+
+export function TogglePHPVersionExtension(arg1, arg2, arg3) {
+  return window['go']['main']['App']['TogglePHPVersionExtension'](arg1, arg2, arg3);
+}
+
+export function ToggleProjectDevServer(arg1, arg2) {
+  return window['go']['main']['App']['ToggleProjectDevServer'](arg1, arg2);
+}
+
+export function ToggleProjectLANAccess(arg1, arg2) {
+  return window['go']['main']['App']['ToggleProjectLANAccess'](arg1, arg2);
+}
+
+export function ToggleProjectQueueWorker(arg1, arg2) {
+  return window['go']['main']['App']['ToggleProjectQueueWorker'](arg1, arg2);
 }
 
 export function ToggleProjectSSL(arg1, arg2) {
@@ -282,10 +498,26 @@ export function TrustLocalRootCA() {
   return window['go']['main']['App']['TrustLocalRootCA']();
 }
 
+export function UpdateAppearanceSettings(arg1) {
+  return window['go']['main']['App']['UpdateAppearanceSettings'](arg1);
+}
+
+export function UpdateMobileToolPaths(arg1, arg2) {
+  return window['go']['main']['App']['UpdateMobileToolPaths'](arg1, arg2);
+}
+
 export function UpdatePHPQuickConfig(arg1) {
   return window['go']['main']['App']['UpdatePHPQuickConfig'](arg1);
 }
 
+export function UpdateProjectProxyPort(arg1, arg2) {
+  return window['go']['main']['App']['UpdateProjectProxyPort'](arg1, arg2);
+}
+
 export function UpdateSettings(arg1) {
   return window['go']['main']['App']['UpdateSettings'](arg1);
+}
+
+export function ValidateNginxConfig() {
+  return window['go']['main']['App']['ValidateNginxConfig']();
 }
