@@ -405,7 +405,7 @@ func defaultRunInspectFirewallScript(ctx context.Context, script string) (string
 	cmd := exec.CommandContext(ctx, firewallPowerShellExePath(), "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
-		CreationFlags: 0x08000000,
+		CreationFlags: CreateNoWindowFlag,
 	}
 
 	var stdout, stderr bytes.Buffer

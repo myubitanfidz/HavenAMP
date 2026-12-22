@@ -97,7 +97,7 @@ func TestManagerStartCaptureURLAndStopWithMockProcess(t *testing.T) {
         cmd := exec.Command("cmd.exe", "/C", "echo https://demo-havenamp-test.trycloudflare.com & ping -n 20 127.0.0.1 >nul")
         cmd.SysProcAttr = &syscall.SysProcAttr{
             HideWindow:    true,
-            CreationFlags: createNoWindowFlag,
+            CreationFlags: core.CreateNoWindowFlag,
         }
         return cmd
     }
@@ -207,7 +207,7 @@ func TestManagerConcurrentStartSameProjectPreventsDuplicateSpawn(t *testing.T) {
         cmd := exec.Command("cmd.exe", "/C", "echo https://race-guard-test.trycloudflare.com && ping -n 20 127.0.0.1 >nul")
         cmd.SysProcAttr = &syscall.SysProcAttr{
             HideWindow:    true,
-            CreationFlags: createNoWindowFlag,
+            CreationFlags: core.CreateNoWindowFlag,
         }
         return cmd
     }
@@ -804,7 +804,7 @@ func TestManagerNgrokStartStopCapturesURLAndRedactsAuthToken(t *testing.T) {
         cmd := exec.Command("cmd.exe", "/C", script)
         cmd.SysProcAttr = &syscall.SysProcAttr{
             HideWindow:    true,
-            CreationFlags: createNoWindowFlag,
+            CreationFlags: core.CreateNoWindowFlag,
         }
         return cmd
     }
@@ -851,7 +851,7 @@ func TestManagerNgrokStartStopCapturesURLAndRedactsAuthToken(t *testing.T) {
         cmd := exec.Command("cmd.exe", "/C", "echo fatal token="+secretToken+" rejected & exit /B 1")
         cmd.SysProcAttr = &syscall.SysProcAttr{
             HideWindow:    true,
-            CreationFlags: createNoWindowFlag,
+            CreationFlags: core.CreateNoWindowFlag,
         }
         return cmd
     }
@@ -922,7 +922,7 @@ func TestManagerStopAllCancelsStartingTunnel(t *testing.T) {
         cmd := exec.Command("cmd.exe", "/C", "ping -n 30 127.0.0.1 >nul")
         cmd.SysProcAttr = &syscall.SysProcAttr{
             HideWindow:    true,
-            CreationFlags: createNoWindowFlag,
+            CreationFlags: core.CreateNoWindowFlag,
         }
         return cmd
     }

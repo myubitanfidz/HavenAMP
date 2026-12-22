@@ -475,9 +475,13 @@ func TestTrimUIProcessTreeWorkingSetNoHandleLeak(t *testing.T) {
     }
 
     selfPID := os.Getpid()
-    if got := TrimUIProcessTreeWorkingSet(selfPID); got < 1 {
-        t.Fatalf("TrimUIProcessTreeWorkingSet(os.Getpid()) = %d, harap >= 1", got)
+    for i := 0; i < 10; i++ {
+        if got := TrimUIProcessTreeWorkingSet(selfPID); got < 1 {
+            t.Fatalf("warmup %d TrimUIProcessTreeWorkingSet(os.Getpid()) = %d, harap >= 1", i, got)
+        }
     }
+    runtime.GC()
+    time.Sleep(25 * time.Millisecond)
 
     procGetHandleCount := kernel32MemDLL.NewProc("GetProcessHandleCount")
     curProc := windows.CurrentProcess()

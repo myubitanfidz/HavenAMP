@@ -93,17 +93,17 @@ func DetectProjectRoot(rootPath string) (string, string) {
     publicDir := filepath.Join(cleanedRoot, "public")
     publicIndexPHP := filepath.Join(publicDir, "index.php")
 
-    if fileExists(filepath.Join(cleanedRoot, "artisan")) && fileExists(publicIndexPHP) {
+    if core.FileExists(filepath.Join(cleanedRoot, "artisan")) && core.FileExists(publicIndexPHP) {
         return publicDir, FrameworkLaravel
     }
-    if fileExists(publicIndexPHP) {
+    if core.FileExists(publicIndexPHP) {
         return publicDir, FrameworkPHPPublic
     }
-    if fileExists(filepath.Join(cleanedRoot, "wp-config.php")) ||
-        fileExists(filepath.Join(cleanedRoot, "wp-includes", "version.php")) {
+    if core.FileExists(filepath.Join(cleanedRoot, "wp-config.php")) ||
+        core.FileExists(filepath.Join(cleanedRoot, "wp-includes", "version.php")) {
         return cleanedRoot, FrameworkWordPress
     }
-    if fileExists(filepath.Join(cleanedRoot, "index.php")) {
+    if core.FileExists(filepath.Join(cleanedRoot, "index.php")) {
         return cleanedRoot, FrameworkPHP
     }
 
@@ -702,9 +702,4 @@ func validateDirectory(dirPath string) (string, error) {
 
 func normalizePathKey(p string) string {
     return strings.ToLower(filepath.Clean(p))
-}
-
-func fileExists(path string) bool {
-    info, err := os.Stat(path)
-    return err == nil && !info.IsDir()
 }

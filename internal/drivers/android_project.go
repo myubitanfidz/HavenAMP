@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"havenamp/internal/core"
@@ -572,55 +571,6 @@ func (m *AndroidManager) InstallAPK(ctx context.Context, tools MobileToolStatus,
 	return nil
 }
 
-type mobileBuildTailBuffer struct {
-	mu   sync.Mutex
-	buf  [mobileBuildTailBufferBytes]byte
-	pos  int
-	full bool
-}
-
-func (b *mobileBuildTailBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	n := len(p)
-	if n == 0 {
-		return 0, nil
-	}
-	if n >= len(b.buf) {
-		copy(b.buf[:], p[n-len(b.buf):])
-		b.pos = 0
-		b.full = true
-		return n, nil
-	}
-	rem := len(b.buf) - b.pos
-	if n <= rem {
-		copy(b.buf[b.pos:], p)
-		b.pos += n
-		if b.pos == len(b.buf) {
-			b.pos = 0
-			b.full = true
-		}
-		return n, nil
-	}
-	copy(b.buf[b.pos:], p[:rem])
-	copy(b.buf[:], p[rem:])
-	b.pos = n - rem
-	b.full = true
-	return n, nil
-}
-
-func (b *mobileBuildTailBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.full {
-		return strings.TrimSpace(string(b.buf[:b.pos]))
-	}
-	out := make([]byte, len(b.buf))
-	first := copy(out, b.buf[b.pos:])
-	copy(out[first:], b.buf[:b.pos])
-	return strings.TrimSpace(string(out))
-}
-
 func resolveCmdExe(getenv func(string) string) string {
 	if getenv == nil {
 		getenv = os.Getenv
@@ -681,7 +631,7 @@ func runJobBoundedCommand(ctx context.Context, workDir, binary string, args ...s
 		return "", fmt.Errorf("command canceled before start: %w", err)
 	}
 
-	var tail mobileBuildTailBuffer
+	tail := core.NewRingBuffer(mobileBuildTailBufferBytes)
 	isCmdExeBatch := strings.EqualFold(filepath.Base(binary), "cmd.exe") &&
 		len(args) >= 5 &&
 		args[0] == "/d" &&
@@ -692,8 +642,8 @@ func runJobBoundedCommand(ctx context.Context, workDir, binary string, args ...s
 	spec := core.JobProcessSpec{
 		Binary:  binary,
 		WorkDir: workDir,
-		Stdout:  &tail,
-		Stderr:  &tail,
+		Stdout:  tail,
+		Stderr:  tail,
 	}
 	if isCmdExeBatch {
 		cmdLine, err := buildCmdExeCmdLine(binary, args[4], args[5:]...)
@@ -714,7 +664,7 @@ func runJobBoundedCommand(ctx context.Context, workDir, binary string, args ...s
 	}()
 
 	waitErr := proc.Wait()
-	out := tail.String()
+	out := strings.TrimSpace(tail.String())
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return out, fmt.Errorf("%s canceled: %w", filepath.Base(binary), ctxErr)
 	}

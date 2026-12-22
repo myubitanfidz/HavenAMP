@@ -12,6 +12,8 @@ import (
     "unsafe"
 
     "golang.org/x/sys/windows"
+
+    "havenamp/internal/core"
 )
 
 func TestValidateDomainRejectsUnsafeInput(t *testing.T) {
@@ -186,7 +188,7 @@ func TestSyncHostsFileHandlesReadOnlyAndHasManagedDomain(t *testing.T) {
     if !HasManagedDomain(hostsPath, "db.test") || !HasManagedDomain(hostsPath, "toko.test") {
         t.Fatalf("HasManagedDomain gagal mendeteksi domain yang baru ditulis")
     }
-    if !fileExists(hostsPath + ".havenamp.bak") {
+    if !core.FileExists(hostsPath + ".havenamp.bak") {
         t.Fatalf("file cadangan .havenamp.bak seharusnya terbentuk")
     }
 }
@@ -380,17 +382,17 @@ func TestNginxGeneratorSyncHTTPHTTPSAndAdminer(t *testing.T) {
             t.Fatalf("vhost Adminer tidak memuat %q:\n%s", expected, adminerConf)
         }
     }
-    if !fileExists(filepath.Join(adminerDir, "index.php")) {
+    if !core.FileExists(filepath.Join(adminerDir, "index.php")) {
         t.Fatalf("peluncur index.php Adminer seharusnya otomatis dibuat")
     }
-    if !fileExists(filepath.Join(adminerDir, "adminer.css")) {
+    if !core.FileExists(filepath.Join(adminerDir, "adminer.css")) {
         t.Fatalf("tema adminer.css Adminer seharusnya otomatis dibuat di sebelah index.php")
     }
 
-    if fileExists(staleFile) {
+    if core.FileExists(staleFile) {
         t.Fatalf("file stale %s seharusnya otomatis dihapus", staleFile)
     }
-    if !fileExists(customFile) {
+    if !core.FileExists(customFile) {
         t.Fatalf("file konfigurasi manual %s tidak boleh dihapus", customFile)
     }
 }
@@ -650,7 +652,7 @@ func TestEnsureAdminerLauncherWritesThemeCSS(t *testing.T) {
         if err != nil || ok {
             t.Fatalf("tanpa adminer.php seharusnya mengembalikan (false, nil), dapat (%v, %v)", ok, err)
         }
-        if fileExists(filepath.Join(adminerDir, "adminer.css")) {
+        if core.FileExists(filepath.Join(adminerDir, "adminer.css")) {
             t.Fatalf("adminer.css tidak boleh dibuat jika adminer.php tidak ada")
         }
     })

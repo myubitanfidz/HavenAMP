@@ -8,14 +8,12 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"havenamp/internal/core"
 )
 
-const (
-	// DefaultCommandTimeout caps validation and module-probe subprocesses so UI calls never hang.
-	DefaultCommandTimeout = 5 * time.Second
-
-	createNoWindowFlag uint32 = 0x08000000
-)
+// DefaultCommandTimeout caps validation and module-probe subprocesses so UI calls never hang.
+const DefaultCommandTimeout = 5 * time.Second
 
 // CommandRunner executes a subprocess in workDir and returns trimmed combined output.
 type CommandRunner func(ctx context.Context, workDir, binary string, args ...string) (string, error)
@@ -23,7 +21,7 @@ type CommandRunner func(ctx context.Context, workDir, binary string, args ...str
 func setHiddenProcAttr(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
-		CreationFlags: createNoWindowFlag,
+		CreationFlags: core.CreateNoWindowFlag,
 	}
 }
 

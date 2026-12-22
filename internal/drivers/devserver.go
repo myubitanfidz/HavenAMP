@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"havenamp/internal/core"
 )
 
 const (
@@ -383,14 +385,14 @@ func BuildDevServerCommand(
 		cmd = exec.CommandContext(ctx, cmdExe)
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			HideWindow:    true,
-			CreationFlags: createNoWindowFlag,
+			CreationFlags: core.CreateNoWindowFlag,
 			CmdLine:       cmdLine,
 		}
 	} else {
 		cmd = exec.CommandContext(ctx, cleanBinary, args...)
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			HideWindow:    true,
-			CreationFlags: createNoWindowFlag,
+			CreationFlags: core.CreateNoWindowFlag,
 		}
 	}
 

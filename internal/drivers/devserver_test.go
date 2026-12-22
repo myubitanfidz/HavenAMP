@@ -11,6 +11,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"havenamp/internal/core"
 )
 
 func writeTestFile(t *testing.T, path, content string) {
@@ -244,7 +246,7 @@ func TestValidateSafeCmdScriptPathAndBuildCommand(t *testing.T) {
 	if exeCmd.Dir != filepath.Clean(dir) || !reflect.DeepEqual(exeCmd.Env, env) {
 		t.Fatalf("exeCmd Dir/Env mismatch: dir=%q env=%v", exeCmd.Dir, exeCmd.Env)
 	}
-	if exeCmd.SysProcAttr == nil || !exeCmd.SysProcAttr.HideWindow || exeCmd.SysProcAttr.CreationFlags != createNoWindowFlag || exeCmd.SysProcAttr.CmdLine != "" {
+	if exeCmd.SysProcAttr == nil || !exeCmd.SysProcAttr.HideWindow || exeCmd.SysProcAttr.CreationFlags != core.CreateNoWindowFlag || exeCmd.SysProcAttr.CmdLine != "" {
 		t.Fatalf("exeCmd SysProcAttr mismatch: %+v", exeCmd.SysProcAttr)
 	}
 
@@ -259,7 +261,7 @@ func TestValidateSafeCmdScriptPathAndBuildCommand(t *testing.T) {
 		t.Fatalf("shimCmd.Path = %q, want %q", shimCmd.Path, wantCmdExe)
 	}
 	wantCmdLine := `"` + wantCmdExe + `" /d /v:off /s /c ""` + cmdScript + `" run dev"`
-	if shimCmd.SysProcAttr == nil || !shimCmd.SysProcAttr.HideWindow || shimCmd.SysProcAttr.CreationFlags != createNoWindowFlag || shimCmd.SysProcAttr.CmdLine != wantCmdLine {
+	if shimCmd.SysProcAttr == nil || !shimCmd.SysProcAttr.HideWindow || shimCmd.SysProcAttr.CreationFlags != core.CreateNoWindowFlag || shimCmd.SysProcAttr.CmdLine != wantCmdLine {
 		t.Fatalf("shimCmd.SysProcAttr mismatch: got=%+v wantCmdLine=%q", shimCmd.SysProcAttr, wantCmdLine)
 	}
 

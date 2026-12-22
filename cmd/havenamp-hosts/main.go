@@ -29,7 +29,6 @@ import (
 )
 
 const (
-    createNoWindowFlag   uint32 = 0x08000000
     dnsFlushTimeout             = 5 * time.Second
     defaultHelperTimeout        = 20 * time.Second
     maxDomainsFileBytes         = 512 * 1024
@@ -438,10 +437,10 @@ func flushWindowsDNSWithContext(parent context.Context) error {
     ctx, cancel := context.WithTimeout(parent, dnsFlushTimeout)
     defer cancel()
 
-    cmd := exec.CommandContext(ctx, system32ExePath("ipconfig.exe"), "/flushdns")
+    cmd := exec.CommandContext(ctx, core.System32Exe("ipconfig.exe"), "/flushdns")
     cmd.SysProcAttr = &syscall.SysProcAttr{
         HideWindow:    true,
-        CreationFlags: createNoWindowFlag,
+        CreationFlags: core.CreateNoWindowFlag,
     }
     output, err := cmd.CombinedOutput()
     if err != nil {
@@ -454,12 +453,4 @@ func isDefaultWindowsHostsPath(path string) bool {
     cleaned := filepath.Clean(strings.TrimSpace(path))
     expected := filepath.Clean(vhost.DefaultWindowsHostsPath)
     return strings.EqualFold(cleaned, expected)
-}
-
-func system32ExePath(name string) string {
-    root := strings.TrimSpace(os.Getenv("SystemRoot"))
-    if root == "" {
-        root = `C:\Windows`
-    }
-    return filepath.Join(root, "System32", name)
 }

@@ -18,12 +18,11 @@ import (
     "unsafe"
 
     "golang.org/x/sys/windows"
+
+    "havenamp/internal/core"
 )
 
-const (
-    createNoWindowFlag uint32 = 0x08000000
-    certutilTimeout           = 10 * time.Second
-)
+const certutilTimeout = 10 * time.Second
 
 // IsRootCATrusted memeriksa apakah sertifikat Root CA lokal pada certPath sudah terpasang
 // di Windows Root Store secara in-process lewat Win32 CertOpenSystemStore ("ROOT")
@@ -105,7 +104,7 @@ func isCertDERInStore(store windows.Handle, targetDER []byte) bool {
 // Fungsi ini wajib dipanggil dari proses berelevasi Administrator (havenamp-hosts.exe).
 func TrustCertInWindowsStore(certPath string) error {
     cleaned := filepath.Clean(strings.TrimSpace(certPath))
-    if cleaned == "" || !fileExists(cleaned) {
+    if cleaned == "" || !core.FileExists(cleaned) {
         return fmt.Errorf("file sertifikat Root CA tidak ditemukan di %s", certPath)
     }
     ext := strings.ToLower(filepath.Ext(cleaned))
@@ -143,18 +142,10 @@ func UntrustCertInWindowsStore(commonName string) error {
 }
 
 func newHiddenCertutil(ctx context.Context, args ...string) *exec.Cmd {
-    cmd := exec.CommandContext(ctx, system32ExePath("certutil.exe"), args...)
+    cmd := exec.CommandContext(ctx, core.System32Exe("certutil.exe"), args...)
     cmd.SysProcAttr = &syscall.SysProcAttr{
         HideWindow:    true,
-        CreationFlags: createNoWindowFlag,
+        CreationFlags: core.CreateNoWindowFlag,
     }
     return cmd
-}
-
-func system32ExePath(name string) string {
-    root := strings.TrimSpace(os.Getenv("SystemRoot"))
-    if root == "" {
-        root = `C:\Windows`
-    }
-    return filepath.Join(root, "System32", name)
 }

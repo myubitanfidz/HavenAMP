@@ -159,55 +159,6 @@ func parseSQLDumpExtension(baseName string) (isGzip bool, ok bool) {
 	return isGzip, true
 }
 
-type stderrRingBuffer struct {
-	mu   sync.Mutex
-	buf  [sqlImportStderrMaxBytes]byte
-	pos  int
-	full bool
-}
-
-func (b *stderrRingBuffer) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if len(p) >= len(b.buf) {
-		copy(b.buf[:], p[len(p)-len(b.buf):])
-		b.pos = 0
-		b.full = true
-		return len(p), nil
-	}
-
-	n := copy(b.buf[b.pos:], p)
-	if n < len(p) {
-		copy(b.buf[:], p[n:])
-		b.pos = len(p) - n
-		b.full = true
-		return len(p), nil
-	}
-	b.pos += n
-	if b.pos == len(b.buf) {
-		b.pos = 0
-		b.full = true
-	}
-	return len(p), nil
-}
-
-func (b *stderrRingBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if !b.full {
-		return string(b.buf[:b.pos])
-	}
-	out := make([]byte, len(b.buf))
-	n := copy(out, b.buf[b.pos:])
-	copy(out[n:], b.buf[:b.pos])
-	return string(out)
-}
-
 type countingProgressReader struct {
 	ctx        context.Context
 	src        io.Reader
@@ -368,7 +319,7 @@ func StreamImportSQL(
 
 	args := buildSQLImportArgs(binary, host, port, user, trimmedDB)
 	env := buildSQLImportEnv(os.Environ(), cfg.Password)
-	stderrBuf := &stderrRingBuffer{}
+	stderrBuf := core.NewRingBuffer(sqlImportStderrMaxBytes)
 
 	runner := cfg.Runner
 	if runner == nil {
@@ -421,7 +372,7 @@ func StreamImportSQL(
 func resolveMySQLImportBinary(cfg SQLImportConfig) (string, error) {
 	if explicit := strings.TrimSpace(cfg.MySQLBinPath); explicit != "" {
 		clean := filepath.Clean(explicit)
-		if cfg.Runner == nil && !fileExists(clean) {
+		if cfg.Runner == nil && !core.FileExists(clean) {
 			return "", fmt.Errorf("binary klien SQL tidak ditemukan di %s", clean)
 		}
 		return clean, nil
@@ -434,7 +385,7 @@ func resolveMySQLImportBinary(cfg SQLImportConfig) (string, error) {
 		if binDir != "" {
 			candidate = filepath.Join(binDir, name)
 		}
-		if fileExists(candidate) {
+		if core.FileExists(candidate) {
 			return candidate, nil
 		}
 	}

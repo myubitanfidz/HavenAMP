@@ -8,15 +8,11 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
-	"strings"
 	"syscall"
 
 	"havenamp/internal/core"
 )
-
-const createNoWindowFlag uint32 = 0x08000000
 
 // ProbePortConflictsWindows gathers Hyper-V/WSL excluded port ranges and active TCP listeners read-only.
 func ProbePortConflictsWindows(
@@ -99,7 +95,7 @@ func readNetshExcludedPortRanges(ctx context.Context) (string, error) {
 	}
 	cmd := exec.CommandContext(
 		ctx,
-		system32ExePath("netsh.exe"),
+		core.System32Exe("netsh.exe"),
 		"interface",
 		"ipv4",
 		"show",
@@ -108,7 +104,7 @@ func readNetshExcludedPortRanges(ctx context.Context) (string, error) {
 	)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
-		CreationFlags: createNoWindowFlag,
+		CreationFlags: core.CreateNoWindowFlag,
 	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -137,12 +133,4 @@ func collectPortsToInspect(ports ServicePorts) []int {
 		out = append(out, p)
 	}
 	return out
-}
-
-func system32ExePath(name string) string {
-	root := strings.TrimSpace(os.Getenv("SystemRoot"))
-	if root == "" {
-		root = `C:\Windows`
-	}
-	return filepath.Join(root, "System32", name)
 }

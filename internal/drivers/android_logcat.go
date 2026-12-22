@@ -644,7 +644,7 @@ func (b *BoundedLogcatBuffer) Snapshot(levelFilter string) (LogcatBufferSnapshot
 type adbLogcatStream struct {
 	proc      *core.JobProcess
 	stdout    io.ReadCloser
-	stderr    *mobileBuildTailBuffer
+	stderr    *core.RingBuffer
 	closeOnce sync.Once
 	closeErr  error
 	waitOnce  sync.Once
@@ -674,7 +674,7 @@ func (s *adbLogcatStream) Wait() error {
 		if s.proc != nil {
 			err := s.proc.Wait()
 			if err != nil && s.stderr != nil {
-				if msg := s.stderr.String(); msg != "" {
+				if msg := strings.TrimSpace(s.stderr.String()); msg != "" {
 					err = fmt.Errorf("%s: %w", msg, err)
 				}
 			}
@@ -705,7 +705,7 @@ func StartADBLogcatStream(ctx context.Context, adbPath, serial string, pid int) 
 		return nil, fmt.Errorf("adb logcat canceled before start: %w", err)
 	}
 
-	var stderr mobileBuildTailBuffer
+	stderr := core.NewRingBuffer(mobileBuildTailBufferBytes)
 	proc, err := core.StartCommandInJob(ctx, core.JobProcessSpec{
 		Binary: trimmedADB,
 		Args: []string{
@@ -716,7 +716,7 @@ func StartADBLogcatStream(ctx context.Context, adbPath, serial string, pid int) 
 			fmt.Sprintf("--pid=%d", pid),
 		},
 		StdoutPipe: true,
-		Stderr:     &stderr,
+		Stderr:     stderr,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("start adb logcat: %w", err)
@@ -725,6 +725,6 @@ func StartADBLogcatStream(ctx context.Context, adbPath, serial string, pid int) 
 	return &adbLogcatStream{
 		proc:   proc,
 		stdout: proc.StdoutPipe(),
-		stderr: &stderr,
+		stderr: stderr,
 	}, nil
 }

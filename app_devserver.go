@@ -70,7 +70,7 @@ type devServerProcess interface {
 
 type winDevServerProcess struct {
 	proc *core.JobProcess
-	tail *boundedTailBuffer
+	tail *core.RingBuffer
 }
 
 func (p *winDevServerProcess) PID() int {
@@ -114,7 +114,7 @@ func defaultStartDevServer(spec devServerSpec) (devServerProcess, error) {
 		rawCmdLine = cmd.SysProcAttr.CmdLine
 	}
 
-	tail := newBoundedTailBuffer(devServerMaxOutputBytes)
+	tail := core.NewRingBuffer(devServerMaxOutputBytes)
 	proc, err := core.StartCommandInJob(context.Background(), core.JobProcessSpec{
 		Binary:     cmd.Path,
 		Args:       args,

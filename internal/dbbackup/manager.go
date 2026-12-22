@@ -33,23 +33,15 @@ const (
 	defaultQueryTimeout          = 15 * time.Second
 	defaultDumpTimeout           = 10 * time.Minute
 	defaultRestoreTimeout        = 10 * time.Minute
-	maxDBNameLength              = 64
 	ioBufferSize                 = 64 * 1024
 	maxCapturedStderrBytes       = 64 * 1024
 	maxPreRestoreSnapshotsPerDB  = 5
 )
 
 var (
-	validDBNamePattern    = regexp.MustCompile(`^[a-zA-Z0-9_$-]{1,64}$`)
 	preRestoreFilePattern = regexp.MustCompile(`^([a-zA-Z0-9_$-]+)-pre-restore-(\d{8}-\d{6})\.sql\.gz$`)
 	manualSnapshotPattern = regexp.MustCompile(`^([a-zA-Z0-9_$-]+)-(\d{8}-\d{6})\.sql\.gz$`)
-	systemDatabases       = map[string]struct{}{
-		"information_schema": {},
-		"performance_schema": {},
-		"mysql":              {},
-		"sys":                {},
-	}
-	emptyReader     = bytes.NewReader(nil)
+	emptyReader           = bytes.NewReader(nil)
 	bufioWriterPool = sync.Pool{
 		New: func() any { return bufio.NewWriterSize(io.Discard, ioBufferSize) },
 	}
@@ -119,35 +111,6 @@ type Config struct {
 type Manager struct {
 	opMu sync.Mutex
 	cfg  Config
-}
-
-type limitedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-	max int
-}
-
-func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if b.max <= 0 {
-		return len(p), nil
-	}
-	b.mu.Lock()
-	rem := b.max - b.buf.Len()
-	if rem > 0 {
-		if len(p) <= rem {
-			_, _ = b.buf.Write(p)
-		} else {
-			_, _ = b.buf.Write(p[:rem])
-		}
-	}
-	b.mu.Unlock()
-	return len(p), nil
-}
-
-func (b *limitedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
 }
 
 type windowsCommandRunner struct{}
@@ -238,19 +201,7 @@ func NewManager(cfg Config) *Manager {
 
 // ValidateDatabaseName rejects empty names, invalid characters, overlong names, and system databases.
 func ValidateDatabaseName(name string) error {
-	if name == "" {
-		return errors.New("nama database tidak boleh kosong")
-	}
-	if len(name) > maxDBNameLength {
-		return fmt.Errorf("nama database melebihi batas %d karakter", maxDBNameLength)
-	}
-	if !validDBNamePattern.MatchString(name) {
-		return fmt.Errorf("nama database %q hanya boleh berisi huruf, angka, '_', '$', atau '-'", name)
-	}
-	if _, isSystem := systemDatabases[strings.ToLower(name)]; isSystem {
-		return fmt.Errorf("database sistem %q dilindungi dan tidak diizinkan", name)
-	}
-	return nil
+	return core.ValidateDatabaseName(name, core.DBNameModeGeneral)
 }
 
 // ValidateSnapshotFileName rejects path traversal, directory separators, and non-.sql.gz filenames.
@@ -308,7 +259,7 @@ func (m *Manager) resolveBinary(names []string, label string) (string, error) {
 	for _, name := range names {
 		for _, dir := range dirs {
 			candidate := filepath.Join(dir, name)
-			if fileExists(candidate) {
+			if core.FileExists(candidate) {
 				return candidate, nil
 			}
 		}
@@ -354,7 +305,7 @@ func (m *Manager) ListUserDatabases(ctx context.Context) ([]string, error) {
 
 	args := m.clientArgs(clientBin, cnfPath, "--batch", "--skip-column-names", "-e", "SHOW DATABASES;")
 	var stdoutBuf bytes.Buffer
-	stderrBuf := &limitedBuffer{max: maxCapturedStderrBytes}
+	stderrBuf := core.NewRingBuffer(maxCapturedStderrBytes)
 	if err := m.cfg.Runner.Run(runCtx, CommandRequest{
 		Binary: clientBin,
 		Args:   args,
@@ -523,7 +474,7 @@ func (m *Manager) createSnapshotWithDefaultsLocked(ctx context.Context, dbName s
 		dbName,
 	)
 
-	stderrBuf := &limitedBuffer{max: maxCapturedStderrBytes}
+	stderrBuf := core.NewRingBuffer(maxCapturedStderrBytes)
 	runErr := m.cfg.Runner.Run(runCtx, CommandRequest{
 		Binary: dumpBin,
 		Args:   args,
@@ -719,7 +670,7 @@ func (m *Manager) restoreFromPathLocked(ctx context.Context, sourcePath string, 
 	defer cancel()
 
 	args := m.clientArgs(clientBin, cnfPath, "--default-character-set=utf8mb4", "--", targetDB)
-	stderrBuf := &limitedBuffer{max: maxCapturedStderrBytes}
+	stderrBuf := core.NewRingBuffer(maxCapturedStderrBytes)
 	if err := m.cfg.Runner.Run(runCtx, CommandRequest{
 		Binary: clientBin,
 		Args:   args,
@@ -867,7 +818,7 @@ func (m *Manager) databaseExistsWithDefaultsLocked(ctx context.Context, clientBi
 	)
 	args := m.clientArgs(clientBin, cnfPath, "--batch", "--skip-column-names", "-e", query)
 	var stdoutBuf bytes.Buffer
-	stderrBuf := &limitedBuffer{max: maxCapturedStderrBytes}
+	stderrBuf := core.NewRingBuffer(maxCapturedStderrBytes)
 	if err := m.cfg.Runner.Run(runCtx, CommandRequest{
 		Binary: clientBin,
 		Args:   args,
@@ -891,7 +842,7 @@ func (m *Manager) ensureDatabaseExistsWithDefaultsLocked(ctx context.Context, cl
 
 	sqlStmt := fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;", dbName)
 	args := m.clientArgs(clientBin, cnfPath, "-e", sqlStmt)
-	stderrBuf := &limitedBuffer{max: maxCapturedStderrBytes}
+	stderrBuf := core.NewRingBuffer(maxCapturedStderrBytes)
 	if err := m.cfg.Runner.Run(runCtx, CommandRequest{
 		Binary: clientBin,
 		Args:   args,
@@ -1066,9 +1017,4 @@ func ensureTimeout(ctx context.Context, fallback time.Duration) (context.Context
 		return ctx, func() {}
 	}
 	return context.WithTimeout(ctx, fallback)
-}
-
-func fileExists(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && !info.IsDir()
 }

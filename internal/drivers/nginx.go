@@ -155,7 +155,7 @@ func (d *NginxDriver) InitIfNeeded() error {
         return err
     }
 
-    if !fileExists(d.cfg.Paths.NginxConfFile()) {
+    if !core.FileExists(d.cfg.Paths.NginxConfFile()) {
         return d.WriteConfig()
     }
     return d.EnsureWebSocketMap()
@@ -164,7 +164,7 @@ func (d *NginxDriver) InitIfNeeded() error {
 // EnsureWebSocketMap memastikan nginx.conf memuat map $connection_upgrade untuk proxy WebSocket Mailpit.
 func (d *NginxDriver) EnsureWebSocketMap() error {
     confFile := d.cfg.Paths.NginxConfFile()
-    if !fileExists(confFile) {
+    if !core.FileExists(confFile) {
         if !d.IsInstalled() {
             return nil
         }
@@ -386,7 +386,7 @@ func (d *NginxDriver) ensureSupportFile(filename, fallbackContent string) error 
     if err != nil {
         return err
     }
-    if copied || fileExists(dst) {
+    if copied || core.FileExists(dst) {
         return nil
     }
 

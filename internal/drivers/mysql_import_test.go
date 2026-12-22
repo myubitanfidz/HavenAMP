@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"havenamp/internal/core"
 )
 
 func TestValidateSQLDumpPath(t *testing.T) {
@@ -96,7 +98,7 @@ func TestValidateSQLDumpPath(t *testing.T) {
 }
 
 func TestStderrRingBuffer(t *testing.T) {
-	var rb stderrRingBuffer
+	rb := core.NewRingBuffer(sqlImportStderrMaxBytes)
 	_, _ = rb.Write([]byte("hello "))
 	_, _ = rb.Write([]byte("world"))
 	if got := rb.String(); got != "hello world" {

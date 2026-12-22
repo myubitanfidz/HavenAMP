@@ -20,10 +20,6 @@ import (
 )
 
 const (
-    // createNoWindowFlag adalah flag Win32 CREATE_NO_WINDOW agar proses CLI
-    // latar belakang tidak memunculkan jendela konsol yang berkedip.
-    createNoWindowFlag uint32 = 0x08000000
-
     // minKillablePID mencegah aplikasi menghentikan PID sistem inti Windows (0 dan 4).
     minKillablePID = 5
 
@@ -551,7 +547,7 @@ func newHiddenCommand(ctx context.Context, binary string, args ...string) *exec.
     cmd := exec.CommandContext(ctx, binary, args...)
     cmd.SysProcAttr = &syscall.SysProcAttr{
         HideWindow:    true,
-        CreationFlags: createNoWindowFlag,
+        CreationFlags: CreateNoWindowFlag,
     }
     return cmd
 }

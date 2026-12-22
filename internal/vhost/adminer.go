@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"havenamp/internal/core"
 )
 
 //go:embed adminer.css
@@ -106,7 +108,7 @@ func HasAdminerBinary(adminerDir string) bool {
 	if strings.TrimSpace(adminerDir) == "" {
 		return false
 	}
-	return fileExists(filepath.Join(adminerDir, "adminer.php"))
+	return core.FileExists(filepath.Join(adminerDir, "adminer.php"))
 }
 
 func ensureAdminerCSS(adminerDir string) error {

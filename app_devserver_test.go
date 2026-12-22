@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"havenamp/internal/core"
 	"havenamp/internal/vhost"
 )
 
@@ -220,14 +221,14 @@ func TestDevServerEarlyCrashAndBoundedRingBuffer(t *testing.T) {
 	}
 
 	// Verify bounded 4 KB ring buffer drops oldest bytes.
-	tailBuf := newBoundedTailBuffer(devServerMaxOutputBytes)
+	tailBuf := core.NewRingBuffer(devServerMaxOutputBytes)
 	big := strings.Repeat("x", devServerMaxOutputBytes+500) + "\nCRASH_TAIL_MARKER"
 	if _, err := tailBuf.Write([]byte(big)); err != nil {
 		t.Fatal(err)
 	}
 	summary := tailBuf.TailSummary(devServerMaxOutputLines)
 	if len(summary) > devServerMaxOutputBytes || !strings.Contains(summary, "CRASH_TAIL_MARKER") {
-		t.Fatalf("boundedTailBuffer violated 4KB cap or lost tail: len=%d", len(summary))
+		t.Fatalf("core.RingBuffer violated 4KB cap or lost tail: len=%d", len(summary))
 	}
 
 	app.startDevServerFn = func(spec devServerSpec) (devServerProcess, error) {

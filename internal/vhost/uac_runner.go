@@ -55,7 +55,7 @@ func RunHostsHelperElevated(ctx context.Context, helperExePath string, tmpDir st
 
 // RunTrustCAElevated memasang sertifikat Root CA lokal ke Windows Trusted Root Store via UAC.
 func RunTrustCAElevated(ctx context.Context, helperExePath string, certPath string) error {
-    if !fileExists(certPath) {
+    if !core.FileExists(certPath) {
         return fmt.Errorf("file sertifikat Root CA tidak ditemukan di %s", certPath)
     }
     absCert, err := filepath.Abs(certPath)
@@ -85,7 +85,7 @@ func RunHardenACLElevated(ctx context.Context, helperExePath string, runtimeRoot
 }
 
 func runHelperElevated(ctx context.Context, helperExePath string, args []string) error {
-    if !fileExists(helperExePath) {
+    if !core.FileExists(helperExePath) {
         return fmt.Errorf("binary helper hosts tidak ditemukan di %s", helperExePath)
     }
 

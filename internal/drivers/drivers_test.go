@@ -99,10 +99,10 @@ func TestNginxDriverInitGeneratesConfigAndSupportFiles(t *testing.T) {
         t.Fatalf("nginx.conf seharusnya diperbarui dengan map WebSocket:\n%s", string(upgradedRaw))
     }
 
-    if !fileExists(filepath.Join(paths.NginxConfDir(), "mime.types")) {
+    if !core.FileExists(filepath.Join(paths.NginxConfDir(), "mime.types")) {
         t.Fatalf("mime.types seharusnya tersalin ke etc/nginx")
     }
-    if !fileExists(filepath.Join(paths.NginxConfDir(), "fastcgi_params")) {
+    if !core.FileExists(filepath.Join(paths.NginxConfDir(), "fastcgi_params")) {
         t.Fatalf("fallback fastcgi_params seharusnya terbentuk di etc/nginx")
     }
 }
@@ -218,7 +218,7 @@ func TestPHPDriverPoolLifecycleAndSupervisorRestart(t *testing.T) {
         _ = driver.Stop()
     })
 
-    if !fileExists(filepath.Join(paths.PHPCurrentDir(), "php.ini")) {
+    if !core.FileExists(filepath.Join(paths.PHPCurrentDir(), "php.ini")) {
         t.Fatalf("InitIfNeeded seharusnya menyalin php.ini-development ke php.ini")
     }
 
@@ -940,7 +940,7 @@ func TestMailpitDriverPathsSpecPersistentAndEphemeralCleanup(t *testing.T) {
         t.Fatalf("Mailpit seharusnya berhenti setelah Stop()")
     }
     persistDB := paths.MailpitDBPath("persistent")
-    if !fileExists(persistDB) {
+    if !core.FileExists(persistDB) {
         t.Fatalf("mode persistent harus mempertahankan %s setelah Stop()", persistDB)
     }
 
@@ -987,7 +987,7 @@ func TestMailpitDriverPathsSpecPersistentAndEphemeralCleanup(t *testing.T) {
             t.Fatalf("ephemeral Stop() harus menghapus %s (statErr=%v)", gone, statErr)
         }
     }
-    if !fileExists(persistDB) {
+    if !core.FileExists(persistDB) {
         t.Fatalf("mode ephemeral tidak boleh menghapus mailpit.db milik mode persistent")
     }
 }

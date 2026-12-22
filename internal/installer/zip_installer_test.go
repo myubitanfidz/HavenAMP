@@ -7,6 +7,8 @@ import (
     "path/filepath"
     "strings"
     "testing"
+
+    "havenamp/internal/core"
 )
 
 func createTestZip(t *testing.T, zipPath string, files map[string]string) {
@@ -77,13 +79,13 @@ func TestInstallPHPZipTrimsBloatAndPreservesPHPIni(t *testing.T) {
         t.Fatalf("InstallZip PHP gagal: %v", err)
     }
 
-    if !fileExists(filepath.Join(res.TargetDir, "php-cgi.exe")) {
+    if !core.FileExists(filepath.Join(res.TargetDir, "php-cgi.exe")) {
         t.Fatalf("php-cgi.exe seharusnya terpasang")
     }
-    if !fileExists(filepath.Join(res.TargetDir, "ext", "php_pdo_mysql.dll")) {
+    if !core.FileExists(filepath.Join(res.TargetDir, "ext", "php_pdo_mysql.dll")) {
         t.Fatalf("ext/php_pdo_mysql.dll seharusnya terpasang")
     }
-    if fileExists(filepath.Join(res.TargetDir, "phpdbg.exe")) || fileExists(filepath.Join(res.TargetDir, "dev", "php8.lib")) {
+    if core.FileExists(filepath.Join(res.TargetDir, "phpdbg.exe")) || core.FileExists(filepath.Join(res.TargetDir, "dev", "php8.lib")) {
         t.Fatalf("file sampah PHP seharusnya dipangkas")
     }
 
@@ -110,10 +112,10 @@ func TestInstallNginxAndMySQLNestedZipsTrimCorrectly(t *testing.T) {
     if err != nil {
         t.Fatalf("InstallZip Nginx gagal: %v", err)
     }
-    if nginxRes.Kind != KindNginx || !fileExists(filepath.Join(binDir, "nginx", "nginx.exe")) {
+    if nginxRes.Kind != KindNginx || !core.FileExists(filepath.Join(binDir, "nginx", "nginx.exe")) {
         t.Fatalf("Nginx tidak terpasang di lokasi rata: %+v", nginxRes)
     }
-    if fileExists(filepath.Join(binDir, "nginx", "docs", "README")) {
+    if core.FileExists(filepath.Join(binDir, "nginx", "docs", "README")) {
         t.Fatalf("folder docs Nginx seharusnya dipangkas")
     }
 
@@ -138,13 +140,13 @@ func TestInstallNginxAndMySQLNestedZipsTrimCorrectly(t *testing.T) {
     if mysqlRes.Kind != KindMySQL || mysqlRes.KeptFiles != 5 || mysqlRes.TrimmedFiles != 5 {
         t.Fatalf("hasil pemangkasan MySQL tidak sesuai: %+v", mysqlRes)
     }
-    if !fileExists(filepath.Join(binDir, "mysql", "bin", "mysqld.exe")) ||
-        !fileExists(filepath.Join(binDir, "mysql", "bin", "libcrypto-3-x64.dll")) ||
-        !fileExists(filepath.Join(binDir, "mysql", "share", "english", "errmsg.sys")) {
+    if !core.FileExists(filepath.Join(binDir, "mysql", "bin", "mysqld.exe")) ||
+        !core.FileExists(filepath.Join(binDir, "mysql", "bin", "libcrypto-3-x64.dll")) ||
+        !core.FileExists(filepath.Join(binDir, "mysql", "share", "english", "errmsg.sys")) {
         t.Fatalf("file inti MySQL seharusnya tersimpan")
     }
-    if fileExists(filepath.Join(binDir, "mysql", "bin", "mysqltest_embedded.exe")) ||
-        fileExists(filepath.Join(binDir, "mysql", "share", "french", "errmsg.sys")) {
+    if core.FileExists(filepath.Join(binDir, "mysql", "bin", "mysqltest_embedded.exe")) ||
+        core.FileExists(filepath.Join(binDir, "mysql", "share", "french", "errmsg.sys")) {
         t.Fatalf("file sampah MySQL seharusnya terbuang")
     }
 }
@@ -263,7 +265,7 @@ func TestInstallAdminerDirectAndZipPreservesExistingAssets(t *testing.T) {
     if idxRaw, err := os.ReadFile(filepath.Join(adminerDir, "index.php")); err != nil || string(idxRaw) != "<?php // CUSTOM_INDEX\n" {
         t.Fatalf("index.php pengguna seharusnya tetap terjaga: %q (%v)", string(idxRaw), err)
     }
-    if !fileExists(filepath.Join(adminerDir, "adminer.css")) {
+    if !core.FileExists(filepath.Join(adminerDir, "adminer.css")) {
         t.Fatalf("adminer.css seharusnya tetap terjaga")
     }
 

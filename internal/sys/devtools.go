@@ -200,7 +200,7 @@ func OpenProjectInVSCode(projectPath, phpDir, mysqlBinDir, composerDir string) e
     cmd := exec.Command(exePath, absPath)
     cmd.SysProcAttr = &syscall.SysProcAttr{
         HideWindow:    true,
-        CreationFlags: createNoWindowFlag,
+        CreationFlags: core.CreateNoWindowFlag,
     }
     cmd.Env = BuildToolEnv(os.Environ(), phpDir, mysqlBinDir, composerDir)
     if err := cmd.Start(); err != nil {

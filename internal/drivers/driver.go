@@ -18,7 +18,6 @@ import (
 )
 
 const (
-    createNoWindowFlag uint32 = 0x08000000
     defaultCmdTimeout         = 10 * time.Second
     portPollInterval          = 50 * time.Millisecond
     installedCacheTTL         = 4 * time.Second
@@ -66,7 +65,7 @@ func cachedFileExists(path string) bool {
         return entry.installed
     }
 
-    exists := fileExists(path)
+    exists := core.FileExists(path)
     installedCacheMu.Lock()
     installedCache[path] = installedCacheEntry{
         installed: exists,
@@ -168,7 +167,7 @@ func ResolveMySQLClientBinDir(paths RuntimePaths) string {
     binaries := []string{"mysql.exe", "mariadb.exe", "mysqldump.exe", "mariadb-dump.exe"}
     for _, dir := range candidates {
         for _, name := range binaries {
-            if fileExists(filepath.Join(dir, name)) {
+            if core.FileExists(filepath.Join(dir, name)) {
                 return dir
             }
         }
@@ -195,7 +194,7 @@ func runHiddenCommand(ctx context.Context, workDir string, binary string, args .
     cmd := exec.CommandContext(ctx, binary, args...)
     cmd.SysProcAttr = &syscall.SysProcAttr{
         HideWindow:    true,
-        CreationFlags: createNoWindowFlag,
+        CreationFlags: core.CreateNoWindowFlag,
     }
     if workDir != "" {
         cmd.Dir = workDir
@@ -236,11 +235,6 @@ func waitForPortState(port int, wantOpen bool, timeout time.Duration, checkStill
     }
 }
 
-func fileExists(path string) bool {
-    info, err := os.Stat(path)
-    return err == nil && !info.IsDir()
-}
-
 func ensureDirs(dirs ...string) error {
     for _, dir := range dirs {
         if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -251,10 +245,10 @@ func ensureDirs(dirs ...string) error {
 }
 
 func copyFileIfMissing(srcPath, dstPath string) (bool, error) {
-    if fileExists(dstPath) {
+    if core.FileExists(dstPath) {
         return false, nil
     }
-    if !fileExists(srcPath) {
+    if !core.FileExists(srcPath) {
         return false, nil
     }
 

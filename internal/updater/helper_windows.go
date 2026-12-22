@@ -17,7 +17,6 @@ import (
 )
 
 const (
-	winCreateNoWindow        uint32 = 0x08000000
 	winCreateNewProcessGroup uint32 = 0x00000200
 
 	defaultWaitExitTimeoutSec = 30
@@ -443,7 +442,7 @@ func LaunchUpdateHelper(scriptPath, manifestPath string, targetPID int) error {
 	)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
-		CreationFlags: winCreateNoWindow | winCreateNewProcessGroup,
+		CreationFlags: core.CreateNoWindowFlag | winCreateNewProcessGroup,
 	}
 
 	if err := cmd.Start(); err != nil {

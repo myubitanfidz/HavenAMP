@@ -49,67 +49,9 @@ type queueWorkerProcess interface {
 	TailOutput() string
 }
 
-type boundedTailBuffer struct {
-	mu  sync.Mutex
-	max int
-	buf []byte
-}
-
-func newBoundedTailBuffer(maxBytes int) *boundedTailBuffer {
-	if maxBytes <= 0 {
-		maxBytes = queueWorkerMaxOutputBytes
-	}
-	return &boundedTailBuffer{max: maxBytes}
-}
-
-func (b *boundedTailBuffer) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if len(p) >= b.max {
-		b.buf = append(b.buf[:0], p[len(p)-b.max:]...)
-		return len(p), nil
-	}
-
-	overflow := len(b.buf) + len(p) - b.max
-	if overflow > 0 {
-		copy(b.buf, b.buf[overflow:])
-		b.buf = b.buf[:len(b.buf)-overflow]
-	}
-	b.buf = append(b.buf, p...)
-	return len(p), nil
-}
-
-func (b *boundedTailBuffer) TailSummary(maxLines int) string {
-	b.mu.Lock()
-	raw := string(b.buf)
-	b.mu.Unlock()
-
-	raw = strings.ReplaceAll(raw, "\r\n", "\n")
-	raw = strings.ReplaceAll(raw, "\r", "\n")
-	lines := strings.Split(raw, "\n")
-	filtered := make([]string, 0, len(lines))
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed != "" {
-			filtered = append(filtered, trimmed)
-		}
-	}
-	if len(filtered) == 0 {
-		return ""
-	}
-	if maxLines > 0 && len(filtered) > maxLines {
-		filtered = filtered[len(filtered)-maxLines:]
-	}
-	return strings.Join(filtered, "\n")
-}
-
 type winQueueWorkerProcess struct {
 	proc *core.JobProcess
-	tail *boundedTailBuffer
+	tail *core.RingBuffer
 }
 
 func (p *winQueueWorkerProcess) PID() int {
@@ -132,7 +74,7 @@ func (p *winQueueWorkerProcess) TailOutput() string {
 }
 
 func defaultStartQueueWorker(spec queueWorkerSpec) (queueWorkerProcess, error) {
-	tail := newBoundedTailBuffer(queueWorkerMaxOutputBytes)
+	tail := core.NewRingBuffer(queueWorkerMaxOutputBytes)
 	proc, err := core.StartCommandInJob(context.Background(), core.JobProcessSpec{
 		Binary:  spec.PHPExePath,
 		Args:    spec.Args,

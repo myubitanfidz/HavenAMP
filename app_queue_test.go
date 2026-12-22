@@ -8,11 +8,13 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"havenamp/internal/core"
 )
 
 type bufferedQueueWorkerProc struct {
 	pid       int
-	tail      *boundedTailBuffer
+	tail      *core.RingBuffer
 	doneCh    chan struct{}
 	closeOnce sync.Once
 	mu        sync.Mutex
@@ -22,7 +24,7 @@ type bufferedQueueWorkerProc struct {
 func newBufferedQueueWorkerProc(pid int) *bufferedQueueWorkerProc {
 	return &bufferedQueueWorkerProc{
 		pid:    pid,
-		tail:   newBoundedTailBuffer(queueWorkerMaxOutputBytes),
+		tail:   core.NewRingBuffer(queueWorkerMaxOutputBytes),
 		doneCh: make(chan struct{}),
 	}
 }

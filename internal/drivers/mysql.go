@@ -147,7 +147,7 @@ func (d *MySQLDriver) InitIfNeeded() error {
         return err
     }
 
-    if !fileExists(d.cfg.Paths.MySQLConfFile()) {
+    if !core.FileExists(d.cfg.Paths.MySQLConfFile()) {
         if err := d.WriteConfig(); err != nil {
             return err
         }
@@ -236,7 +236,7 @@ func (d *MySQLDriver) Start() error {
 // Stop mencoba shutdown halus via mysqladmin terlebih dahulu agar tabel InnoDB
 // tidak korup, lalu menggunakan penghentian paksa hanya sebagai cadangan.
 func (d *MySQLDriver) Stop() error {
-    if d.pm.Status(mysqlProcessID).Running && fileExists(d.cfg.Paths.MySQLAdminBinary()) {
+    if d.pm.Status(mysqlProcessID).Running && core.FileExists(d.cfg.Paths.MySQLAdminBinary()) {
         ctx, cancel := context.WithTimeout(context.Background(), mysqlGracefulWait)
         _, err := runHiddenCommand(
             ctx,
@@ -352,7 +352,7 @@ innodb_redo_log_capacity=32M
 }
 
 func isMySQLDataInitialized(dataDir string) (bool, error) {
-    if fileExists(filepath.Join(dataDir, "mysql.ibd")) || fileExists(filepath.Join(dataDir, "ibdata1")) {
+    if core.FileExists(filepath.Join(dataDir, "mysql.ibd")) || core.FileExists(filepath.Join(dataDir, "ibdata1")) {
         return true, nil
     }
 

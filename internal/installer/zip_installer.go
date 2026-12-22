@@ -12,6 +12,8 @@ import (
     "regexp"
     "strings"
     "time"
+
+    "havenamp/internal/core"
 )
 
 // PackageKind menandai jenis layanan yang dikenali di dalam arsip ZIP resmi.
@@ -330,7 +332,7 @@ func InstallZip(opts InstallOptions) (InstallResult, error) {
         if layout.kind == KindPHP {
             existingIni := filepath.Join(targetDir, "php.ini")
             stagedIni := filepath.Join(stagingDir, "php.ini")
-            if fileExists(existingIni) && !fileExists(stagedIni) {
+            if core.FileExists(existingIni) && !core.FileExists(stagedIni) {
                 if rawIni, readErr := os.ReadFile(existingIni); readErr == nil {
                     _ = os.WriteFile(stagedIni, rawIni, 0o644)
                 }
@@ -745,7 +747,7 @@ func verifyCoreBinary(kind PackageKind, stagingDir string) error {
     case KindAdminer:
         required = filepath.Join(stagingDir, "adminer.php")
     }
-    if !fileExists(required) {
+    if !core.FileExists(required) {
         return fmt.Errorf("verifikasi pasca-ekstrak gagal: %s tidak ditemukan", filepath.Base(required))
     }
     return nil
@@ -842,9 +844,4 @@ func displayNameForKind(kind PackageKind) string {
 
 func roundMB(bytes uint64) float64 {
     return math.Round((float64(bytes)/bytesPerMB)*100) / 100
-}
-
-func fileExists(path string) bool {
-    info, err := os.Stat(path)
-    return err == nil && !info.IsDir()
 }

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"havenamp/internal/config"
+	"havenamp/internal/core"
 	"havenamp/internal/db"
 	"havenamp/internal/dbbackup"
 	"havenamp/internal/drivers"
@@ -712,7 +713,7 @@ func runHiddenPHPProbe(ctx context.Context, workDir, binary string, args ...stri
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
-		CreationFlags: 0x08000000,
+		CreationFlags: core.CreateNoWindowFlag,
 	}
 	if workDir != "" {
 		cmd.Dir = workDir

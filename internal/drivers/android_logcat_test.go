@@ -501,7 +501,7 @@ func TestBoundedLogcatBuffer(t *testing.T) {
 }
 
 func TestADBLogcatStreamWaitIncludesStderr(t *testing.T) {
-	var stderr mobileBuildTailBuffer
+	stderr := core.NewRingBuffer(mobileBuildTailBufferBytes)
 	proc, err := core.StartCommandInJob(context.Background(), core.JobProcessSpec{
 		Binary: os.Args[0],
 		Args:   []string{"-test.run=^TestHelperExitProcess$"},
@@ -509,12 +509,12 @@ func TestADBLogcatStreamWaitIncludesStderr(t *testing.T) {
 			"HAVENAMP_TEST_EXIT_CODE=1",
 			"HAVENAMP_TEST_STDERR=adb: device offline",
 		),
-		Stderr: &stderr,
+		Stderr: stderr,
 	})
 	if err != nil {
 		t.Fatalf("start helper: %v", err)
 	}
-	s := &adbLogcatStream{proc: proc, stderr: &stderr}
+	s := &adbLogcatStream{proc: proc, stderr: stderr}
 	err = s.Wait()
 	if err == nil {
 		t.Fatal("expected wait error")

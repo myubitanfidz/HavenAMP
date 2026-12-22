@@ -14,12 +14,13 @@ import (
     "strings"
     "syscall"
     "time"
+
+    "havenamp/internal/core"
 )
 
 const (
     currentLinkName           = "current"
     fileAttributeReparsePoint = 0x0400
-    createNoWindowFlag uint32 = 0x08000000
     junctionCmdTimeout        = 10 * time.Second
     cmdShellMetachars         = "&|^%()\"<>!;\r\n\x00"
 )
@@ -68,8 +69,8 @@ func ListPHPVersions(phpBaseDir string) ([]PHPVersion, error) {
         }
 
         versionPath := filepath.Join(absBase, entry.Name())
-        hasCGI := fileExists(filepath.Join(versionPath, "php-cgi.exe"))
-        hasCLI := fileExists(filepath.Join(versionPath, "php.exe"))
+        hasCGI := core.FileExists(filepath.Join(versionPath, "php-cgi.exe"))
+        hasCLI := core.FileExists(filepath.Join(versionPath, "php.exe"))
         if !hasCGI && !hasCLI {
             continue
         }
@@ -112,7 +113,7 @@ func SwitchPHPVersion(phpBaseDir string, versionName string) (string, error) {
     if !info.IsDir() {
         return "", fmt.Errorf("path versi PHP %s bukan direktori", targetPath)
     }
-    if !fileExists(filepath.Join(targetPath, "php-cgi.exe")) {
+    if !core.FileExists(filepath.Join(targetPath, "php-cgi.exe")) {
         return "", fmt.Errorf("php-cgi.exe tidak ditemukan di folder versi %q (pastikan paket PHP NTS)", versionName)
     }
 
@@ -180,10 +181,10 @@ func createJunctionCmd(absLink, absTarget string) error {
     ctx, cancel := context.WithTimeout(context.Background(), junctionCmdTimeout)
     defer cancel()
 
-    cmd := exec.CommandContext(ctx, system32ExePath("cmd.exe"), "/C", "mklink", "/J", absLink, absTarget)
+    cmd := exec.CommandContext(ctx, core.System32Exe("cmd.exe"), "/C", "mklink", "/J", absLink, absTarget)
     cmd.SysProcAttr = &syscall.SysProcAttr{
         HideWindow:    true,
-        CreationFlags: createNoWindowFlag,
+        CreationFlags: core.CreateNoWindowFlag,
     }
 
     output, err := cmd.CombinedOutput()
@@ -201,14 +202,6 @@ func validateJunctionPath(path string) error {
         return fmt.Errorf("path %q mengandung metakarakter shell tidak diizinkan", path)
     }
     return nil
-}
-
-func system32ExePath(name string) string {
-    root := strings.TrimSpace(os.Getenv("SystemRoot"))
-    if root == "" {
-        root = `C:\Windows`
-    }
-    return filepath.Join(root, "System32", name)
 }
 
 // ReadJunctionTarget mengembalikan direktori tujuan dari sebuah Directory Junction.
@@ -255,9 +248,4 @@ func validateVersionFolderName(name string) error {
         return fmt.Errorf("nama versi PHP %q tidak valid", name)
     }
     return nil
-}
-
-func fileExists(path string) bool {
-    info, err := os.Stat(path)
-    return err == nil && !info.IsDir()
 }

@@ -30,7 +30,6 @@ const (
     ProviderCloudflare = "cloudflare"
     ProviderNgrok      = "ngrok"
 
-    createNoWindowFlag      uint32 = 0x08000000
     defaultStartTimeout            = 25 * time.Second
     defaultStopTimeout             = 5 * time.Second
     maxScannerLineBytes            = 256 * 1024
@@ -359,7 +358,7 @@ func (m *Manager) FindBinary() string {
         filepath.Join(m.binDir, "cloudflared.exe"),
     }
     for _, candidate := range candidates {
-        if fileExists(candidate) {
+        if core.FileExists(candidate) {
             m.setCachedBinary(candidate)
             return candidate
         }
@@ -420,7 +419,7 @@ func (m *Manager) FindNgrokBinary() string {
         filepath.Join(m.binDir, "ngrok.exe"),
     }
     for _, candidate := range candidates {
-        if fileExists(candidate) {
+        if core.FileExists(candidate) {
             m.setCachedNgrokBinary(candidate)
             return candidate
         }
@@ -464,7 +463,7 @@ func (m *Manager) SeedNgrokAuthToken(rawToken string) error {
     if err != nil {
         return err
     }
-    if !fileExists(m.ManagedNgrokConfigPath()) {
+    if !core.FileExists(m.ManagedNgrokConfigPath()) {
         return m.ConfigureNgrokAuthToken(validToken)
     }
 
@@ -537,7 +536,7 @@ func (m *Manager) ConfigureNgrokAuthToken(rawToken string) error {
 
 func (m *Manager) ensureNgrokAuthLoaded() (bool, string, string) {
     cfgPath := m.ManagedNgrokConfigPath()
-    if !fileExists(cfgPath) {
+    if !core.FileExists(cfgPath) {
         m.mu.Lock()
         m.ngrokToken = ""
         m.ngrokTokenMasked = ""
@@ -750,7 +749,7 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (TunnelInfo, err
             return TunnelInfo{}, errors.New("ngrok.exe belum terpasang; klik Install ngrok terlebih dahulu")
         }
         configured, _, loadedToken := m.ensureNgrokAuthLoaded()
-        if !configured || !fileExists(m.ManagedNgrokConfigPath()) {
+        if !configured || !core.FileExists(m.ManagedNgrokConfigPath()) {
             return TunnelInfo{}, errors.New("authtoken ngrok belum dikonfigurasi; simpan authtoken terlebih dahulu")
         }
         redactToken = loadedToken
@@ -1103,7 +1102,7 @@ func defaultTunnelCommand(binary string, opts StartOptions) *exec.Cmd {
     cmd := exec.Command(binary, BuildTunnelArgs(opts)...)
     cmd.SysProcAttr = &syscall.SysProcAttr{
         HideWindow:    true,
-        CreationFlags: createNoWindowFlag,
+        CreationFlags: core.CreateNoWindowFlag,
     }
     return cmd
 }
@@ -1112,7 +1111,7 @@ func defaultNgrokCommand(binary string, opts StartOptions, configPath string) *e
     cmd := exec.Command(binary, BuildNgrokArgs(opts, configPath)...)
     cmd.SysProcAttr = &syscall.SysProcAttr{
         HideWindow:    true,
-        CreationFlags: createNoWindowFlag,
+        CreationFlags: core.CreateNoWindowFlag,
     }
     return cmd
 }
@@ -1150,9 +1149,4 @@ func closeQuietly(file *os.File) {
     if file != nil {
         _ = file.Close()
     }
-}
-
-func fileExists(path string) bool {
-    info, err := os.Stat(path)
-    return err == nil && !info.IsDir()
 }

@@ -171,7 +171,7 @@ func (g *NginxGenerator) SyncAll(projects []Project) (bool, error) {
     }
 
     // Sertakan vhost Mailpit otomatis (mail.test) hanya jika mailpit.exe tersedia di disk.
-    if bin := strings.TrimSpace(g.cfg.MailpitBinaryPath); bin != "" && fileExists(bin) {
+    if bin := strings.TrimSpace(g.cfg.MailpitBinaryPath); bin != "" && core.FileExists(bin) {
         mailpitConf, err := g.RenderMailpitConfig()
         if err != nil {
             return changed, err

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"havenamp/internal/core"
 )
 
 func TestMobileProjectValidators(t *testing.T) {
@@ -377,11 +379,11 @@ func TestADBAppOperations(t *testing.T) {
 
 func TestBuildProjectDebugAPKAndTailBuffer(t *testing.T) {
 	// Tail buffer caps output at 4096 bytes and retains the tail.
-	var buf mobileBuildTailBuffer
+	buf := core.NewRingBuffer(mobileBuildTailBufferBytes)
 	prefix := strings.Repeat("a", 5000)
 	suffix := "END_TAIL_MARKER"
 	_, _ = buf.Write([]byte(prefix + suffix))
-	got := buf.String()
+	got := strings.TrimSpace(buf.String())
 	if len(got) > mobileBuildTailBufferBytes || !strings.HasSuffix(got, suffix) {
 		t.Fatalf("tail buffer len=%d suffixOK=%v", len(got), strings.HasSuffix(got, suffix))
 	}

@@ -103,7 +103,7 @@ func (m *Manager) DomainCertPaths(domain string) CertPair {
 // Status memeriksa keberadaan file Root CA lokal dan status kepercayaannya di Windows.
 func (m *Manager) Status() Status {
     certPath := m.RootCertPath()
-    exists := fileExists(certPath) && fileExists(m.RootKeyPath())
+    exists := core.FileExists(certPath) && core.FileExists(m.RootKeyPath())
     trusted := false
     if !exists {
         m.InvalidateTrustCache()
@@ -445,9 +445,4 @@ func writeFileAtomic(targetPath string, content []byte, perm os.FileMode) error 
         opts = append(opts, core.WithRestrictACL(sys.RestrictPathACL))
     }
     return core.WriteFileAtomic(targetPath, content, perm, opts...)
-}
-
-func fileExists(path string) bool {
-    info, err := os.Stat(path)
-    return err == nil && !info.IsDir()
 }

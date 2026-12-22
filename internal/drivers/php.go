@@ -133,7 +133,7 @@ func (d *PHPDriver) InitIfNeeded() error {
     if _, err := copyFileIfMissing(devIniPath, iniPath); err != nil {
         return err
     }
-    if fileExists(iniPath) {
+    if core.FileExists(iniPath) {
         if _, err := sys.EnsurePHPDevDefaults(iniPath); err != nil {
             return err
         }
