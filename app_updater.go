@@ -23,11 +23,6 @@ import (
 	"havenamp/internal/vhost"
 )
 
-// GetAppVersion mengembalikan versi aplikasi HavenAMP yang tersemat saat build.
-func (a *App) GetAppVersion() string {
-	return config.AppVersion
-}
-
 // CheckForUpdates memeriksa ketersediaan rilis terbaru HavenAMP dari GitHub Releases.
 func (a *App) CheckForUpdates() (updater.UpdateCheckResult, error) {
 	a.stateMu.RLock()
@@ -367,7 +362,7 @@ func (a *App) syncUpdatedPHP(staged *updater.StagedPackage, paths drivers.Runtim
 		}
 		iniPath := filepath.Join(targetDir, "php.ini")
 		if pathExists(iniPath) {
-			_, _ = sys.EnableAvailableExtensions(iniPath, targetDir, setup.DefaultPHPExtensions)
+			_, _ = drivers.EnableAvailablePHPExtensions(targetDir, setup.DefaultPHPExtensions)
 		}
 	}
 	if !strings.EqualFold(cfg.ActivePHPVersion, desiredVer) {

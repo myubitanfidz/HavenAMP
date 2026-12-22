@@ -140,8 +140,7 @@ type App struct {
 	updateClientFn        func() *updater.Client
 	diagEngineFn          func(s appSnapshot) *diagnostics.Engine
 	nginxValidateFn       func(ctx context.Context, s appSnapshot) (runtimecontrol.NginxValidationResult, error)
-	phpExtMgrFn           func(s appSnapshot) *runtimecontrol.PHPExtensionManager
-	phpExtRunner          runtimecontrol.CommandRunner
+	phpExtRunner          drivers.PHPCommandRunner
 	restartPHPVersionFn   func(versionID string) (bool, error)
 	pickBgMediaFn         func(ctx context.Context) (string, error)
 	pickDBRestoreFileFn   func(ctx context.Context, targetDB string) (string, error)
@@ -515,8 +514,8 @@ func (a *App) shutdown(ctx context.Context) {
 	a.opMu.Unlock()
 }
 
-// ShowWindow memunculkan kembali jendela utama HavenAMP dari System Tray atau kondisi minimize.
-func (a *App) ShowWindow() {
+// showWindow memunculkan kembali jendela utama HavenAMP dari System Tray atau kondisi minimize.
+func (a *App) showWindow() {
 	a.stateMu.Lock()
 	ctx := a.ctx
 	showFn := a.windowShowFn
@@ -553,7 +552,7 @@ func (a *App) ensureVisibleIfTrayUnavailable() bool {
 	if !stuckHidden {
 		return false
 	}
-	a.ShowWindow()
+	a.showWindow()
 	return true
 }
 
@@ -893,7 +892,7 @@ func (a *App) startSystemTray() {
 		Tooltip:      tooltip,
 		IconData:     iconData,
 		IconPath:     iconPath,
-		OnShowWindow: a.ShowWindow,
+		OnShowWindow: a.showWindow,
 		OnStartAll: func() {
 			res, err := a.StartAllServices()
 			if err != nil {
@@ -1122,303 +1121,6 @@ func (a *App) RunFirstTimeSetup() (setup.Report, error) {
 		_, _ = vhostGen.SyncAll(registry.List())
 	}
 	return report, nil
-}
-
-// StartAllServices menyalakan PHP pool, Nginx, dan MySQL secara paralel untuk layanan yang terpasang.
-func (a *App) StartAllServices() (ActionResult, error) {
-	a.opMu.Lock()
-	defer a.opMu.Unlock()
-
-	if a.quitting.Load() {
-		return ActionResult{Success: false, Message: "Aplikasi sedang ditutup"}, errors.New("aplikasi sedang ditutup")
-	}
-
-	s, err := a.snapshot()
-	if err != nil {
-		return ActionResult{}, err
-	}
-	vhostGen, registry := s.vhostGen, s.registry
-	skipMySQL := s.cfg.SkipMySQLOnStartAll
-	ordered := []drivers.ServiceDriver{s.php, s.nginx, s.mysql}
-	if skipMySQL {
-		ordered = []drivers.ServiceDriver{s.php, s.nginx}
-	}
-
-	if vhostGen != nil && registry != nil {
-		_, _ = vhostGen.SyncAll(registry.List())
-	}
-
-	startedFlags := make([]bool, len(ordered))
-	slotWarnings := make([]string, len(ordered))
-	slotErrs := make([]error, len(ordered))
-
-	var wg sync.WaitGroup
-	wg.Add(len(ordered))
-	for i, drv := range ordered {
-		go func(idx int, d drivers.ServiceDriver) {
-			defer wg.Done()
-			if drv.ID() == "php" {
-				if !d.IsInstalled() {
-					slotWarnings[idx] = fmt.Sprintf("%s dilewati karena binary belum terpasang", d.DisplayName())
-					return
-				}
-				if err := startPHPPoolsForSnapshot(s); err != nil {
-					slotErrs[idx] = err
-					slotWarnings[idx] = fmt.Sprintf("%s gagal menyala: %v", d.DisplayName(), err)
-					return
-				}
-				startedFlags[idx] = true
-				return
-			}
-			if !d.IsInstalled() {
-				slotWarnings[idx] = fmt.Sprintf("%s dilewati karena binary belum terpasang", d.DisplayName())
-				return
-			}
-			if err := d.Start(); err != nil {
-				slotErrs[idx] = err
-				slotWarnings[idx] = fmt.Sprintf("%s gagal menyala: %v", d.DisplayName(), err)
-				return
-			}
-			startedFlags[idx] = true
-		}(i, drv)
-	}
-	wg.Wait()
-	a.emitPortConflicts(slotErrs...)
-
-	warnings := make([]string, 0, len(ordered))
-	startedCount := 0
-	for i := range ordered {
-		if startedFlags[i] {
-			startedCount++
-		}
-		if slotWarnings[i] != "" {
-			warnings = append(warnings, slotWarnings[i])
-		}
-	}
-
-	a.refreshTrayTooltip()
-	return formatStartAllResult(startedCount, warnings, skipMySQL), nil
-}
-
-func formatStartAllResult(startedCount int, warnings []string, skipMySQL bool) ActionResult {
-	if startedCount == 0 && len(warnings) > 0 {
-		return ActionResult{
-			Success:  false,
-			Message:  "Belum ada layanan yang berhasil menyala",
-			Warnings: warnings,
-		}
-	}
-
-	if len(warnings) > 0 {
-		msg := fmt.Sprintf("%d layanan aktif dengan beberapa peringatan", startedCount)
-		if skipMySQL {
-			msg = fmt.Sprintf("%d layanan aktif dengan beberapa peringatan (MySQL mode on-demand)", startedCount)
-		}
-		return ActionResult{
-			Success:  false,
-			Message:  msg,
-			Warnings: warnings,
-		}
-	}
-
-	msg := fmt.Sprintf("%d layanan aktif dan siap digunakan", startedCount)
-	if skipMySQL {
-		msg = fmt.Sprintf("%d layanan aktif (MySQL dilewati — mode on-demand)", startedCount)
-	}
-	return ActionResult{
-		Success:  true,
-		Message:  msg,
-		Warnings: warnings,
-	}
-}
-
-// StopAllServices mematikan tunnel aktif, Nginx, PHP pool, dan MySQL secara paralel lalu menyapu proses tersisa.
-func (a *App) StopAllServices() (ActionResult, error) {
-	a.cancelDatabaseImport()
-	a.opMu.Lock()
-	defer a.opMu.Unlock()
-
-	s, err := a.snapshot()
-	if err != nil {
-		return ActionResult{}, err
-	}
-	shareMgr := s.shareMgr
-	ordered := make([]drivers.ServiceDriver, 0, 4)
-	ordered = append(ordered, s.nginx, s.php, s.mysql)
-	if s.mailpit != nil {
-		ordered = append(ordered, s.mailpit)
-	}
-	pm := s.pm
-
-	slotWarnings := make([]string, 1+len(ordered))
-	var wg sync.WaitGroup
-	wg.Add(len(ordered))
-	if shareMgr != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := shareMgr.StopAll(); err != nil {
-				slotWarnings[0] = fmt.Sprintf("Public Share Tunnel: %v", err)
-			}
-		}()
-	}
-	for i, drv := range ordered {
-		go func(idx int, d drivers.ServiceDriver) {
-			defer wg.Done()
-			if d == nil {
-				return
-			}
-			if d.ID() == "php" {
-				if err := stopPHPPoolsForSnapshot(s); err != nil {
-					slotWarnings[1+idx] = fmt.Sprintf("%s: %v", d.DisplayName(), err)
-				}
-				return
-			}
-			if err := d.Stop(); err != nil {
-				slotWarnings[1+idx] = fmt.Sprintf("%s: %v", d.DisplayName(), err)
-			}
-		}(i, drv)
-	}
-	wg.Wait()
-
-	warnings := make([]string, 0, len(slotWarnings)+1)
-	for _, w := range slotWarnings {
-		if w != "" {
-			warnings = append(warnings, w)
-		}
-	}
-
-	if pm != nil {
-		if err := pm.StopAll(serviceStopTimeout); err != nil {
-			warnings = append(warnings, err.Error())
-		}
-	}
-
-	a.refreshTrayTooltip()
-
-	return ActionResult{
-		Success:  len(warnings) == 0,
-		Message:  "Seluruh layanan telah dihentikan",
-		Warnings: warnings,
-	}, nil
-}
-
-// StartService menyalakan satu layanan spesifik (nginx, php, mysql, atau mailpit).
-func (a *App) StartService(serviceID string) error {
-	a.opMu.Lock()
-	defer a.opMu.Unlock()
-
-	if a.quitting.Load() {
-		return errors.New("aplikasi sedang ditutup")
-	}
-
-	s, err := a.snapshot()
-	if err != nil {
-		return err
-	}
-	a.stateMu.RLock()
-	drv, err := a.getDriverLocked(serviceID)
-	a.stateMu.RUnlock()
-	if err != nil {
-		return err
-	}
-
-	if serviceID == "nginx" && s.vhostGen != nil && s.registry != nil {
-		_, _ = s.vhostGen.SyncAll(s.registry.List())
-	}
-	if serviceID == "php" {
-		err = startPHPPoolsForSnapshot(s)
-	} else {
-		err = drv.Start()
-	}
-	if err != nil {
-		a.emitPortConflictIfAny(err)
-	}
-
-	a.refreshTrayTooltip()
-	return err
-}
-
-// StopService menghentikan satu layanan spesifik.
-func (a *App) StopService(serviceID string) error {
-	a.opMu.Lock()
-	defer a.opMu.Unlock()
-
-	s, err := a.snapshot()
-	if err != nil {
-		return err
-	}
-	a.stateMu.RLock()
-	drv, err := a.getDriverLocked(serviceID)
-	a.stateMu.RUnlock()
-	if err != nil {
-		return err
-	}
-
-	if serviceID == "mysql" {
-		if a.dbCloneActive.Load() > 0 && !a.quitting.Load() {
-			return errors.New("tidak dapat menghentikan MySQL saat duplikasi database sedang berlangsung")
-		}
-		a.cancelDatabaseImport()
-	}
-	if serviceID == "php" {
-		err = stopPHPPoolsForSnapshot(s)
-	} else {
-		err = drv.Stop()
-	}
-
-	a.refreshTrayTooltip()
-	return err
-}
-
-// ReloadService memuat ulang satu layanan spesifik tanpa mengganggu layanan lain.
-func (a *App) ReloadService(serviceID string) error {
-	a.opMu.Lock()
-	defer a.opMu.Unlock()
-
-	if a.quitting.Load() {
-		return errors.New("aplikasi sedang ditutup")
-	}
-
-	s, err := a.snapshot()
-	if err != nil {
-		return err
-	}
-	a.stateMu.RLock()
-	drv, err := a.getDriverLocked(serviceID)
-	a.stateMu.RUnlock()
-	if err != nil {
-		return err
-	}
-	if serviceID == "nginx" && s.vhostGen != nil && s.registry != nil {
-		_, _ = s.vhostGen.SyncAll(s.registry.List())
-	}
-	if serviceID == "php" {
-		return reloadPHPPoolsForSnapshot(s)
-	}
-	return drv.Reload()
-}
-
-func (a *App) getDriverLocked(serviceID string) (drivers.ServiceDriver, error) {
-	if a.initErr != nil {
-		return nil, a.initErr
-	}
-
-	switch serviceID {
-	case "nginx":
-		return a.nginx, nil
-	case "php":
-		return a.php, nil
-	case "mysql":
-		return a.mysql, nil
-	case "mailpit":
-		if a.mailpit == nil {
-			return nil, fmt.Errorf("layanan %q belum diinisialisasi", serviceID)
-		}
-		return a.mailpit, nil
-	default:
-		return nil, fmt.Errorf("layanan %q tidak dikenali", serviceID)
-	}
 }
 
 func resolveRuntimeRoot() string {

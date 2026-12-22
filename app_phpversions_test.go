@@ -190,24 +190,31 @@ func TestAppPHPExtensionsTargetsSpecificVersionIniAndExt(t *testing.T) {
 	app := newAppWithRuntimeRoot(runtimeRoot)
 
 	// Default ("") resolves global version (php-8.3).
-	extsDefault, err := app.ListPHPExtensionsForVersion("")
-	if err != nil {
-		t.Fatalf("ListPHPExtensionsForVersion(default): %v", err)
+	repDefault := app.GetPHPExtensions("")
+	if repDefault.Error != "" {
+		t.Fatalf("GetPHPExtensions(default): %+v", repDefault)
 	}
-	if len(extsDefault) != 3 {
-		t.Fatalf("expected 3 DLLs in php-8.3 ext/, got %+v", extsDefault)
+	var foundDefaultDLLs int
+	for _, ext := range repDefault.Extensions {
+		if ext.DLLFound {
+			foundDefaultDLLs++
+		}
+	}
+	if foundDefaultDLLs != 3 {
+		t.Fatalf("expected 3 DLLs in php-8.3 ext/, got %d (%+v)", foundDefaultDLLs, repDefault.Extensions)
 	}
 
 	// Explicit php-8.1 resolves php-8.1 ext/ and php.ini.
-	exts81, err := app.ListPHPExtensionsForVersion("php-8.1")
-	if err != nil {
-		t.Fatalf("ListPHPExtensionsForVersion(php-8.1): %v", err)
+	rep81 := app.GetPHPExtensions("php-8.1")
+	if rep81.Error != "" {
+		t.Fatalf("GetPHPExtensions(php-8.1): %+v", rep81)
 	}
-	if len(exts81) != 2 {
-		t.Fatalf("expected 2 DLLs in php-8.1 ext/, got %+v", exts81)
-	}
+	var found81DLLs int
 	var curlEnabled, intlEnabled bool
-	for _, ext := range exts81 {
+	for _, ext := range rep81.Extensions {
+		if ext.DLLFound {
+			found81DLLs++
+		}
 		if ext.Name == "curl" {
 			curlEnabled = ext.Enabled
 		}
@@ -215,8 +222,11 @@ func TestAppPHPExtensionsTargetsSpecificVersionIniAndExt(t *testing.T) {
 			intlEnabled = ext.Enabled
 		}
 	}
+	if found81DLLs != 2 {
+		t.Fatalf("expected 2 DLLs in php-8.1 ext/, got %d (%+v)", found81DLLs, rep81.Extensions)
+	}
 	if !curlEnabled || intlEnabled {
-		t.Fatalf("unexpected php-8.1 php.ini extension states: %+v", exts81)
+		t.Fatalf("unexpected php-8.1 php.ini extension states: %+v", rep81.Extensions)
 	}
 }
 

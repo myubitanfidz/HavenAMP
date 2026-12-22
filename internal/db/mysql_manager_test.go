@@ -11,6 +11,8 @@ import (
     "path/filepath"
     "strings"
     "testing"
+
+    "havenamp/internal/core"
 )
 
 func TestMain(m *testing.M) {
@@ -93,7 +95,7 @@ func runFakeMySQLCloneBinary(scenario string) {
 }
 
 func TestValidateDatabaseNameSafety(t *testing.T) {
-    validNames := []string{"laravel_havenamp", "uks_digital_2026", "app1"}
+    validNames := []string{"laravel_havenamp", "uks_digital_2026", "app1", "toko-dev", "my-app$01"}
     for _, name := range validNames {
         if err := ValidateDatabaseName(name); err != nil {
             t.Fatalf("nama database valid %q seharusnya lolos, dapat: %v", name, err)
@@ -106,7 +108,8 @@ func TestValidateDatabaseNameSafety(t *testing.T) {
         "information_schema",
         "performance_schema",
         "sys",
-        "db-pakai-dash",
+        "db.titik",
+        "db/slash",
         "db; DROP DATABASE other;",
         "spasi nama",
         "`quoted`",
@@ -133,21 +136,14 @@ func TestParseDatabaseListOutput(t *testing.T) {
     }
 }
 
-func TestImportSQLValidatesInputBeforeRunningBinary(t *testing.T) {
+func TestExportSQLValidatesInputBeforeRunningBinary(t *testing.T) {
     mgr := NewMySQLManager(MySQLManagerConfig{MySQLBinDir: t.TempDir()})
 
-    txtFile := filepath.Join(t.TempDir(), "notes.txt")
-    if err := os.WriteFile(txtFile, []byte("SELECT 1;"), 0o644); err != nil {
-        t.Fatalf("gagal membuat file uji: %v", err)
+    for _, badDB := range []string{"", "mysql", "db; DROP TABLE x"} {
+        if err := mgr.ExportSQL(context.Background(), badDB, filepath.Join(t.TempDir(), "dump.sql")); err == nil {
+            t.Fatalf("ExportSQL seharusnya menolak nama database %q", badDB)
+        }
     }
-
-    if err := mgr.ImportSQL(context.Background(), "laravel_app", txtFile); err == nil {
-        t.Fatalf("ImportSQL seharusnya menolak ekstensi selain .sql")
-    }
-    if err := mgr.ImportSQL(context.Background(), "mysql", txtFile); err == nil {
-        t.Fatalf("ImportSQL seharusnya menolak database sistem mysql")
-    }
-
     for _, badOut := range []string{"", "   ", filepath.Join(t.TempDir(), "dump.txt"), filepath.Join(t.TempDir(), "payload.exe")} {
         if err := mgr.ExportSQL(context.Background(), "laravel_app", badOut); err == nil {
             t.Fatalf("ExportSQL seharusnya menolak path ekspor %q", badOut)
@@ -159,7 +155,7 @@ func TestCreateDatabaseIfNotExists(t *testing.T) {
     binDir := t.TempDir()
     mgr := NewMySQLManager(MySQLManagerConfig{MySQLBinDir: binDir})
 
-    for _, invalid := range []string{"", "mysql", "information_schema", "bad-name", "app; DROP TABLE x"} {
+    for _, invalid := range []string{"", "mysql", "information_schema", "bad.name", "app; DROP TABLE x"} {
         if err := mgr.CreateDatabaseIfNotExists(context.Background(), invalid); err == nil {
             t.Fatalf("CreateDatabaseIfNotExists seharusnya menolak nama %q", invalid)
         }
@@ -504,18 +500,18 @@ func TestCloneDatabaseStreamingUsesHexBlobAndBoundedStderr(t *testing.T) {
             t.Fatalf("stderr error message exceeded bounded cap: len=%d cap=%d", len(err.Error()), maxCapturedStderrBytes)
         }
 
-        // Also verify limitedBuffer directly caps writes cleanly.
-        lb := &limitedBuffer{max: maxCapturedStderrBytes}
+        // Also verify core.RingBuffer directly caps writes cleanly.
+        lb := core.NewRingBuffer(maxCapturedStderrBytes)
         payload := make([]byte, maxCapturedStderrBytes*3)
         for i := range payload {
             payload[i] = 'X'
         }
         n, wErr := lb.Write(payload)
         if wErr != nil || n != len(payload) {
-            t.Fatalf("limitedBuffer.Write = (%d, %v), want (%d, nil)", n, wErr, len(payload))
+            t.Fatalf("RingBuffer.Write = (%d, %v), want (%d, nil)", n, wErr, len(payload))
         }
         if len(lb.String()) != maxCapturedStderrBytes {
-            t.Fatalf("limitedBuffer retained %d bytes, want %d", len(lb.String()), maxCapturedStderrBytes)
+            t.Fatalf("RingBuffer retained %d bytes, want %d", len(lb.String()), maxCapturedStderrBytes)
         }
     })
 }

@@ -14,7 +14,6 @@ import (
     "regexp"
     "strconv"
     "strings"
-    "sync"
     "syscall"
     "time"
 
@@ -22,27 +21,16 @@ import (
     "havenamp/internal/sys"
 )
 
+var validSQLIdentifierPattern = regexp.MustCompile(`^[a-zA-Z0-9_]{1,64}$`)
+
 const (
-    createNoWindowFlag uint32 = 0x08000000
     defaultMySQLHost          = "127.0.0.1"
     defaultMySQLPort          = 3306
     defaultMySQLUser          = "root"
-    maxDBNameLength           = 64
     dbQueryTimeout         = 15 * time.Second
-    sqlImportTimeout       = 10 * time.Minute
     sqlExportTimeout       = 10 * time.Minute
     sqlCloneTimeout        = 10 * time.Minute
     maxCapturedStderrBytes = 64 << 10
-)
-
-var (
-    validDBNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_]{1,64}$`)
-    systemDatabases    = map[string]struct{}{
-        "information_schema": {},
-        "mysql":              {},
-        "performance_schema": {},
-        "sys":                {},
-    }
 )
 
 // DatabaseInfo merangkum identitas dan ukuran satu database pengguna pada MySQL lokal.
@@ -120,23 +108,10 @@ func (m *MySQLManager) resolveJobSpec(ctx context.Context, binary string, args [
     }
 }
 
-// ValidateDatabaseName memastikan nama database hanya memakai huruf, angka, dan underscore
-// serta menolak nama database sistem internal MySQL.
+// ValidateDatabaseName memvalidasi nama database melalui aturan kanonik core.DBNameModeGeneral
+// dan menolak nama database sistem internal MySQL.
 func ValidateDatabaseName(name string) error {
-    trimmed := strings.TrimSpace(name)
-    if trimmed == "" {
-        return errors.New("nama database tidak boleh kosong")
-    }
-    if len(trimmed) > maxDBNameLength {
-        return fmt.Errorf("nama database melebihi batas %d karakter", maxDBNameLength)
-    }
-    if !validDBNamePattern.MatchString(trimmed) {
-        return fmt.Errorf("nama database %q hanya boleh berisi huruf, angka, dan underscore (_)", name)
-    }
-    if _, isSystem := systemDatabases[strings.ToLower(trimmed)]; isSystem {
-        return fmt.Errorf("database sistem %q dilindungi dan tidak boleh diubah", trimmed)
-    }
-    return nil
+    return core.ValidateDatabaseName(strings.TrimSpace(name), core.DBNameModeGeneral)
 }
 
 // ListDatabases mengembalikan daftar seluruh database buatan pengguna beserta jumlah tabel dan ukurannya.
@@ -151,7 +126,7 @@ func (m *MySQLManager) ListDatabases(ctx context.Context) ([]DatabaseInfo, error
     defer cancel()
 
     mysqlBin := m.mysqlExe()
-    if !fileExists(mysqlBin) {
+    if !core.FileExists(mysqlBin) {
         return nil, fmt.Errorf("binary %s tidak ditemukan", mysqlBin)
     }
     cnfPath, cleanup, err := m.writeTempDefaultsFile()
@@ -188,7 +163,7 @@ func (m *MySQLManager) createDatabase(ctx context.Context, name string, ifNotExi
     defer cancel()
 
     mysqlBin := m.mysqlExe()
-    if !fileExists(mysqlBin) {
+    if !core.FileExists(mysqlBin) {
         return fmt.Errorf("binary %s tidak ditemukan", mysqlBin)
     }
     cnfPath, cleanup, err := m.writeTempDefaultsFile()
@@ -220,7 +195,7 @@ func (m *MySQLManager) DropDatabase(ctx context.Context, name string) error {
     defer cancel()
 
     mysqlBin := m.mysqlExe()
-    if !fileExists(mysqlBin) {
+    if !core.FileExists(mysqlBin) {
         return fmt.Errorf("binary %s tidak ditemukan", mysqlBin)
     }
     cnfPath, cleanup, err := m.writeTempDefaultsFile()
@@ -234,63 +209,6 @@ func (m *MySQLManager) DropDatabase(ctx context.Context, name string) error {
     _, stderr, err := m.runCLI(runCtx, mysqlBin, args...)
     if err != nil {
         return fmt.Errorf("gagal menghapus database %q (%s): %w", name, friendlyMySQLError(stderr), err)
-    }
-    return nil
-}
-
-// ImportSQL mengalirkan file .sql langsung ke stdin mysql.exe agar impor file besar tetap hemat RAM.
-func (m *MySQLManager) ImportSQL(ctx context.Context, dbName string, sqlFilePath string) error {
-    if err := ValidateDatabaseName(dbName); err != nil {
-        return err
-    }
-
-    cleanedPath := filepath.Clean(strings.TrimSpace(sqlFilePath))
-    info, err := os.Stat(cleanedPath)
-    if err != nil {
-        return fmt.Errorf("file SQL %q tidak ditemukan: %w", sqlFilePath, err)
-    }
-    if info.IsDir() {
-        return fmt.Errorf("path %q adalah folder, bukan file .sql", sqlFilePath)
-    }
-    if !strings.EqualFold(filepath.Ext(cleanedPath), ".sql") {
-        return fmt.Errorf("format file %q tidak didukung, pilih file berakhiran .sql", filepath.Base(cleanedPath))
-    }
-
-    mysqlBin := m.mysqlExe()
-    if !fileExists(mysqlBin) {
-        return fmt.Errorf("binary mysql.exe tidak ditemukan di %s", mysqlBin)
-    }
-
-    sqlFile, err := os.Open(cleanedPath)
-    if err != nil {
-        return fmt.Errorf("gagal membuka file SQL %s: %w", cleanedPath, err)
-    }
-    defer func() {
-        _ = sqlFile.Close()
-    }()
-
-    runCtx, cancel := ensureTimeout(ctx, sqlImportTimeout)
-    defer cancel()
-
-    cnfPath, cleanup, err := m.writeTempDefaultsFile()
-    if err != nil {
-        return err
-    }
-    defer cleanup()
-
-    args := m.clientArgs(cnfPath, "--default-character-set=utf8mb4", strings.TrimSpace(dbName))
-    cmd := m.commandContext(runCtx, mysqlBin, args...)
-    cmd.SysProcAttr = &syscall.SysProcAttr{
-        HideWindow:    true,
-        CreationFlags: createNoWindowFlag,
-    }
-    cmd.Stdin = sqlFile
-
-    stderrBuf := &limitedBuffer{max: maxCapturedStderrBytes}
-    cmd.Stderr = stderrBuf
-
-    if err := cmd.Run(); err != nil {
-        return fmt.Errorf("impor SQL ke %q gagal (%s): %w", dbName, friendlyMySQLError(stderrBuf.String()), err)
     }
     return nil
 }
@@ -309,7 +227,7 @@ func (m *MySQLManager) ExportSQL(ctx context.Context, dbName string, outFilePath
     }
 
     dumpBin := m.mysqldumpExe()
-    if !fileExists(dumpBin) {
+    if !core.FileExists(dumpBin) {
         return fmt.Errorf("binary mysqldump.exe tidak ditemukan di %s", dumpBin)
     }
 
@@ -346,11 +264,11 @@ func (m *MySQLManager) ExportSQL(ctx context.Context, dbName string, outFilePath
     cmd := m.commandContext(runCtx, dumpBin, args...)
     cmd.SysProcAttr = &syscall.SysProcAttr{
         HideWindow:    true,
-        CreationFlags: createNoWindowFlag,
+        CreationFlags: core.CreateNoWindowFlag,
     }
     cmd.Stdout = outFile
 
-    stderrBuf := &limitedBuffer{max: maxCapturedStderrBytes}
+    stderrBuf := core.NewRingBuffer(maxCapturedStderrBytes)
     cmd.Stderr = stderrBuf
 
     runErr := cmd.Run()
@@ -388,11 +306,11 @@ func (m *MySQLManager) CloneDatabaseStreaming(ctx context.Context, sourceDB stri
     }
 
     mysqlBin := m.mysqlExe()
-    if !fileExists(mysqlBin) {
+    if !core.FileExists(mysqlBin) {
         return fmt.Errorf("binary mysql.exe tidak ditemukan di %s", mysqlBin)
     }
     dumpBin := m.mysqldumpExe()
-    if !fileExists(dumpBin) {
+    if !core.FileExists(dumpBin) {
         return fmt.Errorf("binary mysqldump.exe tidak ditemukan di %s", dumpBin)
     }
 
@@ -447,7 +365,7 @@ func (m *MySQLManager) CloneDatabaseStreaming(ctx context.Context, sourceDB stri
     )
     mysqlArgs := m.clientArgsForBinary(mysqlBin, cnfPath, "--default-character-set=utf8mb4", target)
 
-    dumpStderr := &limitedBuffer{max: maxCapturedStderrBytes}
+    dumpStderr := core.NewRingBuffer(maxCapturedStderrBytes)
     dumpSpec := m.resolveJobSpec(pipeCtx, dumpBin, dumpArgs)
     dumpSpec.StdoutPipe = true
     dumpSpec.Stderr = dumpStderr
@@ -461,7 +379,7 @@ func (m *MySQLManager) CloneDatabaseStreaming(ctx context.Context, sourceDB stri
         _ = dumpProc.Close()
     }()
 
-    mysqlStderr := &limitedBuffer{max: maxCapturedStderrBytes}
+    mysqlStderr := core.NewRingBuffer(maxCapturedStderrBytes)
     mysqlSpec := m.resolveJobSpec(pipeCtx, mysqlBin, mysqlArgs)
     mysqlSpec.StdinPipe = true
     mysqlSpec.Stderr = mysqlStderr
@@ -575,12 +493,12 @@ func (m *MySQLManager) inspectCloneSourceAndTarget(ctx context.Context, cnfPath 
         if strings.EqualFold(rowName, source) {
             sourceFound = true
             if len(cols) >= 2 {
-                if cs := strings.TrimSpace(cols[1]); validDBNamePattern.MatchString(cs) {
+                if cs := strings.TrimSpace(cols[1]); validSQLIdentifierPattern.MatchString(cs) {
                     charset = cs
                 }
             }
             if len(cols) >= 3 {
-                if col := strings.TrimSpace(cols[2]); validDBNamePattern.MatchString(col) {
+                if col := strings.TrimSpace(cols[2]); validSQLIdentifierPattern.MatchString(col) {
                     collation = col
                 }
             }
@@ -600,39 +518,10 @@ func joinRollbackErr(baseErr error, rbErr error) error {
     return fmt.Errorf("%w (rollback DROP DATABASE gagal: %v)", baseErr, rbErr)
 }
 
-type limitedBuffer struct {
-    mu  sync.Mutex
-    buf bytes.Buffer
-    max int
-}
-
-func (b *limitedBuffer) Write(p []byte) (int, error) {
-    if b.max <= 0 {
-        return len(p), nil
-    }
-    b.mu.Lock()
-    rem := b.max - b.buf.Len()
-    if rem > 0 {
-        if len(p) <= rem {
-            _, _ = b.buf.Write(p)
-        } else {
-            _, _ = b.buf.Write(p[:rem])
-        }
-    }
-    b.mu.Unlock()
-    return len(p), nil
-}
-
-func (b *limitedBuffer) String() string {
-    b.mu.Lock()
-    defer b.mu.Unlock()
-    return b.buf.String()
-}
-
 func (m *MySQLManager) mysqlExe() string {
     for _, name := range []string{"mysql.exe", "mariadb.exe"} {
         candidate := filepath.Join(m.cfg.MySQLBinDir, name)
-        if fileExists(candidate) {
+        if core.FileExists(candidate) {
             return candidate
         }
     }
@@ -642,7 +531,7 @@ func (m *MySQLManager) mysqlExe() string {
 func (m *MySQLManager) mysqldumpExe() string {
     for _, name := range []string{"mysqldump.exe", "mariadb-dump.exe"} {
         candidate := filepath.Join(m.cfg.MySQLBinDir, name)
-        if fileExists(candidate) {
+        if core.FileExists(candidate) {
             return candidate
         }
     }
@@ -744,18 +633,18 @@ func escapeINIValue(s string) string {
 }
 
 func (m *MySQLManager) runCLI(ctx context.Context, binary string, args ...string) (string, string, error) {
-    if !fileExists(binary) {
+    if !core.FileExists(binary) {
         return "", "", fmt.Errorf("binary %s tidak ditemukan", binary)
     }
 
     cmd := m.commandContext(ctx, binary, args...)
     cmd.SysProcAttr = &syscall.SysProcAttr{
         HideWindow:    true,
-        CreationFlags: createNoWindowFlag,
+        CreationFlags: core.CreateNoWindowFlag,
     }
 
     var stdoutBuf bytes.Buffer
-    stderrBuf := &limitedBuffer{max: maxCapturedStderrBytes}
+    stderrBuf := core.NewRingBuffer(maxCapturedStderrBytes)
     cmd.Stdout = &stdoutBuf
     cmd.Stderr = stderrBuf
 
@@ -811,9 +700,4 @@ func ensureTimeout(ctx context.Context, fallback time.Duration) (context.Context
         return ctx, func() {}
     }
     return context.WithTimeout(ctx, fallback)
-}
-
-func fileExists(path string) bool {
-    info, err := os.Stat(path)
-    return err == nil && !info.IsDir()
 }

@@ -65,7 +65,7 @@ func main() {
         SingleInstanceLock: &options.SingleInstanceLock{
             UniqueId: "havenamp-local-dev-environment-v1",
             OnSecondInstanceLaunch: func(secondInstanceData options.SecondInstanceData) {
-                app.ShowWindow()
+                app.showWindow()
             },
         },
         DragAndDrop: &options.DragAndDrop{

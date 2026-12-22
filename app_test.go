@@ -502,7 +502,7 @@ func TestAppUIReadsNonBlockingWhileOpMuHeld(t *testing.T) {
     if _, statErr := os.Stat(filepath.Join(runtimeRoot, "bin", "php", "current", "php.ini")); !os.IsNotExist(statErr) {
         t.Fatalf("GetPHPQuickConfig adalah operasi baca dan tidak boleh menulis php.ini ke disk")
     }
-    app.ShowWindow()
+    app.showWindow()
     if app.beforeClose(context.Background()) {
         t.Fatalf("beforeClose tanpa tray seharusnya mengembalikan false")
     }
@@ -545,8 +545,8 @@ func TestSecurityValidateExternalURLAndOpenFolderInExplorer(t *testing.T) {
         t.Fatalf("gagal membuka listener uji: %v", err)
     }
     defer func() { _ = ln.Close() }()
-    if err := app.FreeConflictingPort(ln.Addr().(*net.TCPAddr).Port); err == nil {
-        t.Fatalf("FreeConflictingPort seharusnya menolak mematikan PID milik HavenAMP sendiri")
+    if res := app.StopExternalPortProcess(os.Getpid(), ln.Addr().(*net.TCPAddr).Port); res.Success {
+        t.Fatalf("StopExternalPortProcess seharusnya menolak mematikan PID milik HavenAMP sendiri")
     }
 
     // Pastikan entri projects.json lawas/manipulasi dengan domain db.test ditolak saat share publik.
@@ -651,9 +651,9 @@ func TestAppV130ProjectDevToolsPHPQuickAndSafeCreate(t *testing.T) {
         t.Fatalf("CreateProject seharusnya menolak nama proyek dengan path traversal")
     }
 
-    // 4. IsRootCATrusted() tidak panic dan mengembalikan bool deterministik
-    if app.IsRootCATrusted() {
-        t.Fatalf("IsRootCATrusted seharusnya false untuk CA yang belum terpasang")
+    // 4. isRootCATrusted() tidak panic dan mengembalikan bool deterministik
+    if app.isRootCATrusted() {
+        t.Fatalf("isRootCATrusted seharusnya false untuk CA yang belum terpasang")
     }
 
     // Pastikan app.json tetap valid setelah seluruh operasi parsial
@@ -2043,59 +2043,6 @@ func TestAppClearMailpitInbox(t *testing.T) {
 	}
 }
 
-func TestAppSyncProjectMailEnv(t *testing.T) {
-	baseDir := t.TempDir()
-	runtimeRoot := filepath.Join(baseDir, "runtime")
-	app := newAppWithRuntimeRoot(runtimeRoot)
-
-	if res := app.SyncProjectMailEnv("missing-id"); res.Success {
-		t.Fatalf("SyncProjectMailEnv untuk ID tidak dikenal seharusnya gagal")
-	}
-
-	projDir := filepath.Join(baseDir, "projects", "mail-app")
-	if err := os.MkdirAll(projDir, 0o755); err != nil {
-		t.Fatalf("mkdir proj: %v", err)
-	}
-	envPath := filepath.Join(projDir, ".env")
-	initialEnv := "APP_KEY=base64:XYZ123==\nDB_DATABASE=mail_db\n# MAIL_HOST=127.0.0.1\nMAIL_PORT=2525\n"
-	if err := os.WriteFile(envPath, []byte(initialEnv), 0o644); err != nil {
-		t.Fatalf("write .env: %v", err)
-	}
-
-	addRes, err := app.AddProject(projDir, "")
-	if err != nil || addRes.Project == nil {
-		t.Fatalf("AddProject gagal: %v", err)
-	}
-
-	app.stateMu.Lock()
-	app.cfg.MailpitSMTPPort = 1029
-	app.stateMu.Unlock()
-
-	syncRes := app.SyncProjectMailEnv(addRes.Project.ID)
-	if !syncRes.Success {
-		t.Fatalf("SyncProjectMailEnv gagal: %+v", syncRes)
-	}
-	raw, err := os.ReadFile(envPath)
-	if err != nil {
-		t.Fatalf("read .env: %v", err)
-	}
-	got := string(raw)
-	for _, want := range []string{
-		"APP_KEY=base64:XYZ123==",
-		"DB_DATABASE=mail_db",
-		"MAIL_MAILER=smtp",
-		"MAIL_HOST=127.0.0.1",
-		"MAIL_PORT=1029",
-		"MAIL_USERNAME=null",
-		"MAIL_PASSWORD=null",
-		"MAIL_ENCRYPTION=null",
-	} {
-		if !strings.Contains(got, want) {
-			t.Fatalf(".env proyek tidak memuat %q:\n%s", want, got)
-		}
-	}
-}
-
 func TestAppMailpitDiagnosticsAndPortConflictsConditional(t *testing.T) {
 	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
 	app := newAppWithRuntimeRoot(runtimeRoot)
@@ -2626,7 +2573,7 @@ func TestAppSyncProjectFullEnv(t *testing.T) {
 
 	// 3. Tolak DB_DATABASE tidak aman (sistem DB atau karakter injeksi) tanpa menyentuh MySQL/.env.
 	mysqlRunning = true
-	for _, badDB := range []string{"mysql", "information_schema", "bad;drop", "has-dash"} {
+	for _, badDB := range []string{"mysql", "information_schema", "bad;drop", "bad.dot"} {
 		unsafeContent := "APP_KEY=base64:SAFE==\nDB_DATABASE=" + badDB + "\n"
 		if err := os.WriteFile(env2Path, []byte(unsafeContent), 0o644); err != nil {
 			t.Fatalf("write unsafe .env: %v", err)
@@ -2938,9 +2885,6 @@ func TestAppProxyProjectLifecycleGuardsAndRollback(t *testing.T) {
 	}
 	if res := app.SyncProjectFullEnv(proj.ID); res.Success {
 		t.Fatalf("SyncProjectFullEnv harus menolak proyek proxy: %+v", res)
-	}
-	if res := app.SyncProjectMailEnv(proj.ID); res.Success {
-		t.Fatalf("SyncProjectMailEnv harus menolak proyek proxy: %+v", res)
 	}
 	if res := app.ToggleProjectQueueWorker(proj.ID, true); res.Success {
 		t.Fatalf("ToggleProjectQueueWorker harus menolak proyek proxy: %+v", res)
