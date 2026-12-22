@@ -20,6 +20,7 @@ import {
   openMailpit,
 } from "../lib/wailsBridge";
 import type { MailpitStatus, MailpitStorageMode, NavPage } from "../types/havenamp";
+import "../styles/mailpit.css";
 
 interface MailpitViewProps {
   activeNav: NavPage;

@@ -8,7 +8,6 @@ import {
 import { formatMobileProjectTypeLabel } from "../lib/deviceHelpers";
 import { buildProjectLANUrl, hasProjectLANIPMismatch } from "../lib/lanAccessHelpers";
 import { isPhpOrLaravelProject } from "../lib/mailpitHelpers";
-import { summarizeOutputDrawer } from "../lib/outputPhpExtHelpers";
 import {
   PHP_VERSION_GLOBAL,
   formatFastCGIEndpoint,
@@ -32,107 +31,8 @@ import type {
 } from "../types/havenamp";
 import type { PHPVersionsOverview } from "../types/runtimeControl";
 import { ProjectLANBox } from "./ProjectLANBox";
-
-export function CloudflareHelpDetails() {
-  return (
-    <details className="tunnel-help">
-      <summary className="tunnel-help-summary">? Bantuan &amp; Domain Sendiri</summary>
-      <div className="tunnel-help-body">
-        <ul className="tunnel-help-list">
-          <li>
-            <strong>Cloudflare Quick Tunnel (<span className="mono">trycloudflare.com</span>):</strong>{" "}
-            Gratis tanpa akun atau token, menghasilkan URL HTTPS sementara yang berubah tiap sesi,
-            dan hanya aktif selama laptop menyala serta <span className="mono">HavenAMP</span> + Nginx
-            berjalan.
-          </li>
-          <li>
-            <strong>Jika gagal dibuka perangkat lain:</strong> Tunggu 5–15 detik propagasi DNS
-            awal, aktifkan <em>Secure DNS</em> (Cloudflare <span className="mono">1.1.1.1</span>{" "}
-            atau Google DNS) di browser penerima, atau uji lewat data seluler/tethering; bila
-            Wi-Fi memblokir Cloudflare, beralih ke provider <strong>ngrok</strong>.
-          </li>
-          <li>
-            <strong>Pakai domain sendiri (Cloudflare Zero Trust):</strong> Gunakan akun{" "}
-            <span className="mono">dash.cloudflare.com</span> paket Free + arahkan nameserver
-            domain &rarr; buka{" "}
-            <em>Zero Trust &gt; Networks &gt; Tunnels &gt; Create a tunnel</em> &rarr; jalankan{" "}
-            <code className="mono">cloudflared tunnel run --token &lt;TOKEN&gt;</code> (atau pasang
-            service) &rarr; tambah <em>Public Hostname</em> subdomain ke{" "}
-            <span className="mono">HTTP</span> <code className="mono">127.0.0.1:80</code>{" "}
-            (sesuaikan port HTTP <span className="mono">HavenAMP</span>), lalu isi{" "}
-            <strong>HTTP Host Header</strong> sesuai domain lokal proyek (mis.{" "}
-            <code className="mono">proyek.test</code>) di{" "}
-            <em>Additional application settings &gt; HTTP Settings</em>.
-          </li>
-        </ul>
-      </div>
-    </details>
-  );
-}
-
-interface ProjectOutputDrawerProps {
-  title: string;
-  rawOutput?: string;
-  fallbackError?: string;
-  refreshing: boolean;
-  onRefresh: () => void;
-  onCopy: (text: string) => void;
-  onClose: () => void;
-}
-
-function ProjectOutputDrawer({
-  title,
-  rawOutput,
-  fallbackError,
-  refreshing,
-  onRefresh,
-  onCopy,
-  onClose,
-}: ProjectOutputDrawerProps) {
-  const summary = summarizeOutputDrawer(rawOutput, fallbackError);
-  const lineLabel = `${summary.lineCount} ${summary.lineCount === 1 ? "line" : "lines"}`;
-
-  return (
-    <section className="project-output-drawer" aria-label={title}>
-      <div className="project-output-head">
-        <div className="project-output-title-group">
-          <span className="project-output-title">{title}</span>
-          <span className="pill pill-muted mono tabular project-output-count">{lineLabel}</span>
-        </div>
-        <div className="project-output-actions">
-          <button
-            type="button"
-            className="btn btn-xs btn-ghost"
-            aria-busy={refreshing}
-            onClick={onRefresh}
-          >
-            Refresh
-          </button>
-          <button
-            type="button"
-            className="btn btn-xs btn-ghost"
-            disabled={summary.isEmpty}
-            onClick={() => onCopy(summary.text)}
-          >
-            Copy
-          </button>
-          <button type="button" className="btn btn-xs btn-ghost" onClick={onClose}>
-            Close
-          </button>
-        </div>
-      </div>
-      <div className="project-output-body" tabIndex={0}>
-        {summary.isEmpty ? (
-          <div className="project-output-empty">
-            Belum ada output. Jalankan proses atau klik Refresh untuk memeriksa buffer 4 KB.
-          </div>
-        ) : (
-          <pre className="project-output-pre">{summary.text}</pre>
-        )}
-      </div>
-    </section>
-  );
-}
+import { ProjectOutputDrawer } from "./ProjectOutputDrawer";
+import { CloudflareHelpDetails } from "./ShareTunnelBar";
 
 export interface ProjectCardProps {
   project: Project;

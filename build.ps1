@@ -15,7 +15,7 @@ if (-not (Test-Path "go.mod") -or -not (Test-Path "wails.json")) {
     throw "Jalankan build.ps1 dari folder root proyek HavenAMP (tempat go.mod dan wails.json berada)."
 }
 
-foreach ($tool in @("go", "wails", "npm")) {
+foreach ($tool in @("go", "wails", "npm", "node")) {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
         throw "Perintah '$tool' tidak ditemukan di PATH. Pastikan Go, Wails CLI, dan Node.js terpasang."
     }
@@ -29,10 +29,27 @@ if ($running) {
 }
 
 if (-not $SkipTests) {
-    Write-Host "[1/4] Menjalankan seluruh pengujian Go (go test ./...)..." -ForegroundColor Cyan
-    go test ./...
+    Write-Host "[1/4] Menjalankan gerbang kualitas (go vet, go test -race, tsc, node --test)..." -ForegroundColor Cyan
+    go vet ./...
     if ($LASTEXITCODE -ne 0) {
-        throw "Pengujian go test gagal. Proses build dibatalkan."
+        throw "Pemeriksaan go vet gagal. Proses build dibatalkan."
+    }
+    go test -race -count=1 -p 4 ./...
+    if ($LASTEXITCODE -ne 0) {
+        throw "Pengujian go test -race gagal. Proses build dibatalkan."
+    }
+    Push-Location (Join-Path (Get-Location).Path "frontend")
+    try {
+        npx tsc --noEmit
+        if ($LASTEXITCODE -ne 0) {
+            throw "Pemeriksaan TypeScript (tsc --noEmit) gagal. Proses build dibatalkan."
+        }
+    } finally {
+        Pop-Location
+    }
+    node --test "frontend/tests/*.test.mjs"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Pengujian unit frontend (node --test) gagal. Proses build dibatalkan."
     }
 } else {
     Write-Host "[1/4] Melewati pengujian (-SkipTests aktif)." -ForegroundColor Yellow

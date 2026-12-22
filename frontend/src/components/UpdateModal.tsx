@@ -12,6 +12,7 @@ import type {
   UpdateProgressEvent,
 } from "../types/havenamp";
 import { HavenAMPLogo } from "./HavenAMPLogo";
+import "../styles/modals.css";
 
 interface UpdateModalProps {
   open: boolean;
@@ -125,15 +126,7 @@ function renderMarkdownBlocks(
   });
 }
 
-function isOutsideDialog(e: React.PointerEvent<HTMLDialogElement>, dialog: HTMLDialogElement): boolean {
-  const rect = dialog.getBoundingClientRect();
-  return (
-    e.clientX < rect.left ||
-    e.clientX > rect.right ||
-    e.clientY < rect.top ||
-    e.clientY > rect.bottom
-  );
-}
+import { isOutsideDialog } from "../lib/dialogHelpers";
 
 /** Modal native <dialog> untuk memeriksa rilis terbaru dan menerapkan pembaruan HavenAMP. */
 export const UpdateModal = memo(function UpdateModal({

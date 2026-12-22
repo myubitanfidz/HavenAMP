@@ -1,0 +1,294 @@
+/* Database Snapshots & Safe Restore */
+.db-snap-panel {
+  min-width: 0;
+}
+
+.db-snap-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.db-snap-progress {
+  align-items: center;
+}
+
+.db-snap-confirm {
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.db-snap-confirm-text {
+  flex: 1 1 300px;
+  min-width: 0;
+}
+
+.db-snap-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.db-snap-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: 12.5px;
+}
+
+.db-snap-section-title {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.db-snap-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.db-snap-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 72px;
+}
+
+.db-snap-row:last-child {
+  border-bottom: none;
+}
+
+.db-snap-row-meta,
+.db-snap-history-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.db-snap-history-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.db-snap-db-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.db-snap-size,
+.db-snap-time,
+.db-snap-filename {
+  font-size: 11.5px;
+}
+
+.db-snap-filename {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+
+/* Database streaming quick clone */
+.db-clone-row td {
+  background: rgba(9, 9, 11, var(--haven-panel-opacity, 1));
+  padding: 12px 14px;
+}
+
+.data-table tbody tr.db-clone-row:hover td {
+  background: rgba(9, 9, 11, var(--haven-panel-opacity, 1));
+}
+
+.db-clone-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.db-clone-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.db-clone-label {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.db-clone-input {
+  flex: 1 1 200px;
+  max-width: 300px;
+  min-width: 160px;
+}
+
+.db-clone-submit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 104px;
+  min-height: 28px;
+  transition:
+    transform 140ms var(--ease-out),
+    background-color var(--dur-fast) ease-out,
+    border-color var(--dur-fast) ease-out,
+    color var(--dur-fast) ease-out;
+}
+
+.db-clone-submit:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.db-clone-feedback {
+  min-height: 1.4em;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.db-clone-feedback.is-error {
+  color: var(--danger-text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .db-clone-submit {
+    transition:
+      background-color var(--dur-fast) ease-out,
+      border-color var(--dur-fast) ease-out,
+      color var(--dur-fast) ease-out;
+  }
+
+  .db-clone-submit:active:not(:disabled) {
+    transform: none;
+  }
+}
+
+
+/* Streaming SQL Import Progress Banner */
+.db-import-progress {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-height: 68px;
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  font-variant-numeric: tabular-nums;
+}
+
+.db-import-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+}
+
+.db-import-progress-meta {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.db-import-progress-title {
+  font-size: 13px;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.db-import-progress-file {
+  font-size: 12px;
+  color: var(--text-muted);
+  min-width: 0;
+}
+
+.db-import-progress-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-shrink: 0;
+}
+
+.db-import-progress-bytes {
+  font-size: 12px;
+  color: var(--text-muted);
+  min-width: 155px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.db-import-progress-pct {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  min-width: 40px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.db-import-progress-track {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: var(--border);
+}
+
+.db-import-progress-fill {
+  width: 100%;
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform var(--dur-fast) var(--ease-out);
+  will-change: transform;
+}
+
+.db-import-progress-fill.is-indeterminate {
+  transform: scaleX(0.35);
+  animation: db-import-indeterminate 1.2s var(--ease-out) infinite;
+}
+
+@keyframes db-import-indeterminate {
+  0% {
+    transform: translateX(-35%) scaleX(0.35);
+  }
+  100% {
+    transform: translateX(100%) scaleX(0.35);
+  }
+}
+
+
+@media (prefers-reduced-motion: reduce) {
+  .db-import-progress-fill {
+    transition: none;
+  }
+
+  .db-import-progress-fill.is-indeterminate {
+    animation: none;
+    transform: scaleX(0.35);
+  }
+}
+

@@ -22,6 +22,7 @@ import {
   stopAppLogcat,
 } from "../lib/wailsBridge";
 import type { AppLogcatSnapshot, LogcatFilter } from "../types/havenamp";
+import "../styles/modals.css";
 
 export interface AppLogcatTarget {
   serial: string;
@@ -39,18 +40,7 @@ interface AppLogcatModalProps {
 
 const POLL_INTERVAL_MS = 800;
 
-function isOutsideDialog(
-  e: ReactPointerEvent<HTMLDialogElement>,
-  dialog: HTMLDialogElement
-): boolean {
-  const rect = dialog.getBoundingClientRect();
-  return (
-    e.clientX < rect.left ||
-    e.clientX > rect.right ||
-    e.clientY < rect.top ||
-    e.clientY > rect.bottom
-  );
-}
+import { isOutsideDialog } from "../lib/dialogHelpers";
 
 function createEmptySnapshot(levelFilter: LogcatFilter): AppLogcatSnapshot {
   return {

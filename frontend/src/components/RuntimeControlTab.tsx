@@ -3,6 +3,7 @@ import type { PHPVersionsOverview } from "../types/runtimeControl";
 import { GlobalPHPVersionCard } from "./GlobalPHPVersionCard";
 import { NginxConfigCheckCard } from "./NginxConfigCheckCard";
 import { PHPExtensionsPanel } from "./PHPExtensionsPanel";
+import "../styles/settings.css";
 
 interface RuntimeControlTabProps {
   phpOverview: PHPVersionsOverview | null;

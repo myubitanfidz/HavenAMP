@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatError, havenampApi } from "../lib/wailsBridge";
 import type { DatabaseOverview, ModulesState, ZipPackageInfo } from "../types/havenamp";
+import "../styles/settings.css";
 
 interface ModulesViewProps {
   runtimeRoot?: string;

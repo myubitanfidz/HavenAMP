@@ -27,6 +27,7 @@ import {
 } from "../lib/wailsBridge";
 import type { AppearanceSettings } from "../types/appearance";
 import type { PHPVersionsOverview } from "../types/runtimeControl";
+import "../styles/settings.css";
 import type {
   AppConfig,
   HealthReport,

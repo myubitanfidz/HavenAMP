@@ -13,6 +13,8 @@ import type {
   ProjectTemplate,
   ProjectType,
 } from "../types/havenamp";
+import "../styles/modals.css";
+import "../styles/projects.css";
 
 interface NewProjectModalProps {
   open: boolean;
@@ -86,18 +88,7 @@ function joinWinPath(dir: string, leaf: string): string {
   return `${cleanDir}\\${leaf}`;
 }
 
-function isOutsideDialog(
-  e: React.PointerEvent<HTMLDialogElement>,
-  dialog: HTMLDialogElement
-): boolean {
-  const rect = dialog.getBoundingClientRect();
-  return (
-    e.clientX < rect.left ||
-    e.clientX > rect.right ||
-    e.clientY < rect.top ||
-    e.clientY > rect.bottom
-  );
-}
+import { isOutsideDialog } from "../lib/dialogHelpers";
 
 /** Native <dialog> modal for creating a PHP project or registering a local reverse-proxy vhost. */
 export function NewProjectModal({

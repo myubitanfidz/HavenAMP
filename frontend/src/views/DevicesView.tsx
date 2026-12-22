@@ -24,6 +24,7 @@ import {
   switchAndroidDeviceToWifi,
   updateMobileToolPaths,
 } from "../lib/wailsBridge";
+import "../styles/devices.css";
 import type { MobileDevice, MobileDevicesState } from "../types/havenamp";
 
 interface DevicesViewProps {

@@ -20,6 +20,7 @@ import {
   pickSQLDumpFile,
 } from "../lib/wailsBridge";
 import type { DatabaseImportStatus, DatabaseInfo, DatabaseOverview } from "../types/havenamp";
+import "../styles/database.css";
 
 interface DatabaseViewProps {
   windowVisible?: boolean;

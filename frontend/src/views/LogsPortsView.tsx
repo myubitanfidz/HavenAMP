@@ -3,6 +3,7 @@ import { StopProcessAction } from "../components/StopProcessAction";
 import { portConflictKey } from "../lib/portConflictHelpers";
 import { formatError, havenampApi, stopExternalPortProcess } from "../lib/wailsBridge";
 import type { LogSource, PortConflictInfo, PortStatus } from "../types/havenamp";
+import "../styles/logs.css";
 
 const STACK_PROCESSES = new Set([
   "nginx",

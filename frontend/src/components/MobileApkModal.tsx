@@ -13,6 +13,7 @@ import {
   pickApkFile,
 } from "../lib/wailsBridge";
 import type { MobileProjectType } from "../types/havenamp";
+import "../styles/modals.css";
 
 export interface ApkModalState {
   projectId: string;
@@ -36,18 +37,7 @@ interface MobileApkModalProps {
   onNotify: (tone: "ok" | "warn" | "err", message: string) => void;
 }
 
-function isOutsideDialog(
-  e: ReactPointerEvent<HTMLDialogElement>,
-  dialog: HTMLDialogElement
-): boolean {
-  const rect = dialog.getBoundingClientRect();
-  return (
-    e.clientX < rect.left ||
-    e.clientX > rect.right ||
-    e.clientY < rect.top ||
-    e.clientY > rect.bottom
-  );
-}
+import { isOutsideDialog } from "../lib/dialogHelpers";
 
 export function MobileApkModal({
   modal,

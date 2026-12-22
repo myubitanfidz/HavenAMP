@@ -14,6 +14,7 @@ import {
 import type { DiagnosticCheckID, DiagnosticReport, DiagnosticStatus } from "../types/diagnostics";
 import { DiagnosticCard, type DiagnosticHealFeedback } from "./DiagnosticCard";
 import { LogCleanerCard } from "./LogCleanerCard";
+import "../styles/diagnostics.css";
 
 interface DiagnosticsViewProps {
   report: DiagnosticReport | null;
