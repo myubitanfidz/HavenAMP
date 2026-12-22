@@ -246,7 +246,7 @@ func setupPHP(paths drivers.RuntimePaths, pm *core.ProcessManager, cfg config.Ap
 
     iniPath := filepath.Join(targetDir, "php.ini")
     if _, err := os.Stat(iniPath); err == nil {
-        enabledExts, extErr := sys.EnableAvailableExtensions(iniPath, targetDir, DefaultPHPExtensions)
+        enabledExts, extErr := drivers.EnableAvailablePHPExtensions(targetDir, DefaultPHPExtensions)
         if extErr != nil {
             return false, "", StepResult{
                 Key:     "php",

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -143,31 +144,7 @@ func (a *App) TogglePHPVersionExtension(phpVersion string, name string, enabled 
 		stateWord = "diaktifkan"
 	}
 
-	a.stateMu.RLock()
-	restartFn := a.restartPHPVersionFn
-	a.stateMu.RUnlock()
-
-	var restarted bool
-	var restartErr error
-	switch {
-	case restartFn != nil:
-		restarted, restartErr = restartFn(resolvedID)
-	case s.phpPools != nil && s.phpPools.RunningVersions()[resolvedID]:
-		if err := s.phpPools.StopVersion(resolvedID); err != nil {
-			restartErr = fmt.Errorf("hentikan pool PHP %s: %w", resolvedID, err)
-		} else if _, err := s.phpPools.EnsureVersionRunning(resolvedID); err != nil {
-			restartErr = fmt.Errorf("nyalakan ulang pool PHP %s: %w", resolvedID, err)
-		} else {
-			restarted = true
-		}
-	case s.php != nil && s.php.Status().Running && strings.EqualFold(filepath.Clean(s.php.ActiveDir()), filepath.Clean(phpDir)):
-		if err := s.php.Reload(); err != nil {
-			restartErr = fmt.Errorf("reload PHP %s: %w", resolvedID, err)
-		} else {
-			restarted = true
-		}
-	}
-
+	restarted, restartErr := a.restartPHPVersionIfRunning(s, resolvedID, phpDir)
 	if restartErr != nil {
 		return ActionResult{
 			Success: false,
@@ -185,4 +162,122 @@ func (a *App) TogglePHPVersionExtension(phpVersion string, name string, enabled 
 		Success: true,
 		Message: fmt.Sprintf("Ekstensi %s %s untuk PHP %s. Perubahan akan berlaku saat layanan PHP dijalankan berikutnya.", extLabel, stateWord, resolvedID),
 	}
+}
+
+// ResetPHPExtensionsToDefaultForVersion resets php.ini extensions for the target PHP version
+// to HavenAMP's canonical preset using backup/verification rollback and reports restart status.
+func (a *App) ResetPHPExtensionsToDefaultForVersion(versionID string) (drivers.PHPExtensionsResetResult, error) {
+	if a.quitting.Load() {
+		return drivers.PHPExtensionsResetResult{}, fmt.Errorf("aplikasi sedang ditutup")
+	}
+
+	unlock, ok := a.acquirePHPExtMutationLocks()
+	if !ok {
+		return drivers.PHPExtensionsResetResult{}, fmt.Errorf("operasi ekstensi PHP sedang berjalan; tunggu hingga selesai")
+	}
+	defer unlock()
+
+	if a.quitting.Load() {
+		return drivers.PHPExtensionsResetResult{}, fmt.Errorf("aplikasi sedang ditutup")
+	}
+
+	s, err := a.snapshot()
+	if err != nil {
+		return drivers.PHPExtensionsResetResult{}, err
+	}
+
+	resolvedID, phpDir, _, err := resolveInstalledPHPVersion(s, versionID)
+	if err != nil {
+		return drivers.PHPExtensionsResetResult{}, err
+	}
+	if err := drivers.ValidatePHPIniChildren(phpDir); err != nil {
+		return drivers.PHPExtensionsResetResult{}, err
+	}
+	if err := ensureTargetPHPIniReady(s, phpDir); err != nil {
+		return drivers.PHPExtensionsResetResult{}, err
+	}
+
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	res, err := drivers.ResetPHPExtensionsToDefault(ctx, phpDir, a.phpExtRunner)
+	if err != nil {
+		return drivers.PHPExtensionsResetResult{}, err
+	}
+	if res.Verified {
+		res.RestartRequired = isPHPVersionRunning(s, resolvedID, phpDir)
+	}
+	return res, nil
+}
+
+func isPHPVersionRunning(s appSnapshot, resolvedID, phpDir string) bool {
+	if s.phpPools != nil && s.phpPools.RunningVersions()[resolvedID] {
+		return true
+	}
+	return s.php != nil && s.php.Status().Running && strings.EqualFold(filepath.Clean(s.php.ActiveDir()), filepath.Clean(phpDir))
+}
+
+func (a *App) restartPHPVersionIfRunning(s appSnapshot, resolvedID, phpDir string) (bool, error) {
+	a.stateMu.RLock()
+	restartFn := a.restartPHPVersionFn
+	a.stateMu.RUnlock()
+
+	switch {
+	case restartFn != nil:
+		return restartFn(resolvedID)
+	case s.phpPools != nil && s.phpPools.RunningVersions()[resolvedID]:
+		if err := s.phpPools.StopVersion(resolvedID); err != nil {
+			return false, fmt.Errorf("hentikan pool PHP %s: %w", resolvedID, err)
+		}
+		if _, err := s.phpPools.EnsureVersionRunning(resolvedID); err != nil {
+			return false, fmt.Errorf("nyalakan ulang pool PHP %s: %w", resolvedID, err)
+		}
+		return true, nil
+	case s.php != nil && s.php.Status().Running && strings.EqualFold(filepath.Clean(s.php.ActiveDir()), filepath.Clean(phpDir)):
+		if err := s.php.Reload(); err != nil {
+			return false, fmt.Errorf("reload PHP %s: %w", resolvedID, err)
+		}
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+func (a *App) acquirePHPExtMutationLocks() (func(), bool) {
+	if !a.phpExtBusy.CompareAndSwap(false, true) {
+		return nil, false
+	}
+	a.opMu.Lock()
+	if !a.phpExtMu.TryLock() {
+		a.opMu.Unlock()
+		a.phpExtBusy.Store(false)
+		return nil, false
+	}
+	return func() {
+		a.phpExtMu.Unlock()
+		a.opMu.Unlock()
+		a.phpExtBusy.Store(false)
+	}, true
+}
+
+func ensureTargetPHPIniReady(s appSnapshot, targetDir string) error {
+	if strings.TrimSpace(targetDir) == "" {
+		if s.php != nil && s.php.IsInstalled() {
+			return s.php.InitIfNeeded()
+		}
+		return nil
+	}
+	if s.php != nil && s.php.IsInstalled() && strings.EqualFold(filepath.Clean(targetDir), filepath.Clean(s.php.ActiveDir())) {
+		return s.php.InitIfNeeded()
+	}
+	drv := drivers.NewPHPDriver(s.pm, drivers.PHPConfig{
+		Paths:      s.paths,
+		VersionDir: targetDir,
+	})
+	if drv.IsInstalled() {
+		return drv.InitIfNeeded()
+	}
+	return nil
 }

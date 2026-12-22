@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"havenamp/internal/composer"
-	"havenamp/internal/sys"
+	"havenamp/internal/drivers"
 	"havenamp/internal/vhost"
 )
 
@@ -470,18 +470,18 @@ func TestCreateLaravelFlowAndCleanup(t *testing.T) {
 		}
 
 		// Check php.ini extensions enabled.
-		extStatus, err := sys.ParsePHPExtensions(deps.PHPIniPath, deps.PHPDir)
+		report, err := drivers.InspectPHPExtensions(deps.PHPDir)
 		if err != nil {
-			t.Fatalf("ParsePHPExtensions: %v", err)
+			t.Fatalf("InspectPHPExtensions: %v", err)
 		}
 		enabledCount := 0
-		for _, st := range extStatus {
+		for _, st := range report.Extensions {
 			if st.Enabled {
 				enabledCount++
 			}
 		}
 		if enabledCount != 6 {
-			t.Fatalf("expected all 6 Laravel extensions enabled, got %d (%+v)", enabledCount, extStatus)
+			t.Fatalf("expected all 6 Laravel extensions enabled, got %d (%+v)", enabledCount, report.Extensions)
 		}
 
 		// Check .env patched.

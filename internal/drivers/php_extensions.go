@@ -3,25 +3,50 @@
 package drivers
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
+	"time"
 
 	"havenamp/internal/core"
 )
 
 const (
-	maxPHPIniBytes       = 4 * 1024 * 1024
-	extraExtDescription  = "Ekstensi tambahan terdeteksi di ext/"
-	phpIniDirectiveExt   = "extension"
-	phpIniDirectiveZend  = "zend_extension"
+	maxPHPIniBytes          = 4 * 1024 * 1024
+	extraExtDescription     = "Ekstensi tambahan terdeteksi di ext/"
+	phpIniDirectiveExt      = "extension"
+	phpIniDirectiveZend     = "zend_extension"
+	defaultPHPVerifyTimeout = 5 * time.Second
 )
 
-var phpExtNamePattern = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
+var (
+	phpExtNamePattern         = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
+	activeExtDirPattern       = regexp.MustCompile(`(?i)^\s*extension_dir\s*=\s*\S+`)
+	commentedWinExtDirPattern = regexp.MustCompile(`(?i)^(\s*);(\s*extension_dir\s*=\s*"?ext"?\s*)$`)
+
+	// DefaultPHPExtensionsPreset defines HavenAMP's standard extension set for Reset to Default.
+	DefaultPHPExtensionsPreset = []string{"curl", "fileinfo", "gd", "intl", "mbstring", "mysqli", "openssl", "pdo_mysql", "zip"}
+)
+
+// PHPCommandRunner runs a php.exe command inside workDir and returns trimmed combined output.
+type PHPCommandRunner func(ctx context.Context, workDir, binary string, args ...string) (string, error)
+
+// PHPExtensionsResetResult reports the outcome of resetting php.ini extensions to HavenAMP defaults.
+type PHPExtensionsResetResult struct {
+	EnabledExtensions  []string `json:"enabledExtensions"`
+	DisabledExtensions []string `json:"disabledExtensions"`
+	Verified           bool     `json:"verified"`
+	RestartRequired    bool     `json:"restartRequired"`
+	Message            string   `json:"message"`
+}
 
 // PHPExtensionItem describes one curated or ext/-detected PHP extension and its php.ini state.
 type PHPExtensionItem struct {
@@ -264,18 +289,426 @@ func SetPHPExtensionEnabled(phpDir string, name string, enabled bool) error {
 		insertToken = actualDLL
 	}
 
-	changed := mutatePHPExtEntries(&entries, extName, insertToken, enabled, wantZend, directive, dominantEOL)
+	changed := false
+	if enabled {
+		changed = uncommentWinExtDirEntries(&entries)
+	}
+	if mutatePHPExtEntries(&entries, extName, insertToken, enabled, wantZend, directive, dominantEOL) {
+		changed = true
+	}
 	if !changed {
 		return nil
 	}
 
+	return writeFileAtomic(iniPath, joinIniEntries(entries, len(rawIni)+len(directive)+len(insertToken)+8))
+}
+
+// EnableAvailablePHPExtensions enables each requested extension whose DLL exists in ext/
+// in a single atomic php.ini write while preserving comments and EOL.
+func EnableAvailablePHPExtensions(phpDir string, names []string) ([]string, error) {
+	cleanDir, err := ValidatePHPDir(phpDir)
+	if err != nil {
+		return nil, err
+	}
+	iniPath, err := validatePHPChild(cleanDir, "php.ini", false)
+	if err != nil {
+		return nil, err
+	}
+	var dllFiles map[string]string
+	extDir, extErr := validatePHPChild(cleanDir, "ext", true)
+	if extErr != nil {
+		if !errors.Is(extErr, os.ErrNotExist) {
+			return nil, extErr
+		}
+		dllFiles = map[string]string{}
+	} else {
+		dllFiles, err = scanPHPExtDLLs(extDir)
+		if err != nil {
+			return nil, err
+		}
+	}
+	rawIni, err := readVerifiedRegularFile(iniPath)
+	if err != nil {
+		return nil, err
+	}
+
+	entries, dominantEOL := splitIniEntriesPreserveEOL(string(rawIni))
+	changed := ensurePHPExtDirEntries(&entries, dominantEOL)
+	enabledList := make([]string, 0, len(names))
+
+	for _, name := range names {
+		extName := strings.ToLower(strings.TrimSpace(name))
+		if _, ok := dllFiles[extName]; !ok {
+			continue
+		}
+		if !IsValidPHPExtensionName(extName) {
+			return enabledList, fmt.Errorf("nama ekstensi PHP %q tidak valid", name)
+		}
+		spec, isCurated := curatedPHPExtensionMap[extName]
+		wantZend := (isCurated && spec.zend) || isImplicitZendExt(extName)
+		directive := phpIniDirectiveExt
+		if wantZend {
+			directive = phpIniDirectiveZend
+		}
+		insertToken := extName
+		if actualDLL := dllFiles[extName]; !strings.HasPrefix(strings.ToLower(actualDLL), "php_") {
+			insertToken = actualDLL
+		}
+		if mutatePHPExtEntries(&entries, extName, insertToken, true, wantZend, directive, dominantEOL) {
+			changed = true
+		}
+		enabledList = append(enabledList, extName)
+	}
+
+	if !changed {
+		return enabledList, nil
+	}
+	if err := writeFileAtomic(iniPath, joinIniEntries(entries, len(rawIni)+len(names)*24)); err != nil {
+		return enabledList, fmt.Errorf("gagal menyimpan ekstensi php.ini: %w", err)
+	}
+	return enabledList, nil
+}
+
+// ResetPHPExtensionsToDefault resets extension=/zend_extension= lines in php.ini to HavenAMP's
+// available DefaultPHPExtensionsPreset with atomic backup and `php -m` verification rollback.
+func ResetPHPExtensionsToDefault(ctx context.Context, phpDir string, runner PHPCommandRunner) (PHPExtensionsResetResult, error) {
+	cleanDir, err := ValidatePHPDir(phpDir)
+	if err != nil {
+		return PHPExtensionsResetResult{}, err
+	}
+	extDir, err := validatePHPChild(cleanDir, "ext", true)
+	if err != nil {
+		return PHPExtensionsResetResult{}, err
+	}
+	iniPath, err := validatePHPChild(cleanDir, "php.ini", false)
+	if err != nil {
+		return PHPExtensionsResetResult{}, err
+	}
+	dllFiles, err := scanPHPExtDLLs(extDir)
+	if err != nil {
+		return PHPExtensionsResetResult{}, err
+	}
+	rawIni, err := readVerifiedRegularFile(iniPath)
+	if err != nil {
+		return PHPExtensionsResetResult{}, err
+	}
+
+	presetSet := make(map[string]struct{}, len(DefaultPHPExtensionsPreset))
+	targetEnabled := make([]string, 0, len(DefaultPHPExtensionsPreset))
+	for _, preset := range DefaultPHPExtensionsPreset {
+		presetSet[preset] = struct{}{}
+		if _, ok := dllFiles[preset]; ok {
+			targetEnabled = append(targetEnabled, preset)
+		}
+	}
+	sort.Strings(targetEnabled)
+
+	entries, dominantEOL := splitIniEntriesPreserveEOL(string(rawIni))
+	activeBefore := collectActiveExtNames(entries)
+
+	disabledList := make([]string, 0)
+	for extName := range activeBefore {
+		if _, inPreset := presetSet[extName]; !inPreset {
+			disabledList = append(disabledList, extName)
+		}
+	}
+	sort.Strings(disabledList)
+
+	changed := ensurePHPExtDirEntries(&entries, dominantEOL)
+	for _, extName := range disabledList {
+		spec, isCurated := curatedPHPExtensionMap[extName]
+		wantZend := (isCurated && spec.zend) || isImplicitZendExt(extName)
+		directive := phpIniDirectiveExt
+		if wantZend {
+			directive = phpIniDirectiveZend
+		}
+		if mutatePHPExtEntries(&entries, extName, extName, false, wantZend, directive, dominantEOL) {
+			changed = true
+		}
+	}
+	for _, extName := range targetEnabled {
+		spec, isCurated := curatedPHPExtensionMap[extName]
+		wantZend := (isCurated && spec.zend) || isImplicitZendExt(extName)
+		directive := phpIniDirectiveExt
+		if wantZend {
+			directive = phpIniDirectiveZend
+		}
+		insertToken := extName
+		if actualDLL, ok := dllFiles[extName]; ok && !strings.HasPrefix(strings.ToLower(actualDLL), "php_") {
+			insertToken = actualDLL
+		}
+		if mutatePHPExtEntries(&entries, extName, insertToken, true, wantZend, directive, dominantEOL) {
+			changed = true
+		}
+	}
+
+	verifyTarget := func(loaded map[string]bool) error {
+		for _, extName := range targetEnabled {
+			if !loaded[extName] {
+				return fmt.Errorf("modul default %s tidak termuat pada keluaran php -m", extName)
+			}
+		}
+		for _, extName := range disabledList {
+			if loaded[extName] {
+				return fmt.Errorf("modul non-default %s masih termuat pada keluaran php -m", extName)
+			}
+		}
+		return nil
+	}
+
+	phpExe := filepath.Join(cleanDir, "php.exe")
+	canVerify := runner != nil || isRunnableWindowsBinary(phpExe)
+
+	if changed {
+		nextBytes := joinIniEntries(entries, len(rawIni)+len(targetEnabled)*24)
+		if canVerify {
+			bakPath := iniPath + ".bak"
+			if err := writeFileAtomic(bakPath, rawIni); err != nil {
+				return PHPExtensionsResetResult{}, fmt.Errorf("gagal membuat cadangan php.ini.bak: %w", err)
+			}
+			if err := writeFileAtomic(iniPath, nextBytes); err != nil {
+				_ = os.Remove(bakPath)
+				return PHPExtensionsResetResult{}, fmt.Errorf("gagal menulis pembaruan atomik php.ini: %w", err)
+			}
+			if reason := verifyPHPModules(ctx, phpExe, iniPath, runner, verifyTarget); reason != "" {
+				if rbErr := restorePHPIniFromBackup(bakPath, iniPath, rawIni); rbErr != nil {
+					return PHPExtensionsResetResult{}, fmt.Errorf("verifikasi php -m gagal (%s) dan rollback gagal: %w", reason, rbErr)
+				}
+				return PHPExtensionsResetResult{
+					EnabledExtensions:  []string{},
+					DisabledExtensions: []string{},
+					Verified:           false,
+					Message:            fmt.Sprintf("Verifikasi php -m gagal saat reset; php.ini dipulihkan otomatis: %s", reason),
+				}, nil
+			}
+			_ = os.Remove(bakPath)
+		} else {
+			if err := writeFileAtomic(iniPath, nextBytes); err != nil {
+				return PHPExtensionsResetResult{}, fmt.Errorf("gagal menulis pembaruan atomik php.ini: %w", err)
+			}
+		}
+	} else if canVerify {
+		if reason := verifyPHPModules(ctx, phpExe, iniPath, runner, verifyTarget); reason != "" {
+			return PHPExtensionsResetResult{
+				EnabledExtensions:  []string{},
+				DisabledExtensions: []string{},
+				Verified:           false,
+				Message:            fmt.Sprintf("Verifikasi php -m gagal saat reset: %s", reason),
+			}, nil
+		}
+	}
+
+	return PHPExtensionsResetResult{
+		EnabledExtensions:  targetEnabled,
+		DisabledExtensions: disabledList,
+		Verified:           true,
+		Message:            fmt.Sprintf("Ekstensi php.ini dikembalikan ke default (%d aktif, %d dinonaktifkan).", len(targetEnabled), len(disabledList)),
+	}, nil
+}
+
+func joinIniEntries(entries []iniEntry, capacity int) []byte {
 	var b strings.Builder
-	b.Grow(len(rawIni) + len(directive) + len(insertToken) + 8)
+	b.Grow(capacity)
 	for _, e := range entries {
 		b.WriteString(e.text)
 		b.WriteString(e.eol)
 	}
-	return writeFileAtomic(iniPath, []byte(b.String()))
+	return []byte(b.String())
+}
+
+func uncommentWinExtDirEntries(entries *[]iniEntry) bool {
+	s := *entries
+	inScoped := false
+	for _, e := range s {
+		trimmed := strings.TrimSpace(e.text)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			inner := strings.ToLower(strings.TrimSpace(trimmed[1 : len(trimmed)-1]))
+			inScoped = strings.HasPrefix(inner, "path=") || strings.HasPrefix(inner, "host=")
+			continue
+		}
+		if !inScoped && activeExtDirPattern.MatchString(e.text) {
+			return false
+		}
+	}
+	inScoped = false
+	for i := range s {
+		trimmed := strings.TrimSpace(s[i].text)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			inner := strings.ToLower(strings.TrimSpace(trimmed[1 : len(trimmed)-1]))
+			inScoped = strings.HasPrefix(inner, "path=") || strings.HasPrefix(inner, "host=")
+			continue
+		}
+		if !inScoped {
+			if match := commentedWinExtDirPattern.FindStringSubmatch(s[i].text); match != nil {
+				s[i].text = match[1] + strings.TrimLeft(match[2], " \t")
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func ensurePHPExtDirEntries(entries *[]iniEntry, dominantEOL string) bool {
+	s := *entries
+	phpSectionIdx := -1
+	inScoped := false
+	for i, e := range s {
+		trimmed := strings.TrimSpace(e.text)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			inner := strings.ToLower(strings.TrimSpace(trimmed[1 : len(trimmed)-1]))
+			if inner == "php" && phpSectionIdx == -1 {
+				phpSectionIdx = i
+			}
+			inScoped = strings.HasPrefix(inner, "path=") || strings.HasPrefix(inner, "host=")
+			continue
+		}
+		if !inScoped && activeExtDirPattern.MatchString(e.text) {
+			return false
+		}
+	}
+	if uncommentWinExtDirEntries(entries) {
+		return true
+	}
+	s = *entries
+	newEntry := iniEntry{text: `extension_dir = "ext"`, eol: dominantEOL}
+	insertAt := len(s)
+	if phpSectionIdx >= 0 {
+		insertAt = phpSectionIdx + 1
+	} else if insertAt > 0 && s[insertAt-1].eol == "" {
+		s[insertAt-1].eol = dominantEOL
+	}
+	updated := make([]iniEntry, 0, len(s)+1)
+	updated = append(updated, s[:insertAt]...)
+	updated = append(updated, newEntry)
+	updated = append(updated, s[insertAt:]...)
+	*entries = updated
+	return true
+}
+
+func collectActiveExtNames(entries []iniEntry) map[string]bool {
+	active := make(map[string]bool)
+	inScoped := false
+	for _, e := range entries {
+		trimmed := strings.TrimSpace(e.text)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			inner := strings.ToLower(strings.TrimSpace(trimmed[1 : len(trimmed)-1]))
+			inScoped = strings.HasPrefix(inner, "path=") || strings.HasPrefix(inner, "host=")
+			continue
+		}
+		if inScoped {
+			continue
+		}
+		dir, ok := parsePHPExtDirectiveLine(e.text)
+		if ok && !dir.commented {
+			active[dir.extName] = true
+		}
+	}
+	return active
+}
+
+func isRunnableWindowsBinary(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || info.IsDir() || info.Size() < 64 {
+		return false
+	}
+	var magic [2]byte
+	if _, err := io.ReadFull(f, magic[:]); err != nil {
+		return false
+	}
+	return magic[0] == 'M' && magic[1] == 'Z'
+}
+
+func verifyPHPModules(ctx context.Context, phpExe, iniPath string, runner PHPCommandRunner, checkLoaded func(map[string]bool) error) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithTimeout(ctx, defaultPHPVerifyTimeout)
+	defer cancel()
+
+	if runner == nil {
+		runner = func(c context.Context, workDir, binary string, args ...string) (string, error) {
+			cmd := exec.CommandContext(c, binary, args...)
+			cmd.SysProcAttr = &syscall.SysProcAttr{
+				HideWindow:    true,
+				CreationFlags: core.CreateNoWindowFlag,
+			}
+			if workDir != "" {
+				cmd.Dir = workDir
+			}
+			out, err := cmd.CombinedOutput()
+			return strings.TrimSpace(string(out)), err
+		}
+	}
+
+	out, err := runner(runCtx, filepath.Dir(phpExe), phpExe, "-c", iniPath, "-m")
+	lowerOut := strings.ToLower(out)
+	if strings.Contains(lowerOut, "php startup: unable to load dynamic library") {
+		return firstNonEmptyLine(out)
+	}
+	if err != nil {
+		if out != "" {
+			return firstNonEmptyLine(out)
+		}
+		return err.Error()
+	}
+	if checkLoaded != nil {
+		if checkErr := checkLoaded(parseLoadedPHPModules(out)); checkErr != nil {
+			return checkErr.Error()
+		}
+	}
+	return ""
+}
+
+func parseLoadedPHPModules(output string) map[string]bool {
+	loaded := make(map[string]bool)
+	for _, rawLine := range strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "[") {
+			continue
+		}
+		lower := strings.ToLower(line)
+		if strings.HasPrefix(lower, "warning:") || strings.HasPrefix(lower, "php warning:") || strings.HasPrefix(lower, "php startup:") {
+			continue
+		}
+		if lower == "zend opcache" {
+			loaded["opcache"] = true
+			continue
+		}
+		if IsValidPHPExtensionName(lower) {
+			loaded[lower] = true
+		}
+	}
+	return loaded
+}
+
+func firstNonEmptyLine(output string) string {
+	for _, line := range strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func restorePHPIniFromBackup(bakPath, iniPath string, fallbackOrig []byte) error {
+	if rawBak, err := os.ReadFile(bakPath); err == nil {
+		if err := writeFileAtomic(iniPath, rawBak); err != nil {
+			return err
+		}
+		_ = os.Remove(bakPath)
+		return nil
+	}
+	if err := writeFileAtomic(iniPath, fallbackOrig); err != nil {
+		return err
+	}
+	_ = os.Remove(bakPath)
+	return nil
 }
 
 type iniEntry struct {

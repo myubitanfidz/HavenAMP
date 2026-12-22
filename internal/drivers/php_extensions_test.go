@@ -3,10 +3,12 @@
 package drivers
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func setupFakePHPDir(t *testing.T, dlls []string, iniContent string) string {
@@ -296,4 +298,77 @@ func TestPHPExtensionsRejectSymlinks(t *testing.T) {
 	if _, err := InspectPHPExtensions(symExtPHP); err == nil {
 		t.Fatal("expected symlink ext dir rejected")
 	}
+}
+
+func TestEnableAvailablePHPExtensionsIdempotent(t *testing.T) {
+	ini := "[PHP]\r\n;extension_dir = \"ext\"\r\n;extension=curl\r\n;extension=mbstring\r\n;extension=imagick\r\n"
+	phpDir := setupFakePHPDir(t, []string{"php_curl.dll", "php_mbstring.dll", "php_pdo_mysql.dll"}, ini)
+	iniPath := filepath.Join(phpDir, "php.ini")
+
+	enabled, err := EnableAvailablePHPExtensions(phpDir, []string{"curl", "mbstring", "pdo_mysql", "imagick"})
+	if err != nil {
+		t.Fatalf("EnableAvailablePHPExtensions: %v", err)
+	}
+	if strings.Join(enabled, ",") != "curl,mbstring,pdo_mysql" {
+		t.Fatalf("enabled = %v, want [curl mbstring pdo_mysql]", enabled)
+	}
+	raw, err := os.ReadFile(iniPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`extension_dir = "ext"`, "extension=curl", "extension=mbstring", "extension=pdo_mysql", ";extension=imagick"} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("missing %q in %q", want, string(raw))
+		}
+	}
+
+	before, _ := os.Stat(iniPath)
+	time.Sleep(25 * time.Millisecond)
+	if _, err := EnableAvailablePHPExtensions(phpDir, []string{"curl", "mbstring", "pdo_mysql", "imagick"}); err != nil {
+		t.Fatalf("second EnableAvailablePHPExtensions: %v", err)
+	}
+	after, _ := os.Stat(iniPath)
+	if !after.ModTime().Equal(before.ModTime()) {
+		t.Fatal("php.ini should not be rewritten when unchanged")
+	}
+}
+
+func TestResetPHPExtensionsToDefaultAndRollback(t *testing.T) {
+	origIni := "[PHP]\n;extension_dir = \"ext\"\nextension=curl\nextension=redis\n;extension=gd\n"
+	phpDir := setupFakePHPDir(t, []string{"php_curl.dll", "php_gd.dll", "php_redis.dll"}, origIni)
+	iniPath := filepath.Join(phpDir, "php.ini")
+
+	// Rollback when php -m fails to load target extension.
+	rbRes, err := ResetPHPExtensionsToDefault(context.Background(), phpDir, func(ctx context.Context, workDir, binary string, args ...string) (string, error) {
+		return "PHP Startup: Unable to load dynamic library 'gd'", nil
+	})
+	if err != nil {
+		t.Fatalf("rollback ResetPHPExtensionsToDefault returned unexpected err: %v", err)
+	}
+	if rbRes.Verified {
+		t.Fatalf("expected Verified=false on verification failure, got %+v", rbRes)
+	}
+	afterRB, _ := os.ReadFile(iniPath)
+	if string(afterRB) != origIni {
+		t.Fatalf("php.ini not rolled back:\ngot:  %q\nwant: %q", string(afterRB), origIni)
+	}
+	assertNoTmpFiles(t, phpDir)
+
+	// Success enables available defaults (curl, gd) and disables non-default (redis).
+	okRes, err := ResetPHPExtensionsToDefault(context.Background(), phpDir, func(ctx context.Context, workDir, binary string, args ...string) (string, error) {
+		return "[PHP Modules]\ncurl\ngd\n[Zend Modules]\n", nil
+	})
+	if err != nil || !okRes.Verified {
+		t.Fatalf("ResetPHPExtensionsToDefault failed: res=%+v err=%v", okRes, err)
+	}
+	if strings.Join(okRes.EnabledExtensions, ",") != "curl,gd" || strings.Join(okRes.DisabledExtensions, ",") != "redis" {
+		t.Fatalf("unexpected reset diff: %+v", okRes)
+	}
+	afterOK, _ := os.ReadFile(iniPath)
+	for _, want := range []string{`extension_dir = "ext"`, "extension=curl", "extension=gd", ";extension=redis"} {
+		if !strings.Contains(string(afterOK), want) {
+			t.Fatalf("missing %q in %q", want, string(afterOK))
+		}
+	}
+	assertNoTmpFiles(t, phpDir)
 }

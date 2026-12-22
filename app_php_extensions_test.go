@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -104,5 +105,45 @@ func TestAppPHPExtensionsLifecycleAndGuards(t *testing.T) {
 	app.quitting.Store(true)
 	if resQuit := app.TogglePHPVersionExtension("php-8.3", "gd", true); resQuit.Success {
 		t.Fatalf("expected quitting guard rejection, got %+v", resQuit)
+	}
+	if _, err := app.ResetPHPExtensionsToDefaultForVersion("php-8.3"); err == nil {
+		t.Fatalf("expected quitting guard rejection for ResetPHPExtensionsToDefaultForVersion")
+	}
+}
+
+func TestAppResetPHPExtensionsAndTryLock(t *testing.T) {
+	app, php83Dir := setupAppWithPHPVersions(t)
+	if err := os.WriteFile(filepath.Join(php83Dir, "ext", "php_curl.dll"), []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(php83Dir, "ext", "php_redis.dll"), []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(php83Dir, "php.ini"), []byte("[PHP]\nextension=redis\n;extension=gd\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	app.phpExtRunner = func(ctx context.Context, workDir, binary string, args ...string) (string, error) {
+		return "[PHP Modules]\ncurl\ngd\n", nil
+	}
+
+	// Verify TryLock blocks both ResetPHPExtensionsToDefaultForVersion and TogglePHPExtension.
+	app.phpExtMu.Lock()
+	if _, err := app.ResetPHPExtensionsToDefaultForVersion("php-8.3"); err == nil || !strings.Contains(err.Error(), "sedang berjalan") {
+		app.phpExtMu.Unlock()
+		t.Fatalf("expected TryLock error on ResetPHPExtensionsToDefaultForVersion, got %v", err)
+	}
+	if err := app.TogglePHPExtension("gd", true); err == nil || !strings.Contains(err.Error(), "sedang berjalan") {
+		app.phpExtMu.Unlock()
+		t.Fatalf("expected TryLock error on TogglePHPExtension, got %v", err)
+	}
+	app.phpExtMu.Unlock()
+
+	res, err := app.ResetPHPExtensionsToDefaultForVersion("php-8.3")
+	if err != nil || !res.Verified {
+		t.Fatalf("ResetPHPExtensionsToDefaultForVersion failed: res=%+v err=%v", res, err)
+	}
+	if strings.Join(res.EnabledExtensions, ",") != "curl,gd" || strings.Join(res.DisabledExtensions, ",") != "redis" {
+		t.Fatalf("unexpected reset result: %+v", res)
 	}
 }

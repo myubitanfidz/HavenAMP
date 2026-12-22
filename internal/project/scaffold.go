@@ -18,18 +18,14 @@ import (
 
 	"havenamp/internal/composer"
 	"havenamp/internal/core"
-	"havenamp/internal/sys"
+	"havenamp/internal/drivers"
 	"havenamp/internal/vhost"
 )
 
-const (
-	createNoWindowFlag uint32 = 0x08000000
-	maxScannerToken           = 256 * 1024
-)
+const maxScannerToken = 256 * 1024
 
 var (
 	validProjectNamePattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
-	validDBNamePattern      = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 
 	windowsReservedNames = map[string]struct{}{
 		"con": {}, "prn": {}, "aux": {}, "nul": {},
@@ -37,13 +33,6 @@ var (
 		"com6": {}, "com7": {}, "com8": {}, "com9": {},
 		"lpt1": {}, "lpt2": {}, "lpt3": {}, "lpt4": {}, "lpt5": {},
 		"lpt6": {}, "lpt7": {}, "lpt8": {}, "lpt9": {},
-	}
-
-	systemDatabases = map[string]struct{}{
-		"information_schema": {},
-		"mysql":              {},
-		"performance_schema": {},
-		"sys":                {},
 	}
 
 	laravelRequiredExtensions = []string{
@@ -125,14 +114,8 @@ func ValidateProjectName(name string) (string, error) {
 // ValidateDBName validates a MySQL database name and rejects protected system schemas.
 func ValidateDBName(name string) (string, error) {
 	trimmed := strings.TrimSpace(name)
-	if trimmed == "" {
-		return "", errors.New("nama database tidak boleh kosong")
-	}
-	if !validDBNamePattern.MatchString(trimmed) {
-		return "", fmt.Errorf("nama database %q hanya boleh berisi huruf kecil, angka, dan underscore (_), maksimal 64 karakter", name)
-	}
-	if _, sysDB := systemDatabases[trimmed]; sysDB {
-		return "", fmt.Errorf("nama database sistem %q tidak boleh digunakan", trimmed)
+	if err := core.ValidateDatabaseName(trimmed, core.DBNameModeStrictSlug); err != nil {
+		return "", err
 	}
 	return trimmed, nil
 }
@@ -370,7 +353,7 @@ func scaffoldLaravelProject(ctx context.Context, targetDir string, deps Dependen
 		Percent: 10,
 	})
 
-	enabled, err := sys.EnableAvailableExtensions(deps.PHPIniPath, deps.PHPDir, laravelRequiredExtensions)
+	enabled, err := drivers.EnableAvailablePHPExtensions(deps.PHPDir, laravelRequiredExtensions)
 	if err != nil {
 		return fmt.Errorf("gagal menyiapkan ekstensi PHP Laravel: %w", err)
 	}
@@ -489,7 +472,7 @@ func runStreamingCommand(ctx context.Context, exePath string, args []string, wor
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
-		CreationFlags: createNoWindowFlag,
+		CreationFlags: core.CreateNoWindowFlag,
 	}
 	cmd.Env = buildCommandEnv(deps.PHPDir, deps.MySQLBinDir, deps.ComposerDir)
 	cmd.Cancel = func() error {

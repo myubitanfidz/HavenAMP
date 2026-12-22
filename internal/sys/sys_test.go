@@ -6,10 +6,10 @@ import (
     "errors"
     "os"
     "path/filepath"
-    "reflect"
     "strings"
     "testing"
-    "time"
+
+    "havenamp/internal/core"
 )
 
 func TestMergePathEntriesPreservesUserPathsAndPrunesManaged(t *testing.T) {
@@ -89,7 +89,7 @@ func TestPHPVersionDiscoveryAndJunctionSwitch(t *testing.T) {
         t.Fatalf("SwitchPHPVersion ke php-8.3 gagal: %v", err)
     }
 
-    if !fileExists(filepath.Join(php82, "marker.txt")) {
+    if !core.FileExists(filepath.Join(php82, "marker.txt")) {
         t.Fatalf("file di dalam target php-8.2 ikut terhapus saat junction diganti")
     }
 
@@ -105,88 +105,6 @@ func TestPHPVersionDiscoveryAndJunctionSwitch(t *testing.T) {
     }
     if versions[1].Name != "php-8.2" || versions[1].Active {
         t.Fatalf("php-8.2 seharusnya berstatus tidak aktif: %+v", versions)
-    }
-}
-
-func TestPHPIniParseAndToggleExtensions(t *testing.T) {
-    phpDir := t.TempDir()
-    extDir := filepath.Join(phpDir, "ext")
-    if err := os.MkdirAll(extDir, 0o755); err != nil {
-        t.Fatalf("gagal membuat folder ext: %v", err)
-    }
-    for _, dll := range []string{"php_pdo_mysql.dll", "php_openssl.dll", "php_intl.dll"} {
-        if err := os.WriteFile(filepath.Join(extDir, dll), []byte("dll"), 0o644); err != nil {
-            t.Fatalf("gagal membuat stub %s: %v", dll, err)
-        }
-    }
-
-    iniPath := filepath.Join(phpDir, "php.ini")
-    sampleIni := strings.Join([]string{
-        "[PHP]",
-        "; Directory in which the loadable extensions reside.",
-        ";extension_dir = \"./\"",
-        "; On windows:",
-        ";extension_dir = \"ext\"",
-        "",
-        ";extension=curl",
-        "extension=openssl",
-        ";extension=pdo_mysql",
-        ";extension=msql.so",
-        ";zend_extension=opcache",
-    }, "\r\n") + "\r\n"
-
-    if err := os.WriteFile(iniPath, []byte(sampleIni), 0o644); err != nil {
-        t.Fatalf("gagal menulis php.ini uji: %v", err)
-    }
-
-    if err := SetPHPExtension(iniPath, "pdo_mysql", true); err != nil {
-        t.Fatalf("gagal mengaktifkan pdo_mysql: %v", err)
-    }
-    if err := SetPHPExtension(iniPath, "openssl", false); err != nil {
-        t.Fatalf("gagal menonaktifkan openssl: %v", err)
-    }
-    if err := SetPHPExtension(iniPath, "intl", true); err != nil {
-        t.Fatalf("gagal menambah ekstensi intl: %v", err)
-    }
-
-    updatedRaw, err := os.ReadFile(iniPath)
-    if err != nil {
-        t.Fatalf("gagal membaca ulang php.ini: %v", err)
-    }
-    updated := string(updatedRaw)
-
-    for _, mustExist := range []string{
-        `extension_dir = "ext"`,
-        "extension=pdo_mysql",
-        ";extension=openssl",
-        "extension=intl",
-    } {
-        if !strings.Contains(updated, mustExist) {
-            t.Fatalf("php.ini tidak memuat %q:\n%s", mustExist, updated)
-        }
-    }
-
-    parsed, err := ParsePHPExtensions(iniPath, phpDir)
-    if err != nil {
-        t.Fatalf("ParsePHPExtensions gagal: %v", err)
-    }
-
-    statusByName := make(map[string]PHPExtension)
-    for _, ext := range parsed {
-        statusByName[ext.Name] = ext
-    }
-
-    if !statusByName["pdo_mysql"].Enabled || !statusByName["pdo_mysql"].Available {
-        t.Fatalf("pdo_mysql seharusnya Enabled dan Available: %+v", statusByName["pdo_mysql"])
-    }
-    if statusByName["openssl"].Enabled {
-        t.Fatalf("openssl seharusnya tidak aktif setelah dimatikan: %+v", statusByName["openssl"])
-    }
-    if !statusByName["intl"].Enabled || !statusByName["intl"].Available {
-        t.Fatalf("intl seharusnya Enabled dan Available: %+v", statusByName["intl"])
-    }
-    if _, hasUnixSo := statusByName["msql"]; hasUnixSo {
-        t.Fatalf("contoh Unix msql.so seharusnya diabaikan di Windows")
     }
 }
 
@@ -254,81 +172,6 @@ func TestEnsurePHPDevDefaultsTunesDefaultsAndPreservesCustomAndOpcacheBlock(t *t
     afterCustom, _ := os.ReadFile(iniPath)
     if !strings.Contains(string(afterCustom), "upload_max_filesize = 256M") {
         t.Fatalf("nilai kustom upload_max_filesize hilang:\n%s", string(afterCustom))
-    }
-}
-
-func TestEnableAvailableExtensionsBatchWritePreservesCustomBlocks(t *testing.T) {
-    phpDir := t.TempDir()
-    extDir := filepath.Join(phpDir, "ext")
-    if err := os.MkdirAll(extDir, 0o755); err != nil {
-        t.Fatalf("gagal membuat folder ext: %v", err)
-    }
-    for _, dll := range []string{"php_curl.dll", "php_mbstring.dll", "php_pdo_mysql.dll"} {
-        if err := os.WriteFile(filepath.Join(extDir, dll), []byte("dll"), 0o644); err != nil {
-            t.Fatalf("gagal membuat stub %s: %v", dll, err)
-        }
-    }
-
-    iniPath := filepath.Join(phpDir, "php.ini")
-    initial := strings.Join([]string{
-        "[PHP]",
-        ";extension_dir = \"ext\"",
-        ";extension=curl",
-        ";extension=mbstring",
-        ";extension=imagick",
-        "; >>> HAVENAMP_OPCACHE_TUNING",
-        "opcache.enable=1",
-        "opcache.memory_consumption=128",
-        "; <<< HAVENAMP_OPCACHE_TUNING",
-    }, "\r\n") + "\r\n"
-
-    if err := os.WriteFile(iniPath, []byte(initial), 0o644); err != nil {
-        t.Fatalf("gagal menulis php.ini uji: %v", err)
-    }
-
-    enabled, err := EnableAvailableExtensions(iniPath, phpDir, []string{"curl", "mbstring", "pdo_mysql", "imagick"})
-    if err != nil {
-        t.Fatalf("EnableAvailableExtensions gagal: %v", err)
-    }
-    if len(enabled) != 3 {
-        t.Fatalf("jumlah ekstensi aktif seharusnya 3, dapat %v", enabled)
-    }
-
-    updatedRaw, err := os.ReadFile(iniPath)
-    if err != nil {
-        t.Fatalf("gagal membaca php.ini hasil: %v", err)
-    }
-    updated := string(updatedRaw)
-    for _, want := range []string{
-        `extension_dir = "ext"`,
-        "extension=curl",
-        "extension=mbstring",
-        "extension=pdo_mysql",
-        ";extension=imagick",
-        "; >>> HAVENAMP_OPCACHE_TUNING",
-        "opcache.memory_consumption=128",
-        "; <<< HAVENAMP_OPCACHE_TUNING",
-    } {
-        if !strings.Contains(updated, want) {
-            t.Fatalf("php.ini hasil batch tidak memuat %q:\n%s", want, updated)
-        }
-    }
-
-    infoBefore, err := os.Stat(iniPath)
-    if err != nil {
-        t.Fatalf("stat gagal: %v", err)
-    }
-    time.Sleep(25 * time.Millisecond)
-
-    if _, err := EnableAvailableExtensions(iniPath, phpDir, []string{"curl", "mbstring", "pdo_mysql", "imagick"}); err != nil {
-        t.Fatalf("pemanggilan kedua EnableAvailableExtensions gagal: %v", err)
-    }
-    infoAfter, err := os.Stat(iniPath)
-    if err != nil {
-        t.Fatalf("stat ulang gagal: %v", err)
-    }
-    if !infoAfter.ModTime().Equal(infoBefore.ModTime()) {
-        t.Fatalf("php.ini tidak boleh ditulis ulang saat tidak ada perubahan: before=%v after=%v", infoBefore.ModTime(), infoAfter.ModTime())
     }
 }
 
@@ -428,30 +271,8 @@ func TestPHPIniUnifiedHelpers(t *testing.T) {
     if sep != "\r\n" {
         t.Fatalf("sep = %q, want CRLF", sep)
     }
-
-    lines, _ = EnsurePHPExtensionDirLines(lines)
-    lines, _ = MutatePHPExtensionLine(lines, "mbstring", true)
-    lines, _ = MutatePHPExtensionLine(lines, "opcache", true)
-    joined := strings.Join(lines, sep)
-    wantOrder := "extension=php_curl.dll\r\n;extension=intl\r\nextension=mbstring\r\nzend_extension=opcache\r\n[Session]"
-    if !strings.Contains(joined, wantOrder) {
-        t.Fatalf("new extensions must be inserted right after lastExtLineIdx before [Session]:\n%s", joined)
-    }
-
-    // Even when commented as ;extension=opcache or ;extension=xdebug, enabling forces zend_extension=.
-    wrongCommented := []string{";extension=opcache", ";extension=xdebug", "extension=opcache"}
-    wrongCommented, changed := MutatePHPExtensionLine(wrongCommented, "opcache", true)
-    if !changed || wrongCommented[2] != "zend_extension=opcache" {
-        t.Fatalf("active extension=opcache must be upgraded to zend_extension=opcache, got %v (changed=%v)", wrongCommented, changed)
-    }
-    wrongCommented, changed = MutatePHPExtensionLine(wrongCommented, "xdebug", true)
-    if !changed || wrongCommented[1] != "zend_extension=xdebug" {
-        t.Fatalf("commented ;extension=xdebug must enable as zend_extension=xdebug, got %v (changed=%v)", wrongCommented, changed)
-    }
-
-    active := ParseActivePHPExtensions(wrongCommented)
-    wantActive := map[string]bool{"opcache": true, "xdebug": true}
-    if !reflect.DeepEqual(active, wantActive) {
-        t.Fatalf("ParseActivePHPExtensions = %v, want %v", active, wantActive)
+    lines, changed := EnsurePHPExtensionDirLines(lines)
+    if !changed || !strings.Contains(strings.Join(lines, sep), `extension_dir = "ext"`) {
+        t.Fatalf("EnsurePHPExtensionDirLines did not insert extension_dir: %v", lines)
     }
 }
